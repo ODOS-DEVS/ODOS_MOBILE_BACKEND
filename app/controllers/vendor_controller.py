@@ -396,6 +396,11 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         banner_image_url=store.image_banner_url,
         logo_image_url=store.image_url,
         status=store.status,
+        # What the dashboard should show this vendor. Products is the fallback
+        # for a store written before offerings existed, matching the column's
+        # own server default.
+        offerings=list(store.offerings or ["products"]),
+        provider_verification=store.provider_verification or "unverified",
         is_on_vacation=store.is_on_vacation,
         vacation_message=store.vacation_message,
         business_hours=store.business_hours,

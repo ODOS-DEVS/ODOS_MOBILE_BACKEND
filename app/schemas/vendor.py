@@ -165,6 +165,14 @@ class VendorStoreRead(BaseModel):
     banner_image_url: str | None
     logo_image_url: str | None
     status: str
+    #: What this shop trades in: ["products"], ["services"] or both. The
+    #: dashboard needs it to stop showing a plumber an inventory section and a
+    #: shop a bookings calendar. Defaulted so an older client that has never
+    #: seen the field keeps parsing the payload.
+    offerings: list[str] = Field(default_factory=lambda: ["products"])
+    #: The store-level provider review, separate from `status`: a shop can be
+    #: trading while its service side is still being checked.
+    provider_verification: str = "unverified"
     is_on_vacation: bool = False
     vacation_message: str | None = None
     business_hours: dict | None = None
