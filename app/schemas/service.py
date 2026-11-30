@@ -18,7 +18,6 @@ from app.models.service import (
     PRICING_MODELS,
 )
 
-
 # --------------------------------------------------------------------------
 # Categories
 # --------------------------------------------------------------------------
@@ -120,6 +119,11 @@ class ServiceSummaryRead(BaseModel):
     rating: float | None = None
     review_count: int = 0
     image_url: str | None = None
+    #: Where the listing is in its lifecycle. Defaulted so older clients that
+    #: have never seen it keep parsing this payload unchanged. Mainly for the
+    #: provider's own list, which previously showed no way to tell a live
+    #: listing from one still waiting on review.
+    status: str = "active"
 
 
 class ServiceDetailRead(ServiceSummaryRead):
@@ -333,6 +337,10 @@ class BookingRead(BaseModel):
     confirmed_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
+    #: Whether the customer has already left their one review. Defaulted so an
+    #: older client that has never seen the field keeps parsing the payload,
+    #: and present so a client can stop offering a review the API will refuse.
+    has_review: bool = False
     addons: list[BookingAddonRead] = []
 
 

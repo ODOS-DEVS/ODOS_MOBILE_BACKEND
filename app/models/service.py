@@ -593,6 +593,23 @@ class Booking(Base):
         cascade="all, delete-orphan",
         order_by="BookingStatusEvent.created_at",
     )
+    #: At most one, enforced by uq_service_reviews_booking. Eagerly loaded
+    #: because every booking list renders whether a review is still owed, and
+    #: a lazy load here is one query per row.
+    review: Mapped["ServiceReview | None"] = relationship(
+        lazy="selectin", viewonly=True
+    )
+
+    @property
+    def has_review(self) -> bool:
+        """Whether the customer has already left their one review.
+
+        Read by BookingRead so a client can stop offering a review the API
+        would refuse. A property rather than a column because the reviews
+        table is the fact; a duplicate flag would be a second thing to keep
+        true.
+        """
+        return self.review is not None
 
 
 class BookingAddon(Base):
