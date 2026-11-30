@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import date, datetime
+from datetime import date
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -28,11 +28,11 @@ from app.models import User
 from app.models.catalog import Store
 from app.models.service import (
     Booking,
-    ServiceQuotation,
     Service,
     ServiceAvailabilityException,
     ServiceAvailabilityRule,
     ServiceCategory,
+    ServiceQuotation,
     ServiceReview,
 )
 from app.services.service_availability import AvailabilityError, available_slots
@@ -44,6 +44,12 @@ from app.services.service_booking_service import (
     record_status_change,
 )
 from app.services.service_booking_state import BookingTransitionError
+from app.services.service_escrow import (
+    EscrowError,
+    confirm_and_release,
+    hold_summary,
+    start_hold,
+)
 from app.services.service_notifications import (
     notify_booking_accepted,
     notify_booking_cancelled,
@@ -51,12 +57,6 @@ from app.services.service_notifications import (
     notify_booking_requested,
     notify_funds_released,
     notify_work_completed,
-)
-from app.services.service_escrow import (
-    EscrowError,
-    confirm_and_release,
-    hold_summary,
-    start_hold,
 )
 from app.services.service_pricing import AddonSelection, PricingError, quote_booking
 from app.services.service_quotation_service import (
@@ -420,6 +420,62 @@ def _owned_service(db: Session, service_id: str, user: User) -> Service:
     if store is None or store.vendor_user_id != user.id:
         raise _not_found("Service not found.")
     return service
+
+
+def provider_services_state(db: Session, current_user: User) -> dict:
+    """Whether this vendor can list services yet, and why not.
+
+    Separate from `list_provider_services` because that one raises a 403 when
+    services are switched off, and a client cannot tell that apart from the
+    marketplace being unavailable. The website turned the 403 into "services
+    aren't live on this environment", which was wrong and left the vendor with
+    nowhere to go.
+    """
+
+    store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
+    if store is None:
+        return {"has_store": False, "services_enabled": False, "verification": "unverified"}
+    return {
+        "has_store": True,
+        "services_enabled": "services" in (store.offerings or []),
+        "verification": store.provider_verification or "unverified",
+    }
+
+
+def enable_provider_services(db: Session, current_user: User) -> dict:
+    """A vendor switching services on for their own store.
+
+    Nothing could do this before: `offerings` was settable only by an admin,
+    so a product-only shop had no route to offering work at all and the
+    services page was a dead end for them.
+
+    Safe to self-serve because approval happens per listing, not per store --
+    `set_service_status` refuses "active" from a provider, so every listing
+    still needs an admin before the public can see it. Turning this on only
+    grants the ability to draft one and submit it.
+
+    Also marks the store's provider verification `pending`, which is what puts
+    it in the admin review queue that already counts exactly this.
+    """
+
+    store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
+    if store is None:
+        raise _forbidden("You do not manage a store.")
+
+    offerings = list(store.offerings or [])
+    if "services" not in offerings:
+        store.offerings = [*offerings, "services"]
+    # Only ever moves someone forward: a store an admin has already verified
+    # must not be knocked back to pending by toggling this.
+    if (store.provider_verification or "unverified") == "unverified":
+        store.provider_verification = "pending"
+    db.commit()
+    db.refresh(store)
+    return {
+        "has_store": True,
+        "services_enabled": "services" in (store.offerings or []),
+        "verification": store.provider_verification or "unverified",
+    }
 
 
 def list_provider_services(db: Session, current_user: User) -> list[Service]:

@@ -5,9 +5,9 @@ than buried per-handler: `/services` is public reading, `/bookings` is the
 signed-in customer, `/vendor/services` is the provider's own catalogue.
 """
 
+import uuid
 from datetime import date
 from typing import Annotated
-import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
@@ -19,27 +19,29 @@ from app.controllers.booking_payment_controller import (
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
-    create_quotation_request,
-    decline_customer_quotation,
-    list_my_quotations,
-    list_provider_quotations,
-    send_provider_quotation,
     confirm_booking_work,
-    get_booking_hold,
     create_customer_booking,
     create_provider_service,
+    create_quotation_request,
     create_service_review,
+    decline_customer_quotation,
+    enable_provider_services,
     get_booking,
+    get_booking_hold,
     get_public_service,
     get_service_slots,
+    list_availability_rules,
     list_categories,
     list_my_bookings,
+    list_my_quotations,
     list_provider_bookings,
+    list_provider_quotations,
     list_provider_services,
+    provider_services_state,
     quote_service,
-    list_availability_rules,
     replace_availability_rules,
     search_services,
+    send_provider_quotation,
     set_service_status,
     transition_booking,
     update_provider_service,
@@ -57,6 +59,7 @@ from app.schemas.service import (
     BookingQuoteRequest,
     BookingRead,
     BookingTransitionRequest,
+    ProviderServicesState,
     QuotationAcceptWrite,
     QuotationRead,
     QuotationRequestWrite,
@@ -261,6 +264,34 @@ def post_review(
 
 
 # --- Provider catalogue ---------------------------------------------------
+
+@vendor_router.get("/eligibility", response_model=ProviderServicesState)
+def get_services_eligibility(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Whether this vendor can list services, and why not.
+
+    Deliberately never 403s: a client needs to tell "your store has services
+    switched off" apart from "the marketplace is down", and a refusal cannot
+    say which.
+    """
+    return provider_services_state(db, current_user)
+
+
+@vendor_router.post("/enable", response_model=ProviderServicesState)
+def post_enable_services(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Switch services on for this vendor's own store.
+
+    Idempotent. Approval still happens per listing -- a provider cannot set a
+    service "active" -- so this only grants the ability to draft one and
+    submit it for review.
+    """
+    return enable_provider_services(db, current_user)
+
 
 @vendor_router.get("", response_model=list[ServiceSummaryRead])
 def get_my_services(

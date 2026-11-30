@@ -359,6 +359,22 @@ class BookingTransitionRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class ProviderServicesState(BaseModel):
+    """Whether a vendor can list services yet.
+
+    Answers the question a 403 cannot: a refusal tells a client it was
+    refused, not whether that is because this shop has services switched off
+    or because the marketplace is unavailable. The website showed the second
+    message for the first situation.
+    """
+
+    has_store: bool
+    services_enabled: bool
+    #: unverified | pending | verified. Services can be drafted as soon as
+    #: they are enabled; this tracks the separate store-level review.
+    verification: str
+
+
 class ServiceReviewWrite(BaseModel):
     rating: int = Field(ge=1, le=5)
     comment: str | None = Field(default=None, max_length=2000)
