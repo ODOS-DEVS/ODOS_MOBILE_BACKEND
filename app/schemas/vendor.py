@@ -11,6 +11,11 @@ class VendorApplicationRead(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
     status: VendorStatus
+    #: ["products"], ["services"] or both -- what this business applied to run.
+    #: Defaulted so a client that has never seen the field keeps parsing the
+    #: payload, and so applications predating it read as the product
+    #: businesses they were.
+    offerings: list[str] = Field(default_factory=lambda: ["products"])
     business_name: str
     business_category: str
     business_description: str

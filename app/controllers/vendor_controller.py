@@ -727,6 +727,7 @@ async def submit_vendor_application(
     business_description: str,
     phone_number: str,
     whatsapp_number: str | None,
+    offerings: str | None = None,
     region: str,
     city: str,
     market_id: str | None,
@@ -773,6 +774,7 @@ async def submit_vendor_application(
     application.business_description = business_description.strip()
     application.phone_number = phone_number.strip()
     application.whatsapp_number = whatsapp_number.strip() if whatsapp_number else None
+    application.offerings = _parse_offerings(offerings)
     application.region = region.strip()
     application.city = city.strip()
     application.market_id = market_id.strip() if market_id else None
@@ -2570,6 +2572,37 @@ def _store_description_from(application: VendorApplication) -> str:
     return source.strip()[:STORE_DESCRIPTION_MAX_LENGTH]
 
 
+def _parse_offerings(raw: str | None) -> list[str]:
+    """Read the business type off the form.
+
+    Accepts a comma-separated list because the application is submitted as
+    multipart, which has no array type. Unknown values are dropped rather than
+    rejected, and an empty result becomes products -- the same direction
+    `_approved_offerings` fails in, and the one that cannot accidentally hand
+    someone an unreviewed service business.
+    """
+    known = {"products", "services"}
+    chosen = {
+        part.strip().lower()
+        for part in (raw or "").split(",")
+        if part.strip().lower() in known
+    }
+    return sorted(chosen) or ["products"]
+
+
+def _approved_offerings(application: VendorApplication) -> list[str]:
+    """What an approved application grants the store.
+
+    Falls back to products for anything unrecognised or missing, which is what
+    every application submitted before the column existed should mean -- and
+    the safe direction to fail, since granting services by accident would put
+    an unreviewed provider in front of customers.
+    """
+    known = {"products", "services"}
+    chosen = [value for value in (application.offerings or []) if value in known]
+    return chosen or ["products"]
+
+
 def approve_vendor_application(
     db: Session,
     user: User,
@@ -2619,12 +2652,31 @@ def approve_vendor_application(
             rating=0,
             status="active",
             vendor_user_id=applicant.id,
+            # What they actually applied to do. Without this the column fell to
+            # its `{products}` default, so an approved plumber got a shop and
+            # was locked out of every provider endpoint.
+            offerings=_approved_offerings(application),
+            # A service business has a second review -- of the person, not the
+            # listing -- and it starts the moment they are approved to offer
+            # services at all.
+            provider_verification=(
+                "pending" if "services" in _approved_offerings(application) else "unverified"
+            ),
         )
         db.add(store)
     else:
         store.title = application.store_name
         store.slug = build_unique_store_slug(db, store.title, store.id)
         store.category = application.business_category
+        # Re-approval is how a product shop becomes a service provider too, so
+        # this has to widen an existing store rather than only seed a new one.
+        # Union rather than replace: approving a services application must not
+        # quietly stop an existing shop from selling the products it already
+        # lists.
+        granted = _approved_offerings(application)
+        store.offerings = sorted({*(store.offerings or []), *granted})
+        if "services" in granted and (store.provider_verification or "unverified") == "unverified":
+            store.provider_verification = "pending"
         store.market_id = market.id if market else None
         store.market_slug = market.slug if market else None
         store.image_url = application.logo_image_url or store.image_url

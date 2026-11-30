@@ -185,6 +185,11 @@ async def create_vendor_application(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
     whatsapp_number: Annotated[str | None, Form(max_length=30)] = None,
+    #: Comma-separated: "products", "services", or both. Optional and
+    #: defaulting to products, so a client that predates the business-type
+    #: step -- including the shipped mobile app -- keeps applying exactly as
+    #: it does today.
+    offerings: Annotated[str | None, Form(max_length=60)] = None,
     market_id: Annotated[str | None, Form(max_length=50)] = None,
     store_location: Annotated[str | None, Form(max_length=255)] = None,
     store_latitude: Annotated[str | None, Form(max_length=32)] = None,
@@ -205,6 +210,7 @@ async def create_vendor_application(
     return await submit_vendor_application(
         db,
         current_user,
+        offerings=offerings,
         business_name=business_name,
         business_category=business_category,
         business_description=business_description,

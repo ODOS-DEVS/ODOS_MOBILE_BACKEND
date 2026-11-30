@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, Enum, ForeignKey, String, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -41,6 +41,22 @@ class VendorApplication(Base):
         default=VendorStatus.PENDING,
         server_default=VendorStatus.PENDING.value,
         nullable=False,
+    )
+    #: What this business wants to do on ODOS: ["products"], ["services"] or
+    #: both. Deliberately the same vocabulary and values as `Store.offerings`,
+    #: so approval copies it across with no translation layer in between.
+    #:
+    #: Before this existed, every application was product-shaped and every
+    #: approved store fell to the `{products}` server default -- so someone who
+    #: only fixes plumbing had to apply as a shop, and landed in a dashboard
+    #: built around inventory they do not have.
+    #:
+    #: Defaulted so applications submitted before this shipped keep reading as
+    #: the product businesses they were.
+    offerings: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(20)),
+        nullable=True,
+        server_default="{products}",
     )
     business_name: Mapped[str] = mapped_column(String(160), nullable=False)
     business_category: Mapped[str] = mapped_column(String(120), nullable=False)
