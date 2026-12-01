@@ -268,6 +268,25 @@ class Service(Base):
     images: Mapped[list["ServiceImage"]] = relationship(
         back_populates="service", cascade="all, delete-orphan", order_by="ServiceImage.sort_order"
     )
+
+    @property
+    def image_url(self) -> str | None:
+        """The one picture that represents this listing.
+
+        `ServiceSummaryRead.image_url` has always declared this field and the
+        model never had it, so it serialised as null on every card: listings
+        with a full gallery still rendered as a grey placeholder.
+
+        Portfolio frames are skipped. They are past work rather than what is
+        being sold, so leading a card with one would advertise a job the
+        customer cannot buy -- unless there is nothing else, in which case a
+        real photograph still beats a placeholder.
+        """
+        gallery = self.images or []
+        for image in gallery:
+            if not image.is_portfolio and image.image_url:
+                return image.image_url
+        return next((image.image_url for image in gallery if image.image_url), None)
     packages: Mapped[list["ServicePackage"]] = relationship(
         back_populates="service", cascade="all, delete-orphan", order_by="ServicePackage.sort_order"
     )

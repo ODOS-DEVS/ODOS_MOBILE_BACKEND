@@ -8,8 +8,21 @@ class ChatThreadEnsurePayload(BaseModel):
     product_id: str | None = Field(default=None, min_length=1, max_length=100)
     product_title: str | None = Field(default=None, min_length=1, max_length=255)
     product_image_url: str | None = Field(default=None, max_length=500)
+    #: What a service enquiry is about. Optional and additive: a client that
+    #: only ever opens product chats -- the shipped mobile app -- is unchanged.
+    service_id: str | None = Field(default=None, min_length=1, max_length=100)
+    service_title: str | None = Field(default=None, min_length=1, max_length=255)
+    service_image_url: str | None = Field(default=None, max_length=500)
 
-    @field_validator("product_id", "product_title", "product_image_url", mode="before")
+    @field_validator(
+        "product_id",
+        "product_title",
+        "product_image_url",
+        "service_id",
+        "service_title",
+        "service_image_url",
+        mode="before",
+    )
     @classmethod
     def strip_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -49,6 +62,19 @@ class ChatProductSummaryRead(BaseModel):
     image_url: str | None = None
 
 
+class ChatServiceSummaryRead(BaseModel):
+    """The listing an enquiry is about.
+
+    Title and image come off the thread, not the live service row, so the
+    conversation still reads correctly after the provider renames or removes
+    the listing -- the same reason the product summary works this way.
+    """
+
+    id: str | None = None
+    title: str | None = None
+    image_url: str | None = None
+
+
 class ChatCounterpartRead(BaseModel):
     user_id: uuid.UUID
     name: str
@@ -65,6 +91,9 @@ class ChatThreadRead(BaseModel):
     counterpart: ChatCounterpartRead
     subject: str | None = None
     product: ChatProductSummaryRead | None = None
+    #: The service this conversation is about. Null on a product conversation
+    #: and on every thread that predates service enquiries.
+    service: ChatServiceSummaryRead | None = None
     support_status: str | None = None
     assigned_admin_user_id: uuid.UUID | None = None
     assigned_admin_name: str | None = None

@@ -12,6 +12,7 @@ from app.models import (
     ChatThread,
     ChatThreadType,
     Product,
+    Service,
     Store,
     SupportChatStatus,
     User,
@@ -22,6 +23,7 @@ from app.schemas.chat import (
     ChatCounterpartRead,
     ChatMessageRead,
     ChatProductSummaryRead,
+    ChatServiceSummaryRead,
     ChatStoreSummaryRead,
     ChatThreadEnsurePayload,
     ChatThreadRead,
@@ -112,6 +114,14 @@ def _serialize_thread(
             image_url=thread.product_image_url,
         )
 
+    service = None
+    if thread.service_id or thread.service_title or thread.service_image_url:
+        service = ChatServiceSummaryRead(
+            id=thread.service_id,
+            title=thread.service_title,
+            image_url=thread.service_image_url,
+        )
+
     return ChatThreadRead(
         id=thread.id,
         customer_user_id=thread.customer_user_id,
@@ -126,6 +136,7 @@ def _serialize_thread(
         counterpart=counterpart,
         subject=thread.subject,
         product=product,
+        service=service,
         support_status=thread.support_status.value if thread.support_status else None,
         assigned_admin_user_id=thread.assigned_admin_user_id,
         assigned_admin_name=thread.assigned_admin_user.full_name
@@ -241,6 +252,37 @@ def _get_product_for_store(
         )
 
     return product
+
+
+def _get_service_for_store(
+    db: Session,
+    store: Store,
+    service_id: str | None,
+) -> Service | None:
+    """Resolve the listing an enquiry names, and refuse one that is not theirs.
+
+    Checked against the store for the same reason the product lookup is: the
+    id arrives from the client, and a thread that claims to be about another
+    provider's listing would show that provider's title and photograph inside
+    this conversation.
+    """
+    if not service_id:
+        return None
+
+    service = db.get(Service, service_id)
+    if not service:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That service was not found.",
+        )
+
+    if service.store_id != store.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="That service does not belong to the selected store.",
+        )
+
+    return service
 
 
 def _authorize_thread_participation(thread: ChatThread, user: User) -> None:
@@ -411,6 +453,7 @@ def ensure_store_chat_thread(
         )
 
     product = _get_product_for_store(db, store, payload.product_id)
+    service = _get_service_for_store(db, store, payload.service_id)
 
     thread = db.scalar(
         select(ChatThread).where(
@@ -430,14 +473,27 @@ def ensure_store_chat_thread(
         db.add(thread)
 
     thread.vendor_user_id = store.vendor_user_id
+
+    # One thread per customer per store, so the subject is whatever they most
+    # recently asked about. Naming one clears the other: a conversation
+    # showing both a toaster and a plumbing job tells the vendor neither.
     if product is not None:
         thread.product_id = product.id
         thread.product_title = product.title
         thread.product_image_url = product.image_url
+        thread.service_id = thread.service_title = thread.service_image_url = None
     elif payload.product_title or payload.product_image_url:
         thread.product_id = payload.product_id
         thread.product_title = payload.product_title
         thread.product_image_url = payload.product_image_url
+        thread.service_id = thread.service_title = thread.service_image_url = None
+    elif service is not None:
+        # Title and image taken from the listing, never from the payload: the
+        # client supplies the id and the server says what it is called.
+        thread.service_id = service.id
+        thread.service_title = service.title
+        thread.service_image_url = service.image_url
+        thread.product_id = thread.product_title = thread.product_image_url = None
 
     db.commit()
 

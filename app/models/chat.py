@@ -92,6 +92,22 @@ class ChatThread(Base):
     )
     product_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     product_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: The service this conversation is about, mirroring the product columns
+    #: above. A shopper could already say "I'm asking about this item"; someone
+    #: asking a plumber about a specific job could not, so an enquiry arrived
+    #: as a bare message and the provider had to ask what it was regarding.
+    #:
+    #: Title and image are denormalised for the same reason the product ones
+    #: are: a thread must still read correctly after the listing is renamed,
+    #: paused or deleted, and the FK goes to NULL rather than taking the
+    #: conversation with it.
+    service_id: Mapped[str | None] = mapped_column(
+        String(100),
+        ForeignKey("services.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    service_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     support_status: Mapped[SupportChatStatus | None] = mapped_column(
         Enum(
             SupportChatStatus,
