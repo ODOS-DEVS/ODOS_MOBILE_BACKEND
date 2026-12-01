@@ -16,6 +16,7 @@ from app.services.enhanced_recommendation_service import (
     get_recommendations,
     get_trending_products,
 )
+from app.services.recommendation_service import _cold_start_products
 
 
 async def get_home_feed(db: Session, user: User | None) -> dict:
@@ -65,15 +66,39 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
             "products": [{"id": product_id, "reason": "Popular"} for product_id, _ in best_sellers],
         }
 
+    # Every section above is derived from UserBehaviorEvent, so a quiet
+    # catalogue produces empty lists and the homepage renders nothing at all
+    # -- which is what it was doing: /home-feed/ returned
+    # recommended=0, trending=0 while /recommendations/for-you returned six
+    # products for the same shopper.
+    #
+    # The recommendation service already solved this for its own cold start,
+    # ranking on catalogue signals instead of behaviour. Reusing it here
+    # means one definition of "what to show someone we know nothing about",
+    # rather than a second popularity query that drifts from the first.
+    if not sections["recommended"]["products"]:
+        sections["recommended"] = {
+            "title": "Popular on ODOS",
+            "subtitle": "Trending picks across the marketplace",
+            "products": [
+                {"id": product.id, "reason": "Popular"}
+                for product in _cold_start_products(db, 6)
+            ],
+        }
+
     # Section 2: Trending now (last 7 days)
     trending = get_trending_products(db, days=7, limit=6)
     trending_product_ids = list(trending["scores"].keys())[:6]
 
-    sections["trending"] = {
-        "title": "Trending now",
-        "subtitle": "What's popular this week",
-        "products": [{"id": pid, "reason": "Trending"} for pid in trending_product_ids],
-    }
+    # Omitted rather than shown empty. A heading over nothing is worse than
+    # no heading, and the brief is explicit about not padding the page with
+    # sections that have no data.
+    if trending_product_ids:
+        sections["trending"] = {
+            "title": "Trending now",
+            "subtitle": "What's popular this week",
+            "products": [{"id": pid, "reason": "Trending"} for pid in trending_product_ids],
+        }
 
     # Section 3: Recently viewed (if user is logged in)
     if user:
