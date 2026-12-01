@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import date, datetime
 
@@ -267,6 +268,51 @@ class UserUpdate(BaseModel):
         return cleaned_value or None
 
 
+
+    @field_validator("gender")
+    @classmethod
+    def validate_gender(cls, value: str | None) -> str | None:
+        """Male, Female, or not said.
+
+        The column is a free String(30) and accepted anything, so the form and
+        the database could disagree about what a valid answer was. Null stays
+        valid -- declining is a real answer and the only way to clear it.
+
+        Case is normalised rather than rejected: a client sending "male" means
+        the same thing, and failing a save over capitalisation helps nobody.
+        Existing rows are untouched; this constrains only what is written from
+        here on.
+        """
+        if value is None:
+            return None
+        normalized = value.strip().title()
+        if normalized not in {"Male", "Female"}:
+            raise ValueError("Gender must be Male or Female.")
+        return normalized
+
+    @field_validator("city", "region")
+    @classmethod
+    def validate_place_name(cls, value: str | None) -> str | None:
+        """A town or region typed by hand.
+
+        Custom entries are allowed on purpose -- the official lists will never
+        hold every community in Ghana, and refusing an unlisted one teaches
+        people to pick a wrong neighbour instead. But "allowed" is not
+        "anything": collapse whitespace, require something pronounceable, and
+        cap the length.
+        """
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            return None
+        if len(cleaned) > 120:
+            raise ValueError("That place name is too long.")
+        # At least two letters somewhere, so "..." and "12345" do not become
+        # someone's recorded home town.
+        if len(re.findall(r"[^\W\d_]", cleaned, flags=re.UNICODE)) < 2:
+            raise ValueError("Enter a real town or region name.")
+        return cleaned
 class UserRead(BaseModel):
     id: uuid.UUID
     full_name: str
