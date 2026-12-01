@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class CategoryRead(BaseModel):
@@ -193,6 +193,56 @@ class StoreRead(BaseModel):
     #: revoked vendor loses the badge immediately rather than leaving a stale
     #: flag behind. Carries no detail about *how* they were verified.
     is_verified: bool = False
+
+    # --- The public face of a service provider --------------------------
+    # A shop is judged on its products; a provider is judged on themselves,
+    # and until now a customer deciding whether to let someone into their
+    # house could see a name, a town and a star rating. These are the answers
+    # the provider gave on their own application, which they gave in order to
+    # be shown. Nothing from the verification file is here -- no Ghana Card,
+    # no registration number -- and nothing here is new storage.
+
+    #: ["products"], ["services"] or both. Lets a page tell a provider from a
+    #: shop without guessing from whether any listings came back.
+    offerings: list[str] = Field(default_factory=lambda: ["products"])
+    #: unverified | pending | verified. Separate from `is_verified`, which is
+    #: about the vendor account; this is about their trade credentials.
+    provider_verification: str = "unverified"
+    provider_headline: str | None = None
+    provider_bio: str | None = None
+    provider_years_experience: int | None = None
+    provider_credentials: list[str] = Field(default_factory=list)
+    provider_service_areas: list[str] = Field(default_factory=list)
+    provider_location_modes: list[str] = Field(default_factory=list)
+    provider_portfolio_urls: list[str] = Field(default_factory=list)
+
+    @field_validator(
+        "provider_credentials",
+        "provider_service_areas",
+        "provider_location_modes",
+        "provider_portfolio_urls",
+        mode="before",
+    )
+    @classmethod
+    def _null_array_is_empty(cls, value: list[str] | None) -> list[str]:
+        """A nullable array column reads as None, which is not a list.
+
+        The field default only applies when the attribute is missing. Read off
+        an ORM row it is present and null, so without this the response fails
+        validation rather than returning the empty list the client expects.
+        """
+        return value or []
+
+    @field_validator("offerings", mode="before")
+    @classmethod
+    def _null_offerings_is_products(cls, value: list[str] | None) -> list[str]:
+        """Null means a store written before business types existed.
+
+        Not an empty list, which would read as "trades in nothing". Products
+        is what every such store was, and what the column's own server default
+        says.
+        """
+        return value or ["products"]
 
     model_config = ConfigDict(from_attributes=True)
 
