@@ -87,7 +87,9 @@ services:
   # ---------------------------------------------------------------- migrations
   migrate:
     <<: *app-build
-    command: ["python", "-m", "alembic", "upgrade", "head"]
+    # The same entry point the image's CMD uses, so this service cannot drift
+    # into testing a migration path production does not take.
+    command: ["python", "scripts/migrate.py"]
     environment:
       <<: *app-env
     # Runs once and exits. Everything that touches the database waits for it to exit 0, so no

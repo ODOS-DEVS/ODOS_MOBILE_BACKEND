@@ -62,19 +62,24 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
 
-# Migrations are deliberately NOT run here. With more than one API replica every container
-# would race to `alembic upgrade head` on boot; Compose runs them once in a dedicated `migrate`
-# service, and a real deployment runs them as a release step.
+# Migrations run here, before the API starts. They did not used to, and that cost two outages.
 #
-# THAT RELEASE STEP IS NOT OPTIONAL. A platform that builds this image and runs this CMD with no
-# migrate step deploys code ahead of its schema: the models reference columns the database does
-# not have, and every query touching them fails with UndefinedColumn. That is what happened when
-# the services marketplace shipped -- `stores.offerings` existed in the model and not in
-# production, so anything selecting Store returned 500 while the rest of the API looked healthy.
+# The old reasoning was sound in isolation: with more than one API replica, every container
+# racing `alembic upgrade head` can half-apply a schema, so migrating belonged in a release step
+# the platform runs once. The flaw was that it depended on the platform being configured to run
+# it. Twice it was not -- the image was built, this CMD ran, and the API served code whose models
+# referenced columns the database did not have. Every query touching those tables returned 500
+# while /api/health stayed green: first `stores.offerings`, then `stores.provider_service_areas`.
 #
-# On a single-replica platform with no release-step support (Coolify, Render), set the start
-# command to `scripts/render_start.sh`, which migrates and then execs this same uvicorn
-# invocation. Keep the two in step.
+# A default that silently serves a broken API when the operator forgets a step is the wrong
+# default, however correct its reasoning. So the race is now solved rather than avoided:
+# `scripts/migrate.py` takes a Postgres advisory lock, so exactly one container migrates and the
+# rest wait for it and then start against a schema they can trust. Safe at any replica count,
+# and it needs nothing configured on the platform.
+#
+# A release step is still better where a platform supports one, because it fails the deploy
+# before any new container serves traffic. Run `python scripts/migrate.py` as that step; this CMD
+# then finds the database already at head and starts immediately.
 #
 # --proxy-headers so uvicorn honours X-Forwarded-Proto from nginx and generates https:// URLs.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "python scripts/migrate.py && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]

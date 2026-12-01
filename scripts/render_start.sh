@@ -15,7 +15,9 @@ echo "==> Alembic current revision (pre-upgrade):"
 python -m alembic current || true
 
 echo "==> Running migrations"
-python -m alembic upgrade head
+# Through the lock wrapper, same as the Dockerfile CMD: two entry points that
+# migrate differently is how one of them ends up being the broken one.
+python scripts/migrate.py
 
 echo "==> Alembic current revision (post-upgrade):"
 python -m alembic current || true
