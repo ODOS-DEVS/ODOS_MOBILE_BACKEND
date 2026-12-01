@@ -3,13 +3,17 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.core.password_policy import PasswordRejected, validate_password
 from app.models import UserRole, VendorStatus
 
 
 class UserCreate(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     email: EmailStr
-    password: str = Field(min_length=8, max_length=72)
+    # The real rule lives in `password_policy`; the field bound stays low so a
+    # short password is refused with that module's wording rather than a
+    # generic "string too short".
+    password: str = Field(min_length=1, max_length=72)
     phone_number: str | None = Field(default=None, max_length=30)
 
     @field_validator("full_name", "phone_number", mode="before")
@@ -23,11 +27,11 @@ class UserCreate(BaseModel):
 
     @field_validator("password")
     @classmethod
-    def validate_bcrypt_password_length(cls, value: str) -> str:
-        if len(value.encode("utf-8")) > 72:
-            raise ValueError("Password must be 72 bytes or fewer.")
-
-        return value
+    def enforce_password_policy(cls, value: str) -> str:
+        try:
+            return validate_password(value)
+        except PasswordRejected as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class UserLogin(BaseModel):
@@ -102,15 +106,17 @@ class PasswordResetTokenResponse(BaseModel):
 class ResetPasswordRequest(BaseModel):
     email: EmailStr
     reset_token: str = Field(min_length=1)
-    new_password: str = Field(min_length=8, max_length=72)
+    new_password: str = Field(min_length=1, max_length=72)
 
     @field_validator("new_password")
     @classmethod
-    def validate_bcrypt_password_length(cls, value: str) -> str:
-        if len(value.encode("utf-8")) > 72:
-            raise ValueError("Password must be 72 bytes or fewer.")
-
-        return value
+    def enforce_password_policy(cls, value: str) -> str:
+        # Same rule as signup. A reset that accepts a password signup would
+        # refuse is a way round the policy, not a convenience.
+        try:
+            return validate_password(value)
+        except PasswordRejected as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class WishlistItemCreate(BaseModel):

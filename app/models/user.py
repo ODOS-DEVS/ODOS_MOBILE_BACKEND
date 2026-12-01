@@ -236,6 +236,20 @@ class User(Base):
         server_default="false",
         nullable=False,
     )
+    #: Whether this account must verify its email before it can sign in.
+    #:
+    #: True for everyone who signs up from here on. False for every account
+    #: that already existed when this shipped -- some of those are real
+    #: shoppers with orders who never verified, and locking them out to
+    #: enforce a rule introduced after they joined would be punishing them for
+    #: our omission. They can still verify; they are simply not blocked.
+    #:
+    #: A column rather than a date comparison against the deploy, because
+    #: "when did this ship" is not something the database knows and a cutoff
+    #: timestamp in code rots the moment anyone restores a backup.
+    email_verification_required: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
     phone_verification_code_hash: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,

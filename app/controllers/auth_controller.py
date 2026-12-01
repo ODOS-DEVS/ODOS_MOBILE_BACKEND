@@ -94,6 +94,23 @@ def _enforce_resend_cooldown(sent_at: datetime | None) -> None:
     )
 
 
+class EmailUnverifiedError(HTTPException):
+    """Correct credentials, but the account has not confirmed its email.
+
+    Deliberately distinct from a failed login: the password was right, so the
+    client should send them to verification rather than back to the password
+    box. Carries `code` so that decision does not depend on the wording.
+    """
+
+    code = "email_unverified"
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Verify your email address to finish setting up your ODOS account.",
+        )
+
+
 def _generate_email_verification_code() -> str:
     return f"{secrets.randbelow(10**EMAIL_VERIFICATION_CODE_LENGTH):0{EMAIL_VERIFICATION_CODE_LENGTH}d}"
 
@@ -401,6 +418,34 @@ def login_user(
 
     if not user.is_active:
         raise_account_blocked()
+
+    # Email verification, enforced per account. Applies to anyone who signed
+    # up after this shipped; everyone who was already here is grandfathered,
+    # because locking out existing shoppers to enforce a rule introduced after
+    # they joined would punish them for our omission.
+    #
+    # The credentials were correct, so the lockout counter is cleared first --
+    # an unverified account is not a failed login attempt, and counting it as
+    # one would let someone lock a real account out by guessing right.
+    if user.email_verification_required and not user.is_verified:
+        _clear_login_attempts(email)
+        # A fresh code, so the next screen has something to act on rather than
+        # telling them to find an email that may be days old.
+        #
+        # `strict=False`: if the mail provider is down, they still get the
+        # 403 telling them what is wrong and a Resend button to try again. A
+        # send failure here must not turn "verify your email" into "login is
+        # broken".
+        code = _set_email_verification_code(user)
+        db.commit()
+        db.refresh(user)
+        _dispatch_email_verification_code(user=user, code=code, strict=False)
+        # `code` rather than a custom header: the API already has this
+        # convention (see DeliveryError) and the error handler in main.py
+        # already serializes it, so a client branches on a stable string in
+        # the body instead of string-matching the message or needing the
+        # header allow-listed through CORS.
+        raise EmailUnverifiedError()
 
     _clear_login_attempts(email)
 
