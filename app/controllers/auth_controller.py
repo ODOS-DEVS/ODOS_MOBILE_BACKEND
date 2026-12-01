@@ -861,6 +861,7 @@ def verify_password_reset_code(
     reset_token = create_password_reset_token(
         subject=str(user.id),
         email=user.email,
+        token_version=int(getattr(user, "token_version", 0) or 0),
     )
     return PasswordResetTokenResponse(
         message="Reset code verified successfully.",
@@ -899,6 +900,22 @@ def reset_password(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This password reset session does not match the account.",
+        )
+
+    # Single use. Completing a reset bumps `token_version` below, so a token
+    # issued against the previous value stops matching and cannot be replayed.
+    # Without this a token stayed valid for its full fifteen minutes no matter
+    # how many times it was submitted -- anyone who obtained one could keep
+    # changing the password, including after the owner had changed it back.
+    #
+    # A token minted before this shipped carries no `tv` and is refused rather
+    # than trusted: reset tokens live fifteen minutes, so at worst someone
+    # mid-reset during a deploy asks for a new code.
+    issued_version = token_payload.get("tv")
+    if not isinstance(issued_version, int) or issued_version != int(getattr(user, "token_version", 0) or 0):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This password reset session has already been used. Request a new code.",
         )
 
     user.hashed_password = hash_password(payload.new_password)

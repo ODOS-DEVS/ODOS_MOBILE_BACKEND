@@ -53,7 +53,19 @@ def create_signed_token(
     )
 
 
-def create_password_reset_token(subject: str, email: str) -> str:
+def create_password_reset_token(subject: str, email: str, token_version: int) -> str:
+    """A short-lived token that spends itself the moment it is used.
+
+    `tv` carries the account's `token_version` at the time of issue. Completing
+    a reset increments that counter, so the token stops matching and cannot be
+    replayed -- which it could before, since signature, purpose and subject all
+    stay valid for the full fifteen minutes however many times the token is
+    submitted.
+
+    Using the existing counter rather than a new "consumed" column means any
+    other event that invalidates sessions also invalidates a reset in flight,
+    which is the behaviour you would want anyway.
+    """
     return create_signed_token(
         subject=subject,
         expires_in_minutes=settings.password_reset_token_expire_minutes,
@@ -61,6 +73,7 @@ def create_password_reset_token(subject: str, email: str) -> str:
             "purpose": "password_reset",
             "typ": "password_reset",
             "email": email.lower(),
+            "tv": int(token_version),
         },
     )
 

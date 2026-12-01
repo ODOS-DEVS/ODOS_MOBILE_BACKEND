@@ -20,7 +20,7 @@ from app.core.security import (
 
 
 def test_assert_session_token_rejects_password_reset_purpose():
-    token = create_password_reset_token(subject=str(uuid.uuid4()), email="a@odos.test")
+    token = create_password_reset_token(subject=str(uuid.uuid4()), email="a@odos.test", token_version=0)
     payload = decode_access_token(token)
     with pytest.raises(HTTPException) as exc:
         assert_session_token_payload(payload)
@@ -37,7 +37,7 @@ def test_access_token_includes_typ_and_token_version():
 
 def test_get_current_user_rejects_reset_token(monkeypatch):
     user_id = uuid.uuid4()
-    reset_token = create_password_reset_token(subject=str(user_id), email="a@odos.test")
+    reset_token = create_password_reset_token(subject=str(user_id), email="a@odos.test", token_version=0)
 
     db = MagicMock()
     with pytest.raises(HTTPException) as exc:
@@ -93,3 +93,19 @@ def test_expired_access_token_raises_401():
         get_current_user(token=token, db=db)
     assert exc.value.status_code == 401
     assert "expired" in str(exc.value.detail).lower()
+
+
+def test_password_reset_token_is_bound_to_the_token_version_it_was_issued_at():
+    """The reset token must spend itself.
+
+    It used to carry only subject, email and purpose, all of which stay valid
+    for the token's full lifetime -- so the same token could reset a password
+    repeatedly, including after the owner had changed it back. Binding it to
+    `token_version`, which completing a reset increments, makes it single-use
+    without a new column.
+    """
+    user_id = uuid.uuid4()
+    token = create_password_reset_token(subject=str(user_id), email="a@odos.test", token_version=4)
+    payload = decode_access_token(token)
+    assert payload.get("tv") == 4
+    assert payload.get("purpose") == "password_reset"
