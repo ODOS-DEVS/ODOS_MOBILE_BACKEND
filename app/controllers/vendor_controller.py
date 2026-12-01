@@ -23,6 +23,7 @@ from app.models import (
     Product,
     ReturnRequest,
     Review,
+    ServiceCategory,
     Store,
     User,
     UserRole,
@@ -728,7 +729,7 @@ async def submit_vendor_application(
     user: User,
     *,
     business_name: str,
-    business_category: str,
+    business_category: str | None,
     business_description: str,
     phone_number: str,
     whatsapp_number: str | None,
@@ -752,6 +753,13 @@ async def submit_vendor_application(
     logo_image: UploadFile | None,
     banner_image: UploadFile | None,
     shop_image: UploadFile | None,
+    service_category_ids: str | None = None,
+    service_areas: str | None = None,
+    service_location_modes: str | None = None,
+    years_experience: str | None = None,
+    qualifications: str | None = None,
+    has_physical_premises: bool | None = None,
+    portfolio_images: list[UploadFile] | None = None,
 ) -> VendorApplication:
     existing = get_vendor_application(db, user)
     if existing and existing.status in {
@@ -766,6 +774,44 @@ async def submit_vendor_application(
 
     get_market(db, market_id)
 
+    wants = _parse_offerings(offerings)
+    sells_products = "products" in wants
+    offers_services = "services" in wants
+
+    # Validated here rather than taken on trust: the form decides which
+    # questions to ask, but it does not get to decide which answers count.
+    categories = _resolve_service_categories(
+        db, service_category_ids, required=offers_services
+    )
+    areas = _parse_list_field(service_areas, limit=MAX_SERVICE_AREAS, max_length=120)
+    modes = _parse_location_modes(service_location_modes)
+    years = _parse_years_experience(years_experience)
+    credentials = _parse_list_field(
+        qualifications, limit=MAX_QUALIFICATIONS, max_length=200
+    )
+
+    category = (business_category or "").strip()
+    if sells_products and len(category) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose the category your products belong to.",
+        )
+
+    if offers_services:
+        if not modes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Say where the work happens: at your place, the customer's, online, or agreed each time.",
+            )
+        # Someone who travels has to say how far. Where they only work from
+        # their own premises or online, coverage is not a question worth
+        # asking, and demanding it would just teach people to type anything.
+        if ("customer" in modes or "agreed" in modes) and not areas:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="List the towns or areas you travel to.",
+            )
+
     if existing:
         application = existing
         application.submitted_at = datetime.now(UTC)
@@ -775,11 +821,22 @@ async def submit_vendor_application(
 
     application.status = VendorStatus.PENDING
     application.business_name = business_name.strip()
-    application.business_category = business_category.strip()
+    # A services-only business has no shelf to sit on, so its primary trade
+    # stands in for the product category. The column is NOT NULL and every
+    # admin list reads it; a blank would be worse than the true answer.
+    application.business_category = (
+        category if category else categories[0].title
+    )
     application.business_description = business_description.strip()
     application.phone_number = phone_number.strip()
     application.whatsapp_number = whatsapp_number.strip() if whatsapp_number else None
-    application.offerings = _parse_offerings(offerings)
+    application.offerings = wants
+    application.service_category_ids = [c.slug for c in categories] or None
+    application.service_areas = areas or None
+    application.service_location_modes = modes or None
+    application.years_experience = years
+    application.qualifications = credentials or None
+    application.has_physical_premises = has_physical_premises
     application.region = region.strip()
     application.city = city.strip()
     application.market_id = market_id.strip() if market_id else None
@@ -830,6 +887,19 @@ async def submit_vendor_application(
         application.shop_image_url = await save_image_upload(
             shop_image,
             folder="vendors/applications/shop",
+        )
+    if portfolio_images:
+        # Replaces rather than appends: a resubmitted application sends the
+        # whole set, and keeping the old files would leave the reviewer
+        # looking at work the applicant has already withdrawn.
+        for url in application.portfolio_image_urls or []:
+            remove_media_file(url)
+        application.portfolio_image_urls = (
+            await save_image_uploads(
+                portfolio_images[:MAX_PORTFOLIO_IMAGES],
+                folder="vendors/applications/portfolio",
+            )
+            or None
         )
 
     user.vendor_status = VendorStatus.PENDING
@@ -2595,6 +2665,101 @@ def _parse_offerings(raw: str | None) -> list[str]:
     return sorted(chosen) or ["products"]
 
 
+LOCATION_MODES = {"provider", "customer", "remote", "agreed"}
+
+#: How many of each list we will store. A form cannot send more (the UI caps
+#: it), so anything past this is a client that is not our form.
+MAX_SERVICE_CATEGORIES = 5
+MAX_SERVICE_AREAS = 20
+MAX_QUALIFICATIONS = 10
+MAX_PORTFOLIO_IMAGES = 6
+
+
+def _parse_list_field(raw: str | None, *, limit: int, max_length: int) -> list[str]:
+    """Read one of the repeated text fields off the multipart form.
+
+    Separated by newlines rather than commas: service areas and qualifications
+    are written by hand and routinely contain commas ("Accra, Greater Accra",
+    "Certified electrician, GhIE"). Splitting those on a comma would quietly
+    cut one real answer into two wrong ones.
+    """
+    if not raw:
+        return []
+    seen: list[str] = []
+    for line in raw.replace("\r\n", "\n").split("\n"):
+        cleaned = " ".join(line.split())[:max_length]
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+        if len(seen) == limit:
+            break
+    return seen
+
+
+def _parse_location_modes(raw: str | None) -> list[str]:
+    """Where the work happens. Unknown modes are dropped, like `_parse_offerings`."""
+    chosen = {
+        part.strip().lower()
+        for part in (raw or "").split(",")
+        if part.strip().lower() in LOCATION_MODES
+    }
+    return sorted(chosen)
+
+
+def _parse_years_experience(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        years = int(raw.strip())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Years of experience must be a whole number.",
+        ) from None
+    if years < 0 or years > 70:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Years of experience must be between 0 and 70.",
+        )
+    return years
+
+
+def _resolve_service_categories(
+    db: Session, raw: str | None, *, required: bool
+) -> list[ServiceCategory]:
+    """Resolve the chosen trades against the real taxonomy.
+
+    Validated server-side rather than trusted from the form: these slugs decide
+    where a provider is listed and which review queue they land in, and an
+    application filed under a category that does not exist can never be found.
+    """
+    slugs = [
+        part.strip()
+        for part in (raw or "").split(",")
+        if part.strip()
+    ][:MAX_SERVICE_CATEGORIES]
+
+    if not slugs:
+        if required:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Choose at least one service category so customers can find you.",
+            )
+        return []
+
+    found = list(
+        db.scalars(select(ServiceCategory).where(ServiceCategory.slug.in_(slugs))).all()
+    )
+    missing = sorted(set(slugs) - {category.slug for category in found})
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown service category: {', '.join(missing)}.",
+        )
+    # Keep the applicant's order -- the first one is their primary trade.
+    by_slug = {category.slug: category for category in found}
+    return [by_slug[slug] for slug in slugs]
+
+
 def _approved_offerings(application: VendorApplication) -> list[str]:
     """What an approved application grants the store.
 
@@ -2606,6 +2771,31 @@ def _approved_offerings(application: VendorApplication) -> list[str]:
     known = {"products", "services"}
     chosen = [value for value in (application.offerings or []) if value in known]
     return chosen or ["products"]
+
+
+def _apply_provider_profile(store: Store, application: VendorApplication) -> None:
+    """Carry the service answers onto the approved store.
+
+    Without this the intake dies in the review queue: the provider would be
+    asked for their trade, coverage and credentials once, be approved, and
+    then find a blank profile waiting for them.
+
+    Only ever widens. A product shop being approved for services keeps
+    whatever it already had, and a re-approval that carries no answer for a
+    field leaves the field alone rather than blanking it.
+    """
+    if "services" not in (store.offerings or []):
+        return
+    if application.years_experience is not None:
+        store.provider_years_experience = application.years_experience
+    if application.qualifications:
+        store.provider_credentials = application.qualifications
+    if application.service_areas:
+        store.provider_service_areas = application.service_areas
+    if application.service_location_modes:
+        store.provider_location_modes = application.service_location_modes
+    if application.portfolio_image_urls:
+        store.provider_portfolio_urls = application.portfolio_image_urls
 
 
 def approve_vendor_application(
@@ -2669,6 +2859,7 @@ def approve_vendor_application(
             ),
         )
         db.add(store)
+        _apply_provider_profile(store, application)
     else:
         store.title = application.store_name
         store.slug = build_unique_store_slug(db, store.title, store.id)
@@ -2682,6 +2873,7 @@ def approve_vendor_application(
         store.offerings = sorted({*(store.offerings or []), *granted})
         if "services" in granted and (store.provider_verification or "unverified") == "unverified":
             store.provider_verification = "pending"
+        _apply_provider_profile(store, application)
         store.market_id = market.id if market else None
         store.market_slug = market.slug if market else None
         store.image_url = application.logo_image_url or store.image_url

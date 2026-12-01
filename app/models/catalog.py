@@ -234,6 +234,22 @@ class Store(Base):
     provider_credentials: Mapped[list[str] | None] = mapped_column(
         ARRAY(String(200)), nullable=True
     )
+    #: Towns and neighbourhoods this provider travels to. A shop answers the
+    #: same question with a market and an address; a mobile trade cannot.
+    provider_service_areas: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(120)), nullable=True
+    )
+    #: Where the work happens, from `LOCATION_MODES`: provider | customer |
+    #: remote | agreed. Set once at the business level so a new listing can
+    #: inherit it instead of asking again.
+    provider_location_modes: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(20)), nullable=True
+    )
+    #: Photographs of finished work, carried across from the application.
+    #: A provider's equivalent of a shop front.
+    provider_portfolio_urls: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(500)), nullable=True
+    )
 
     # --- What this shop charges to deliver ------------------------------
     # Null means "use whatever the platform default is", which is how every

@@ -176,7 +176,6 @@ def _parse_optional_float(value: str | None) -> float | None:
 )
 async def create_vendor_application(
     business_name: Annotated[str, Form(min_length=2, max_length=160)],
-    business_category: Annotated[str, Form(min_length=2, max_length=120)],
     business_description: Annotated[str, Form(min_length=20, max_length=1000)],
     phone_number: Annotated[str, Form(min_length=7, max_length=30)],
     region: Annotated[str, Form(min_length=2, max_length=120)],
@@ -185,6 +184,12 @@ async def create_vendor_application(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
     whatsapp_number: Annotated[str | None, Form(max_length=30)] = None,
+    #: Optional since the service intake shipped: the form does not ask a
+    #: provider which shelf they belong on, and their primary trade stands in
+    #: for it. Still required of anyone selling products -- enforced in the
+    #: controller, where the business type is known. A client that always
+    #: sends it, including the shipped mobile app, is unaffected.
+    business_category: Annotated[str | None, Form(max_length=120)] = None,
     #: Comma-separated: "products", "services", or both. Optional and
     #: defaulting to products, so a client that predates the business-type
     #: step -- including the shipped mobile app -- keeps applying exactly as
@@ -203,9 +208,25 @@ async def create_vendor_application(
     store_description: Annotated[str | None, Form(max_length=1000)] = None,
     ghana_card_number: Annotated[str | None, Form(max_length=60)] = None,
     business_registration_number: Annotated[str | None, Form(max_length=120)] = None,
+    #: Slugs from `service_categories`, comma-separated; the first is the
+    #: primary trade. Required when the application offers services, and
+    #: validated against the table -- never taken on trust from the form.
+    service_category_ids: Annotated[str | None, Form(max_length=400)] = None,
+    #: Newline-separated, not comma: areas and credentials are written by hand
+    #: and routinely contain commas ("Accra, Greater Accra").
+    service_areas: Annotated[str | None, Form(max_length=3000)] = None,
+    qualifications: Annotated[str | None, Form(max_length=2200)] = None,
+    #: Comma-separated subset of provider | customer | remote | agreed.
+    service_location_modes: Annotated[str | None, Form(max_length=80)] = None,
+    years_experience: Annotated[str | None, Form(max_length=12)] = None,
+    #: Null means the question was not asked. False is a complete answer: a
+    #: mobile trade has nowhere for a customer to visit.
+    has_physical_premises: Annotated[bool | None, Form()] = None,
     logo_image: UploadFile | None = File(default=None),
     banner_image: UploadFile | None = File(default=None),
     shop_image: UploadFile | None = File(default=None),
+    #: Photographs of finished work -- a provider's shop front.
+    portfolio_images: list[UploadFile] | None = File(default=None),
 ):
     return await submit_vendor_application(
         db,
@@ -235,6 +256,13 @@ async def create_vendor_application(
         logo_image=logo_image,
         banner_image=banner_image,
         shop_image=shop_image,
+        service_category_ids=service_category_ids,
+        service_areas=service_areas,
+        service_location_modes=service_location_modes,
+        years_experience=years_experience,
+        qualifications=qualifications,
+        has_physical_premises=has_physical_premises,
+        portfolio_images=portfolio_images,
     )
 
 

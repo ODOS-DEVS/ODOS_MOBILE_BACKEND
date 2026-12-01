@@ -2,7 +2,16 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -59,7 +68,50 @@ class VendorApplication(Base):
         server_default="{products}",
     )
     business_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    #: The product taxonomy. A services-only application has no shelf to put
+    #: itself on, so it carries its primary service category's title here --
+    #: the column is NOT NULL and every admin list reads it, and an empty
+    #: string would be worse than the honest answer.
     business_category: Mapped[str] = mapped_column(String(120), nullable=False)
+
+    # --- What a service business is asked instead --------------------------
+    # All null on a product-only application, which is every application that
+    # existed before this shipped. A shop is never asked any of them, and a
+    # provider is never asked for a market stall or a shop photo.
+
+    #: Slugs from `service_categories`, the same admin-managed taxonomy the
+    #: public marketplace browses by. Never a free-text trade name: an
+    #: application that cannot be found under a real category cannot be found.
+    service_category_ids: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(60)), nullable=True
+    )
+    #: Towns and neighbourhoods the provider will travel to, in their own
+    #: words. Coverage is the question a shop answers with a market stall.
+    service_areas: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(120)), nullable=True
+    )
+    #: Where the work happens: provider | customer | remote | agreed. Mirrors
+    #: `LOCATION_MODES` in app/models/service.py so a listing created later
+    #: inherits terms the booking flow already understands.
+    service_location_modes: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(20)), nullable=True
+    )
+    years_experience: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Certifications, licences, training. Free-form because Ghana's trades
+    #: are not uniformly licensed and a dropdown would exclude most of them.
+    qualifications: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(200)), nullable=True
+    )
+    #: Whether customers can visit. False is a complete answer -- a mobile
+    #: plumber has no premises -- so null means "not asked", not "no".
+    has_physical_premises: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True
+    )
+    #: Photographs of finished work, which is what a provider has instead of a
+    #: shop front. Reviewed by the verification team like any other evidence.
+    portfolio_image_urls: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(500)), nullable=True
+    )
     business_description: Mapped[str] = mapped_column(String(1000), nullable=False)
     phone_number: Mapped[str] = mapped_column(String(30), nullable=False)
     whatsapp_number: Mapped[str | None] = mapped_column(String(30), nullable=True)

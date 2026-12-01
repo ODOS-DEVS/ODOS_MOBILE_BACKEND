@@ -40,11 +40,42 @@ class VendorApplicationRead(BaseModel):
     logo_image_url: str | None
     banner_image_url: str | None
     shop_image_url: str | None
+
+    # --- The service half of the application --------------------------
+    # Every one of these is null on a product-only application. Defaulted so
+    # a client that predates them -- the shipped mobile app, the admin build
+    # in production right now -- parses the payload unchanged.
+    service_category_ids: list[str] = Field(default_factory=list)
+    service_areas: list[str] = Field(default_factory=list)
+    service_location_modes: list[str] = Field(default_factory=list)
+    years_experience: int | None = None
+    qualifications: list[str] = Field(default_factory=list)
+    has_physical_premises: bool | None = None
+    portfolio_image_urls: list[str] = Field(default_factory=list)
+
     rejection_reason: str | None
     reviewed_at: datetime | None
     submitted_at: datetime
     created_at: datetime
     updated_at: datetime
+
+    @field_validator(
+        "service_category_ids",
+        "service_areas",
+        "service_location_modes",
+        "qualifications",
+        "portfolio_image_urls",
+        mode="before",
+    )
+    @classmethod
+    def _null_array_is_empty(cls, value: list[str] | None) -> list[str]:
+        """A nullable array column reads as None, which is not a list.
+
+        The default only applies when the attribute is absent; it is present
+        and null here, so without this the response is `null` where the
+        client was promised `[]`.
+        """
+        return value or []
 
     model_config = ConfigDict(from_attributes=True)
 
