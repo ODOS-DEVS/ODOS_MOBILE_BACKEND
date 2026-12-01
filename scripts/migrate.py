@@ -23,8 +23,21 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-from sqlalchemy import create_engine
+# Running a script by path puts the *script's* directory on sys.path, not the
+# working directory -- so `python scripts/migrate.py` from /app cannot import
+# `app`. The container found this before I did: the first deploy of this file
+# crashed on `ModuleNotFoundError: No module named 'app'` while my local run
+# passed, because my shell happened to export PYTHONPATH.
+#
+# Fixed here rather than by demanding a particular invocation, so this works
+# the same as `python scripts/migrate.py`, `python -m scripts.migrate`, and
+# from any working directory.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from sqlalchemy import create_engine  # noqa: E402
 
 #: Any constant works as long as every replica agrees. Derived from the
 #: application name so this cannot collide with an advisory lock taken
@@ -86,6 +99,12 @@ def main() -> None:
             # same in the deploy log as it does on a laptop.
             result = subprocess.run(
                 [sys.executable, "-m", "alembic", "upgrade", "head"],
+                # Explicit cwd for the same reason as the sys.path line above:
+                # alembic finds alembic.ini relative to the working directory,
+                # so without this the script only works when invoked from the
+                # repo root. In the container that happens to be true; relying
+                # on it is how the next environment breaks.
+                cwd=REPO_ROOT,
                 check=False,
             )
             if result.returncode != 0:
