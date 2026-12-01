@@ -40,6 +40,7 @@ from app.controllers.service_controller import (
     list_provider_quotations,
     list_provider_services,
     list_provider_team,
+    list_public_team,
     provider_services_state,
     quote_service,
     remove_team_member,
@@ -65,6 +66,7 @@ from app.schemas.service import (
     BookingRead,
     BookingTransitionRequest,
     ProviderServicesState,
+    PublicTeamMemberRead,
     QuotationAcceptWrite,
     QuotationRead,
     QuotationRequestWrite,
@@ -122,6 +124,20 @@ def get_services(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/stores/{store_id}/team", response_model=list[PublicTeamMemberRead])
+def get_store_team(store_id: str, db: Session = Depends(get_db)):
+    """The people a provider has chosen to show.
+
+    Declared above `/{service_id}` on purpose: FastAPI matches in definition
+    order, and "stores" would otherwise be read as a service id.
+
+    Only members the provider marked public and still active. The shape
+    carries no phone number or email -- naming staff on a profile is not
+    publishing their contact details, and a customer reaches the business.
+    """
+    return list_public_team(db, store_id)
 
 
 @router.get("/{service_id}", response_model=ServiceDetailRead)
