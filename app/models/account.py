@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, Enum, Float, ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -40,6 +40,28 @@ class SavedAddress(Base):
     gps_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     city: Mapped[str] = mapped_column(String(120), nullable=False)
     region: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: Neighbourhood, where a street name alone will not find the place --
+    #: which in much of Ghana is most of the time.
+    area: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    house_number: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    #: "Opposite the filling station", "behind Accra Mall". Kept separate from
+    #: the map fields on purpose: a landmark is how a rider is actually
+    #: directed, and it is true whether or not it exists in any map database.
+    landmark: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: Anything else the rider needs -- gate codes, call-on-arrival, times.
+    delivery_instructions: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    # --- What the map knows, kept apart from what the customer typed ------
+    # Never overwrite the typed address with a geocoding result: a confident
+    # match is still a guess, and the person at the door knows better than
+    # the map does.
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: What the provider called this place, for showing back "is this right?"
+    formatted_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: Provider id, so a saved pin can be re-resolved later without guessing.
+    place_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+
     is_default: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false", nullable=False
     )

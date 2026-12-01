@@ -13,9 +13,23 @@ class AddressCreate(BaseModel):
     gps_code: str | None = Field(default=None, max_length=32)
     city: str = Field(min_length=2, max_length=120)
     region: str = Field(min_length=2, max_length=120)
+    area: str | None = Field(default=None, max_length=120)
+    house_number: str | None = Field(default=None, max_length=40)
+    landmark: str | None = Field(default=None, max_length=255)
+    delivery_instructions: str | None = Field(default=None, max_length=500)
+    #: Only ever set from a result the customer confirmed. The API never
+    #: geocodes on their behalf and overwrites what they typed.
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    formatted_address: str | None = Field(default=None, max_length=500)
+    place_id: str | None = Field(default=None, max_length=160)
     is_default: bool = False
 
-    @field_validator("label", "full_name", "phone", "street", "gps_code", "city", "region", mode="before")
+    @field_validator(
+        "label", "full_name", "phone", "street", "gps_code", "city", "region",
+        "area", "house_number", "landmark", "delivery_instructions",
+        mode="before",
+    )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -43,6 +57,22 @@ class AddressCreate(BaseModel):
             raise ValueError("Phone number must be at least 10 digits.")
         return value
 
+    @field_validator("latitude", "longitude")
+    @classmethod
+    def reject_null_island(cls, value: float | None) -> float | None:
+        """0,0 is in the Gulf of Guinea, not Ghana.
+
+        The range check above already excludes impossible coordinates. This
+        catches the likelier mistake: a form that submitted empty numbers as
+        zeros, which would quietly pin every such address to the same point
+        in the Atlantic and send riders nowhere.
+        """
+        if value is None:
+            return None
+        if value == 0:
+            return None
+        return value
+
 
 class AddressUpdate(BaseModel):
     label: str | None = Field(default=None, max_length=80)
@@ -52,9 +82,23 @@ class AddressUpdate(BaseModel):
     gps_code: str | None = Field(default=None, max_length=32)
     city: str | None = Field(default=None, min_length=2, max_length=120)
     region: str | None = Field(default=None, min_length=2, max_length=120)
+    area: str | None = Field(default=None, max_length=120)
+    house_number: str | None = Field(default=None, max_length=40)
+    landmark: str | None = Field(default=None, max_length=255)
+    delivery_instructions: str | None = Field(default=None, max_length=500)
+    #: Only ever set from a result the customer confirmed. The API never
+    #: geocodes on their behalf and overwrites what they typed.
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    formatted_address: str | None = Field(default=None, max_length=500)
+    place_id: str | None = Field(default=None, max_length=160)
     is_default: bool | None = None
 
-    @field_validator("label", "full_name", "phone", "street", "gps_code", "city", "region", mode="before")
+    @field_validator(
+        "label", "full_name", "phone", "street", "gps_code", "city", "region",
+        "area", "house_number", "landmark", "delivery_instructions",
+        mode="before",
+    )
     @classmethod
     def strip_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -82,6 +126,16 @@ class AddressRead(BaseModel):
     gps_code: str | None
     city: str
     region: str
+    # Defaulted throughout so a client that predates these -- the shipped
+    # mobile app -- keeps parsing the payload unchanged.
+    area: str | None = None
+    house_number: str | None = None
+    landmark: str | None = None
+    delivery_instructions: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    formatted_address: str | None = None
+    place_id: str | None = None
     is_default: bool
     created_at: datetime
     updated_at: datetime
