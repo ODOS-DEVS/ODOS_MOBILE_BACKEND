@@ -298,6 +298,66 @@ class Service(Base):
     )
 
 
+class ProviderTeamMember(Base):
+    """A person who does the work for a provider.
+
+    A one-person trade never touches this. It exists for the salon with four
+    stylists and the cleaning firm with a crew: the diary is meaningless if
+    every booking belongs to "the business" and nobody can tell who is
+    actually going.
+
+    Deliberately not a user account. Most staff in these businesses do not
+    have an ODOS login and do not want one, and requiring a sign-up before a
+    provider can write down who works for them would mean the feature goes
+    unused. `user_id` is there for the ones who later do.
+    """
+
+    __tablename__ = "provider_team_members"
+    __table_args__ = (
+        Index("ix_provider_team_members_store_active", "store_id", "is_active"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    store_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("stores.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    #: Set only when this person also has an ODOS account. Nullable and
+    #: ON DELETE SET NULL: deleting a user must not erase the business's
+    #: record of who did the work.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    full_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    #: What they do, in the provider's words -- "Senior stylist", "Apprentice".
+    role_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    phone_number: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: Free-form, same reasoning as provider credentials: Ghana's trades are
+    #: not uniformly certified and a fixed list would exclude most answers.
+    specialties: Mapped[list[str] | None] = mapped_column(ARRAY(String(120)), nullable=True)
+    #: Whether this person is shown on the public profile. Off by default:
+    #: naming an employee publicly is the provider's decision to make, not a
+    #: side effect of adding them to a rota.
+    is_public: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    #: Soft state rather than deletion, so bookings already assigned to
+    #: someone who has left still say who did the work.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    store: Mapped["Store"] = relationship()
+
+
 class ServiceImage(Base):
     """Gallery and portfolio frames for a listing."""
 
@@ -607,6 +667,20 @@ class Booking(Base):
     addons: Mapped[list["BookingAddon"]] = relationship(
         back_populates="booking", cascade="all, delete-orphan"
     )
+    #: Who is actually going. Null means the provider has not said, which is
+    #: every booking for a one-person trade and the normal state for a new one.
+    #: ON DELETE SET NULL via the FK: removing a team member must not remove
+    #: the booking.
+    assigned_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("provider_team_members.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    assigned_member: Mapped["ProviderTeamMember | None"] = relationship(
+        lazy="selectin", viewonly=True
+    )
+
     status_history: Mapped[list["BookingStatusEvent"]] = relationship(
         back_populates="booking",
         cascade="all, delete-orphan",

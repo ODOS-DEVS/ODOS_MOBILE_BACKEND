@@ -19,11 +19,13 @@ from app.controllers.booking_payment_controller import (
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
+    assign_booking_member,
     confirm_booking_work,
     create_customer_booking,
     create_provider_service,
     create_quotation_request,
     create_service_review,
+    create_team_member,
     decline_customer_quotation,
     enable_provider_services,
     get_booking,
@@ -37,14 +39,17 @@ from app.controllers.service_controller import (
     list_provider_bookings,
     list_provider_quotations,
     list_provider_services,
+    list_provider_team,
     provider_services_state,
     quote_service,
+    remove_team_member,
     replace_availability_rules,
     search_services,
     send_provider_quotation,
     set_service_status,
     transition_booking,
     update_provider_service,
+    update_team_member,
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
@@ -71,6 +76,8 @@ from app.schemas.service import (
     ServiceSummaryRead,
     ServiceWrite,
     SlotRead,
+    TeamMemberRead,
+    TeamMemberWrite,
 )
 
 router = APIRouter(prefix="/services", tags=["services"])
@@ -441,3 +448,57 @@ def post_send_quotation(
 ):
     """Answer a request with a price."""
     return send_provider_quotation(db, quotation_id, payload, current_user)
+
+
+# ---------------------------------------------------------------- team
+
+
+@vendor_router.get("/team/members", response_model=list[TeamMemberRead])
+def get_team(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_provider_team(db, current_user)
+
+
+@vendor_router.post(
+    "/team/members",
+    response_model=TeamMemberRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_team_member(
+    payload: TeamMemberWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return create_team_member(db, payload, current_user)
+
+
+@vendor_router.patch("/team/members/{member_id}", response_model=TeamMemberRead)
+def patch_team_member(
+    member_id: str,
+    payload: TeamMemberWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return update_team_member(db, member_id, payload, current_user)
+
+
+@vendor_router.delete("/team/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_team_member(
+    member_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    remove_team_member(db, member_id, current_user)
+
+
+@vendor_router.post("/bookings/{booking_id}/assignee", response_model=BookingRead)
+def post_booking_assignee(
+    booking_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    member_id: Annotated[str | None, Query()] = None,
+    db: Session = Depends(get_db),
+):
+    """Say who is going. Omit `member_id` to clear the assignment."""
+    return assign_booking_member(db, booking_id, member_id, current_user)

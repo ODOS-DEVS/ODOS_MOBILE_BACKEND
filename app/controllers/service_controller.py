@@ -28,6 +28,7 @@ from app.models import User
 from app.models.catalog import Store
 from app.models.service import (
     Booking,
+    ProviderTeamMember,
     Service,
     ServiceAvailabilityException,
     ServiceAvailabilityRule,
@@ -869,3 +870,154 @@ def decline_customer_quotation(
     db.commit()
     db.refresh(quotation)
     return quotation
+
+
+# ---------------------------------------------------------------- team
+
+
+def _owned_team_member(db: Session, member_id: str, user: User) -> ProviderTeamMember:
+    """One of this provider's own people, or a 404.
+
+    Scoped through `_provider_store` rather than looked up by id alone: the id
+    arrives from the client, and without the store check a provider could edit
+    or delete a competitor's staff record by guessing a UUID.
+    """
+    store = _provider_store(db, user)
+    member = db.scalar(
+        select(ProviderTeamMember).where(
+            ProviderTeamMember.id == member_id,
+            ProviderTeamMember.store_id == store.id,
+        )
+    )
+    if member is None:
+        raise _not_found("That team member was not found.")
+    return member
+
+
+def list_provider_team(db: Session, user: User) -> list[ProviderTeamMember]:
+    store = _provider_store(db, user)
+    return list(
+        db.scalars(
+            select(ProviderTeamMember)
+            .where(ProviderTeamMember.store_id == store.id)
+            .order_by(
+                # Inactive last: the rota is the point of the page, and people
+                # who have left are history rather than choices.
+                ProviderTeamMember.is_active.desc(),
+                ProviderTeamMember.sort_order.asc(),
+                ProviderTeamMember.full_name.asc(),
+            )
+        ).all()
+    )
+
+
+def create_team_member(db: Session, payload, user: User) -> ProviderTeamMember:
+    store = _provider_store(db, user)
+    member = ProviderTeamMember(
+        store_id=store.id,
+        full_name=payload.full_name.strip(),
+        role_title=payload.role_title,
+        phone_number=payload.phone_number,
+        email=payload.email,
+        avatar_url=payload.avatar_url,
+        specialties=payload.specialties or None,
+        is_public=payload.is_public,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    db.add(member)
+    db.commit()
+    db.refresh(member)
+    return member
+
+
+def update_team_member(db: Session, member_id: str, payload, user: User) -> ProviderTeamMember:
+    member = _owned_team_member(db, member_id, user)
+    member.full_name = payload.full_name.strip()
+    member.role_title = payload.role_title
+    member.phone_number = payload.phone_number
+    member.email = payload.email
+    member.avatar_url = payload.avatar_url
+    member.specialties = payload.specialties or None
+    member.is_public = payload.is_public
+    member.is_active = payload.is_active
+    member.sort_order = payload.sort_order
+    db.commit()
+    db.refresh(member)
+    return member
+
+
+def remove_team_member(db: Session, member_id: str, user: User) -> None:
+    """Take someone off the team.
+
+    A member with work against their name is deactivated rather than deleted.
+    The booking's FK would survive either way -- it is ON DELETE SET NULL --
+    but the answer to "who did this job" would quietly become "nobody", and
+    that answer is worth keeping after someone leaves.
+    """
+    member = _owned_team_member(db, member_id, user)
+    assigned = db.scalar(
+        select(func.count(Booking.id)).where(Booking.assigned_member_id == member.id)
+    )
+    if assigned:
+        member.is_active = False
+    else:
+        db.delete(member)
+    db.commit()
+
+
+def assign_booking_member(
+    db: Session,
+    booking_id: str,
+    member_id: str | None,
+    user: User,
+) -> Booking:
+    """Say who is going, or clear it.
+
+    `member_id` of None unassigns, which is a real action: a provider who
+    assigned the wrong person needs a way back to "not decided yet" without
+    inventing a placeholder.
+    """
+    store = _provider_store(db, user)
+    booking = db.scalar(
+        select(Booking).where(Booking.id == booking_id, Booking.store_id == store.id)
+    )
+    if booking is None:
+        raise _not_found("That booking was not found.")
+
+    if member_id is None:
+        booking.assigned_member_id = None
+    else:
+        member = db.scalar(
+            select(ProviderTeamMember).where(
+                ProviderTeamMember.id == member_id,
+                ProviderTeamMember.store_id == store.id,
+            )
+        )
+        if member is None:
+            raise _not_found("That team member was not found.")
+        if not member.is_active:
+            raise _bad_request("That team member is no longer active.")
+        booking.assigned_member_id = member.id
+
+    db.commit()
+    db.refresh(booking)
+    return booking
+
+
+def list_public_team(db: Session, store_id: str) -> list[ProviderTeamMember]:
+    """The team a customer may see: active, and flagged public by the provider."""
+    return list(
+        db.scalars(
+            select(ProviderTeamMember)
+            .where(
+                ProviderTeamMember.store_id == store_id,
+                ProviderTeamMember.is_active.is_(True),
+                ProviderTeamMember.is_public.is_(True),
+            )
+            .order_by(
+                ProviderTeamMember.sort_order.asc(),
+                ProviderTeamMember.full_name.asc(),
+            )
+        ).all()
+    )

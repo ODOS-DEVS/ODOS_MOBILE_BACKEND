@@ -311,6 +311,85 @@ class BookingStatusEventRead(BaseModel):
     created_at: datetime
 
 
+# ---------------------------------------------------------------- team
+
+class TeamMemberWrite(BaseModel):
+    """What a provider sends when adding or editing someone on their team."""
+
+    full_name: str = Field(min_length=2, max_length=160)
+    role_title: str | None = Field(default=None, max_length=120)
+    phone_number: str | None = Field(default=None, max_length=30)
+    email: str | None = Field(default=None, max_length=255)
+    avatar_url: str | None = Field(default=None, max_length=500)
+    specialties: list[str] = Field(default_factory=list, max_length=10)
+    #: Off unless asked for. Naming an employee on a public page is the
+    #: provider's decision, not a side effect of adding them to a rota.
+    is_public: bool = False
+    is_active: bool = True
+    sort_order: int = 0
+
+    @field_validator("role_title", "phone_number", "email", "avatar_url", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+    @field_validator("specialties", mode="before")
+    @classmethod
+    def _clean_specialties(cls, value: list[str] | None) -> list[str]:
+        seen: list[str] = []
+        for entry in value or []:
+            cleaned = " ".join(str(entry).split())[:120]
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen[:10]
+
+
+class TeamMemberRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    store_id: str
+    user_id: uuid.UUID | None = None
+    full_name: str
+    role_title: str | None = None
+    phone_number: str | None = None
+    email: str | None = None
+    avatar_url: str | None = None
+    specialties: list[str] = Field(default_factory=list)
+    is_public: bool = False
+    is_active: bool = True
+    sort_order: int = 0
+
+    @field_validator("specialties", mode="before")
+    @classmethod
+    def _null_is_empty(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
+
+class PublicTeamMemberRead(BaseModel):
+    """The team as a customer sees it.
+
+    Contact details are deliberately absent. A provider listing their staff on
+    a profile is not consenting to publish those people's phone numbers, and
+    the customer reaches the business, not the individual.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    full_name: str
+    role_title: str | None = None
+    avatar_url: str | None = None
+    specialties: list[str] = Field(default_factory=list)
+
+    @field_validator("specialties", mode="before")
+    @classmethod
+    def _null_is_empty(cls, value: list[str] | None) -> list[str]:
+        return value or []
+
+
 class BookingRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -341,6 +420,14 @@ class BookingRead(BaseModel):
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
     has_review: bool = False
+    #: Who is going, when the provider has said. Null is the normal state and
+    #: the only one a one-person trade ever has. Defaulted so a client that
+    #: has never seen the field keeps parsing the payload.
+    #:
+    #: Carries no contact details: the customer reaches the business, not the
+    #: individual, and a provider naming their staff is not publishing those
+    #: people's phone numbers.
+    assigned_member: PublicTeamMemberRead | None = None
     addons: list[BookingAddonRead] = []
 
 
