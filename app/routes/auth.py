@@ -6,11 +6,13 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.controllers.auth_controller import (
-    get_user_verified_phones,
     apple_auth_user,
+    confirm_email_verification,
+    get_user_verified_phones,
     google_auth_user,
     login_user,
     request_password_reset,
+    resend_email_verification_public,
     resend_verification_code,
     reset_password,
     send_phone_verification_code_for_user,
@@ -23,27 +25,31 @@ from app.controllers.auth_controller import (
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import (
-    limit_forgot_password,
     limit_apple_auth,
+    limit_forgot_password,
     limit_google_auth,
     limit_login,
     limit_resend_email_verification,
+    limit_resend_email_verification_by_email,
     limit_reset_password,
     limit_send_phone_code,
     limit_signup,
     limit_verify_email,
+    limit_verify_email_by_email,
     limit_verify_phone,
     limit_verify_reset_code,
 )
 from app.models import User
 from app.schemas.user import (
-    AuthToken,
-    ForgotPasswordRequest,
     AppleAuthRequest,
+    AuthToken,
+    ConfirmEmailVerificationRequest,
+    ForgotPasswordRequest,
     GoogleAuthRequest,
     LogoutResponse,
     MessageResponse,
     PasswordResetTokenResponse,
+    ResendEmailVerificationRequest,
     ResetPasswordRequest,
     SendPhoneVerificationRequest,
     UserCreate,
@@ -158,6 +164,31 @@ def reset_password_route(
 ):
     limit_reset_password(request)
     return reset_password(db, payload)
+
+
+@router.post("/verify-email/confirm", response_model=AuthToken)
+def confirm_email_verification_route(
+    payload: ConfirmEmailVerificationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Verify an email and sign in, for an account that cannot log in yet.
+
+    The authenticated `/verify-email` above stays exactly as it is -- the
+    mobile app verifies from inside a session and must keep working.
+    """
+    limit_verify_email_by_email(request, payload.email)
+    return confirm_email_verification(db, payload, request=request)
+
+
+@router.post("/verify-email/resend", response_model=MessageResponse)
+def resend_email_verification_public_route(
+    payload: ResendEmailVerificationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    limit_resend_email_verification_by_email(request, payload.email)
+    return resend_email_verification_public(db, payload)
 
 
 @router.post("/resend-verification-code", response_model=MessageResponse)

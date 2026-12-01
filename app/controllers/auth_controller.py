@@ -38,6 +38,8 @@ from app.schemas.user import (
     GoogleAuthRequest,
     MessageResponse,
     PasswordResetTokenResponse,
+    ConfirmEmailVerificationRequest,
+    ResendEmailVerificationRequest,
     ResetPasswordRequest,
     SendPhoneVerificationRequest,
     UserCreate,
@@ -823,6 +825,101 @@ def verify_user_email(
     db.refresh(user)
     _dispatch_email_verified_success(user)
     return user
+
+
+def confirm_email_verification(
+    db: Session,
+    payload: "ConfirmEmailVerificationRequest",
+    request: Request | None = None,
+) -> AuthToken:
+    """Verify an email without a session, and sign the account in.
+
+    Needed because enforcement created a deadlock: an unverified account
+    cannot log in, and the authenticated verify endpoint needs a login. The
+    six-digit code is the secret here, exactly as it is in the password-reset
+    code step, and it is single-use, time-limited and rate-limited by IP and
+    address.
+
+    Returning a session is the point. The alternative is verifying and then
+    asking for the password again on the next screen, which is a worse
+    experience for no security gain -- they have just proven control of both
+    the password (at signup) and the inbox.
+
+    That is also exactly why this must never return a session without
+    checking a live code: it is an unauthenticated endpoint that mints
+    logins, and the code is the whole of the proof.
+    """
+    normalized_email = payload.email.lower()
+    user = db.scalar(select(User).where(User.email == normalized_email))
+
+    # Deliberately the same refusal whether the address is unknown or the code
+    # is wrong: this endpoint takes no password, so distinguishing them would
+    # turn it into a way to discover who has an ODOS account.
+    generic = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="That code is incorrect or has expired. Request a new one.",
+    )
+    if not user or not user.is_active:
+        raise generic
+
+    # NOT short-circuited on `is_verified`. Returning a session for an
+    # already-verified account without checking the code would hand anyone who
+    # knows a registered address a valid login for it -- this endpoint takes
+    # no password, so the code is the only thing being proven. An account that
+    # is already verified has no live code, so it falls through to the generic
+    # refusal below and signs in with its password like anyone else.
+    if not user.email_verification_code_hash or not user.email_verification_expires_at:
+        raise generic
+    if user.email_verification_expires_at < datetime.now(UTC):
+        raise generic
+    if user.email_verification_code_hash != _hash_email_verification_code(normalized_email, payload.code):
+        raise generic
+
+    user.is_verified = True
+    _clear_email_verification_code(user)
+    db.commit()
+    db.refresh(user)
+
+    try:
+        send_email_verified_success(to_email=user.email, to_name=user.full_name)
+    except Exception:  # noqa: BLE001 - a confirmation email must not undo the verification
+        logger.warning("Could not send the email-verified confirmation to %s", user.id)
+
+    return build_auth_token(
+        db, user, request=request, login_event_type=USER_LOGIN, login_method="email_verification"
+    )
+
+
+def resend_email_verification_public(
+    db: Session,
+    payload: "ResendEmailVerificationRequest",
+) -> MessageResponse:
+    """Resend without a session, answering the same way regardless.
+
+    Neutral response for the same reason `forgot-password` is neutral: an
+    endpoint that takes only an address must not report whether that address
+    is registered.
+    """
+    neutral = MessageResponse(
+        message="If that address needs verifying, a new code is on its way."
+    )
+    normalized_email = payload.email.lower()
+    user = db.scalar(select(User).where(User.email == normalized_email))
+    if not user or not user.is_active or user.is_verified:
+        return neutral
+
+    try:
+        _enforce_resend_cooldown(user.email_verification_sent_at)
+    except HTTPException:
+        # The cooldown is real, but saying "wait 48 seconds" here would
+        # confirm the address exists. The limiter above already caps abuse.
+        return neutral
+
+    code = _set_email_verification_code(user)
+    db.commit()
+    db.refresh(user)
+    _dispatch_email_verification_code(user=user, code=code, strict=False)
+    return neutral
 
 
 def resend_verification_code(db: Session, user: User) -> MessageResponse:

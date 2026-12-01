@@ -191,6 +191,36 @@ def limit_verify_reset_code(request: Request, email: str) -> None:
     )
 
 
+def limit_verify_email_by_email(request: Request, email: str) -> None:
+    """For the unauthenticated confirm step.
+
+    The authenticated limiter keys on the user, which an account that cannot
+    sign in does not have. Same shape and the same numbers as the reset-code
+    limiter next door, because it guards the same thing: a six-digit secret
+    that someone could otherwise sit and guess.
+    """
+    ip = client_ip(request)
+    email_key = email.strip().lower()
+    enforce_rate_limits_with_memory_fallback(
+        [
+            RateLimitRule("auth:verify-email-confirm:ip", ip, 10, 900),
+            RateLimitRule("auth:verify-email-confirm:email", email_key, 5, 900),
+        ]
+    )
+
+
+def limit_resend_email_verification_by_email(request: Request, email: str) -> None:
+    """Stricter than the confirm limiter: each call sends real mail."""
+    ip = client_ip(request)
+    email_key = email.strip().lower()
+    enforce_rate_limits_with_memory_fallback(
+        [
+            RateLimitRule("auth:resend-email-public:ip", ip, 5, 900),
+            RateLimitRule("auth:resend-email-public:email", email_key, 3, 900),
+        ]
+    )
+
+
 def limit_reset_password(request: Request) -> None:
     enforce_rate_limits_with_memory_fallback(
         [

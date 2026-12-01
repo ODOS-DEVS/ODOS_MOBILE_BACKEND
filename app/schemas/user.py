@@ -64,6 +64,23 @@ class VerifyEmailRequest(BaseModel):
     code: str = Field(pattern=r"^\d{6}$")
 
 
+class ConfirmEmailVerificationRequest(BaseModel):
+    """Verifying without a session.
+
+    An account that has not verified cannot log in, so it has no bearer token
+    to present -- the authenticated `/auth/verify-email` is unreachable
+    exactly when it is needed. Same shape as the password-reset code step,
+    which has always worked this way for the same reason.
+    """
+
+    email: EmailStr
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+class ResendEmailVerificationRequest(BaseModel):
+    email: EmailStr
+
+
 class SendPhoneVerificationRequest(BaseModel):
     phone_number: str = Field(min_length=7, max_length=30)
     link_to_profile: bool = True
