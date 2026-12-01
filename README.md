@@ -157,20 +157,29 @@ Always read a generated migration before committing it. Autogenerate is good
 at columns and bad at intent — it will happily produce a drop-and-recreate for
 something that wanted an `ALTER`.
 
-**Deploys run migrations via a Coolify pre-deploy hook**, not from the image.
-The Dockerfile deliberately does not run alembic — with more than one replica
-every container would race to `alembic upgrade head` on boot. Instead Coolify
-executes it once, before the new build starts, under Deployment lifecycle. You
-can see it at the top of any deployment log:
+**The image migrates before it serves.** `scripts/migrate.py` runs
+`alembic upgrade head` behind a Postgres advisory lock, and the Dockerfile CMD
+will not start uvicorn until it exits 0.
 
-```
-[CMD]: docker exec … sh -c 'alembic upgrade head'
-```
+This used to be a Coolify pre-deploy hook instead, on the reasoning that with
+more than one replica every container would race to migrate. The reasoning was
+sound and the arrangement still failed twice, the same way both times: the hook
+was not running, the image booted anyway, and the API 500'd on the first query
+touching a missing column while `/api/health` stayed green. First
+`stores.offerings`, then `stores.provider_service_areas` on 1 December 2026.
 
-So a schema change ships with its deploy. If that hook is ever removed, it
-goes back to being manual — and skipping it has caused an outage before, where
-the API booted fine and then 500'd on the first query touching a missing
-column.
+A default that silently serves a broken API when a hook is missing is the wrong
+default however good its reasoning, so the race is now solved rather than
+avoided. The advisory lock means exactly one container migrates and the rest
+wait for it, which is safe at any replica count and needs nothing configured on
+the platform. If the migration fails, the container exits instead of serving
+code its schema cannot support.
+
+A pre-deploy hook is still *better* where it works, because it fails the deploy
+before any new container takes traffic. If you keep one, point it at
+`python scripts/migrate.py` rather than bare alembic so both paths behave
+identically; the image will then find the database at head and start straight
+away.
 
 ## Deployment
 
@@ -183,8 +192,15 @@ broke on 1 October 2026 when mise could no longer fetch a precompiled Python
 3.13.16 — a failure with no connection to anything in this repository, and one
 that only appeared once the build cache for that step expired.
 
+Nothing in this repository can trigger a deploy: there is no CI workflow, no
+deploy webhook and no Coolify token checked in. Shipping is a Deploy in the
+Coolify dashboard, by hand.
+
 Worth knowing:
 
+- A push does **not** deploy on its own. On 1 December 2026 four backend
+  commits sat pushed and unshipped for over half an hour; the way to tell is
+  `/openapi.json`, which shows the schema the running image actually has.
 - Changing an environment variable needs a **Redeploy**, not a Restart. A
   "Changes pending" badge means the running container is still on the old
   values.
