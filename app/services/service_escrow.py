@@ -19,7 +19,7 @@ already does, and finance has one mental model rather than two.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -45,7 +45,7 @@ class EscrowError(RuntimeError):
 def start_hold(booking: Booking, *, now: datetime | None = None) -> None:
     """Begin the grace window. Called when the provider completes the work."""
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     booking.work_completed_at = moment
     booking.auto_release_at = moment + timedelta(hours=ESCROW_GRACE_HOURS)
 
@@ -66,7 +66,7 @@ def confirm_and_release(
         # raced the sweeper. Neither should pay twice.
         return 0.0
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     if reason == RELEASE_CUSTOMER_CONFIRMED:
         booking.customer_confirmed_at = moment
 
@@ -84,7 +84,7 @@ def release_due_holds(db: Session, *, now: datetime | None = None) -> int:
     the order side.
     """
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     due = db.scalars(
         select(Booking).where(
             Booking.status == "completed",
@@ -138,7 +138,7 @@ def process_booking_escrow_release() -> None:
     logger = logging.getLogger(__name__)
     db = SessionLocal()
     try:
-        moment = datetime.now(timezone.utc)
+        moment = datetime.now(UTC)
         due = db.scalars(
             select(Booking).where(
                 Booking.status == "completed",

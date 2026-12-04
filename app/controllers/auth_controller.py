@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.controllers.notification_controller import create_notification_event
+from app.core.apple_auth import apple_email_is_verified, verify_apple_identity_token
 from app.core.auth import raise_account_blocked
 from app.core.config import settings
 from app.core.event_types import (
@@ -19,7 +20,6 @@ from app.core.event_types import (
     USER_LOGIN_FAILED,
     USER_SIGNUP,
 )
-from app.core.apple_auth import apple_email_is_verified, verify_apple_identity_token
 from app.core.google_auth import verify_google_identity_token
 from app.core.phone import normalize_ghana_phone
 from app.core.security import (
@@ -32,13 +32,13 @@ from app.core.security import (
 from app.helpers.event_context import request_ip, request_user_agent
 from app.models import AuthProvider, User, UserAuthAccount, UserRole
 from app.schemas.user import (
-    AuthToken,
-    ForgotPasswordRequest,
     AppleAuthRequest,
+    AuthToken,
+    ConfirmEmailVerificationRequest,
+    ForgotPasswordRequest,
     GoogleAuthRequest,
     MessageResponse,
     PasswordResetTokenResponse,
-    ConfirmEmailVerificationRequest,
     ResendEmailVerificationRequest,
     ResetPasswordRequest,
     SendPhoneVerificationRequest,
