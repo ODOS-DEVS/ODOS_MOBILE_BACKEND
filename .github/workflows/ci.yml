@@ -67,7 +67,7 @@ jobs:
           pip install ruff pytest
 
       - name: Lint
-        run: ruff check app
+        run: python -m ruff check app
 
       - name: Tests
         # One deselection, deliberately narrow and documented rather than
@@ -85,7 +85,7 @@ jobs:
         # to settle by editing the assertion to make CI green. Resolve it,
         # then delete this flag.
         run: >-
-          pytest -q
+          python -m pytest -q
           --deselect tests/test_admin_services.py::TestRouteGuards::test_category_management_sits_behind_the_catalog_band
 
       # The migration chain is the thing most likely to break a deploy, and
