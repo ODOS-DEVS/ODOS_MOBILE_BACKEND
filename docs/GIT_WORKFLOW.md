@@ -24,7 +24,58 @@ from `main`, and a `production` branch that deployed nothing would be a lie
 about which code is live. If the deploy is ever repointed, rename then, and
 change this table in the same commit.
 
-Never commit directly to `main`.
+Never author commits on `main`. Releases and hotfixes arrive there by
+merge, never by editing the branch in place.
+
+## What is enforced
+
+These are GitHub rulesets, identical in all four repositories. They are not
+advice — pushes that break them are rejected.
+
+| | `main` | `develop` | `staging` |
+|---|---|---|---|
+| Branch cannot be deleted | yes | yes | yes |
+| Force-push blocked | yes | yes | yes |
+| CI (`validate`) must pass | yes | yes | — |
+| Pull request required | — | yes | — |
+
+Required approvals are **0** everywhere. The pull request exists to create a
+diff and a record, not to wait for a second person — on a team this size,
+requiring an approval would mean nothing could ever merge.
+
+### Why the three differ
+
+**`main` has no pull-request requirement** because releases merge into it
+directly and tagging follows immediately. The protection that matters there
+is the status check: GitHub will not accept a push to `main` unless that
+exact commit already has a passing `validate` run, so local work cannot
+reach production even by accident.
+
+**`develop` requires a pull request** because that is where day-to-day work
+lands, and a PR per change is what makes the history readable later.
+
+**`staging` has neither** on purpose. Step 6 of the normal path merges
+`develop` into `staging` directly; a status check or a PR requirement would
+block that merge whenever the two branches have diverged. `staging` deploys
+nowhere, so what it needs is protection from someone rewriting shared
+history, which is exactly what the two remaining rules give it.
+
+### The cost, stated plainly
+
+There is **no bypass list**. That means a hotfix cannot land on `main` until
+CI goes green on it — if production is down and the workflow takes five
+minutes, that is five minutes you cannot shortcut. This is a deliberate
+trade, not an oversight. If it ever bites during a real incident, the fix is
+to add `Repository admin` to the bypass list on `main` only, and to write
+down here that it was added and why.
+
+### Changing them
+
+Rulesets live in each repository under **Settings → Rules → Rulesets**. They
+cannot be changed from the command line without an authenticated `gh`, so
+they are edited by hand. If you change one, change this table in the same
+day — a protection doc that disagrees with the live rules is worse than no
+doc, because people trust it and plan around it.
 
 ## Temporary branches
 
