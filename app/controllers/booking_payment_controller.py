@@ -26,16 +26,20 @@ from app.core.config import settings
 from app.models import User
 from app.models.payment import PaymentTransaction
 from app.models.service import Booking
+from app.services.finance_math import round_money
 from app.services.kutanapay_service import (
     create_checkout as kutanapay_create_checkout,
+)
+from app.services.kutanapay_service import (
     ensure_kutanapay_configured,
+)
+from app.services.kutanapay_service import (
     generate_reference as generate_kutanapay_reference,
 )
 from app.services.service_booking_service import (
     BOOKING_PAYMENT_PROVIDER,
     mark_paid,
 )
-from app.services.finance_math import round_money
 from app.services.service_notifications import notify_booking_confirmed
 
 
@@ -237,6 +241,8 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
 
     from app.services.kutanapay_service import (
         get_checkout as kutanapay_get_checkout,
+    )
+    from app.services.kutanapay_service import (
         normalize_status as kutanapay_normalize_status,
     )
 

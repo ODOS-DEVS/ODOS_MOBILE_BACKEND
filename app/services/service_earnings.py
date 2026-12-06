@@ -14,7 +14,7 @@ the earlier deposit rules and for any future partial refund.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -47,7 +47,7 @@ def release_booking_earnings(db: Session, booking: Booking) -> float:
     if collected <= 0:
         # Nothing was taken through the platform -- a pay-in-person booking.
         # Mark it settled so the sweeper stops reconsidering it.
-        booking.earnings_released_at = datetime.now(timezone.utc)
+        booking.earnings_released_at = datetime.now(UTC)
         return 0.0
 
     # Release in proportion to what was actually collected, using the rate
@@ -76,5 +76,5 @@ def release_booking_earnings(db: Session, booking: Booking) -> float:
         )
     )
 
-    booking.earnings_released_at = datetime.now(timezone.utc)
+    booking.earnings_released_at = datetime.now(UTC)
     return net_amount

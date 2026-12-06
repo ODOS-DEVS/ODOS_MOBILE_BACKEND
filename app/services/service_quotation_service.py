@@ -14,7 +14,7 @@ customer accepts, and the customer cannot accept a figure that has expired.
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -112,7 +112,7 @@ def send_quotation(
     if amount is None or amount < 0:
         raise QuotationError("Enter the amount you are quoting.")
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     days = validity_days or DEFAULT_QUOTE_VALIDITY_DAYS
 
     quotation.quoted_amount = round_money(amount)
@@ -154,7 +154,7 @@ def accept_quotation(
     not depend on how the job was priced.
     """
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     _assert_acceptable(quotation, moment)
 
     service = db.get(Service, quotation.service_id)
@@ -219,7 +219,7 @@ def decline_quotation(quotation: ServiceQuotation, *, by_provider: bool = False)
 def expire_stale_quotations(db: Session, *, now: datetime | None = None) -> int:
     """Close quotes nobody acted on. Returns how many."""
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     stale = db.scalars(
         select(ServiceQuotation).where(
             ServiceQuotation.status == "sent",

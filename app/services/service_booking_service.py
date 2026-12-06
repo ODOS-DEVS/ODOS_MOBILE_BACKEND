@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -140,7 +140,7 @@ def record_status_change(
     )
     db.add(event)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     booking.status = to_status
     if to_status == "confirmed":
         booking.confirmed_at = now
@@ -226,7 +226,7 @@ def create_booking(
         provider_net_amount=quote.provider_net_amount,
         pricing_breakdown=quote.breakdown,
         payment_deadline_at=(
-            (now or datetime.now(timezone.utc)) + timedelta(minutes=PAYMENT_WINDOW_MINUTES)
+            (now or datetime.now(UTC)) + timedelta(minutes=PAYMENT_WINDOW_MINUTES)
             if status == "pending_payment"
             else None
         ),
@@ -335,7 +335,7 @@ def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
     expired so a scheduled task can log it.
     """
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     stale = db.scalars(
         select(Booking).where(
             Booking.status == "pending_payment",
