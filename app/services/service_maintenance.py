@@ -15,7 +15,7 @@ loudly on its own. These are tidying, and one failing must not stop the other.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ def process_services_maintenance() -> None:
 
     db = SessionLocal()
     try:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         try:
             expired_bookings = expire_stale_bookings(db, now=now)

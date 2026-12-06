@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -317,7 +317,7 @@ def resolve_dispute(
 def services_marketplace_overview(db: Session, *, window_days: int = 30) -> dict:
     """Counts an operator actually acts on, not vanity totals."""
 
-    since = datetime.now(timezone.utc) - timedelta(days=window_days)
+    since = datetime.now(UTC) - timedelta(days=window_days)
 
     def _count(stmt) -> int:
         return int(db.scalar(stmt) or 0)
