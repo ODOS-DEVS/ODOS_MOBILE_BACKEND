@@ -384,6 +384,18 @@ def _reconcile_payment_transaction(
     )
 
 
+def _ensure_gateway_available() -> None:
+    """Refuse checkout when no gateway can take the payment.
+
+    Skipped under simulation, which is permitted precisely because no gateway is
+    configured — the guard would otherwise reject every simulated checkout before it
+    began, which is exactly what it did on first deploy.
+    """
+    if settings.payments_are_simulated:
+        return
+    ensure_kutanapay_configured()
+
+
 def _simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
     """Stand in for KutanaPay where no gateway exists, returning its shape.
 
@@ -911,7 +923,7 @@ def create_kutanapay_checkout_session(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="In-app wallet payments must use POST /wallet/customer/checkout.",
         )
-    ensure_kutanapay_configured()
+    _ensure_gateway_available()
     _release_stale_checkouts(db, current_user)
 
     reference = generate_kutanapay_reference()
@@ -919,7 +931,9 @@ def create_kutanapay_checkout_session(
         db,
         current_user,
         payload,
-        payment_provider="kutanapay",
+        # Recorded as it happened: an order settled by the simulator was never
+        # near KutanaPay, and its record should not claim otherwise.
+        payment_provider="simulated" if settings.payments_are_simulated else "kutanapay",
         payment_reference=reference,
     )
 
