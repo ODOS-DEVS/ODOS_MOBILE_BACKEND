@@ -16,7 +16,7 @@ them.
 | Branch | What it is | Deploys to |
 |---|---|---|
 | `main` | Production. What real users are running. | Live, via Coolify |
-| `staging` | Integration testing before release. | Nothing yet — see DEPLOYMENT.md |
+| `staging` | Integration testing before release. | `staging.odos.market` + `appbe-staging.odos.market` |
 | `develop` | Where day-to-day work lands. | Nothing |
 
 **`main` is production.** Not a branch called `production` — Coolify builds
@@ -56,9 +56,10 @@ lands, and a PR per change is what makes the history readable later.
 
 **`staging` has neither** on purpose. Step 6 of the normal path merges
 `develop` into `staging` directly; a status check or a PR requirement would
-block that merge whenever the two branches have diverged. `staging` deploys
-nowhere, so what it needs is protection from someone rewriting shared
-history, which is exactly what the two remaining rules give it.
+block that merge whenever the two branches have diverged. Staging deploys to
+its own isolated environment where nothing can reach a customer, so what the
+branch needs is protection from someone rewriting shared history — which is
+exactly what the two remaining rules give it.
 
 ### The cost, stated plainly
 

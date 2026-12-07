@@ -1,0 +1,77 @@
+"""/api/health must say which code is running, and must not guess.
+
+Before this existed, the only way to tell staging from production was to
+compare the data each returned — which is how a staging API pointed at the
+production database went unnoticed for ten minutes. "Which commit is live?"
+is the first question during an incident and it had no answer.
+
+Coolify injects SOURCE_COMMIT and COOLIFY_BRANCH into the running container.
+Nothing else does: not a laptop, not CI, not another host. So the absent case
+is the common one and has to read as "unknown" rather than as an empty string
+that a reader could mistake for a real value.
+"""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.routes import health as health_module
+
+
+def build_client(monkeypatch, *, commit: str, branch: str) -> TestClient:
+    base = {
+        "database_url": "postgresql+psycopg://u:p@localhost:5432/db",
+        "secret_key": "x" * 32,
+        "jwt_algorithm": "HS256",
+        "access_token_expire_minutes": 30,
+    }
+    monkeypatch.setattr(
+        health_module,
+        "settings",
+        Settings(**base, source_commit=commit, coolify_branch=branch),
+    )
+    app = FastAPI()
+    app.include_router(health_module.router, prefix="/api")
+    return TestClient(app)
+
+
+def test_reports_the_short_commit_and_branch(monkeypatch):
+    client = build_client(
+        monkeypatch,
+        commit="b01080f57bba4c947a9f68cc66554072e62a3522",
+        branch="main",
+    )
+    body = client.get("/api/health").json()
+
+    # Short, because this is read by a human in a terminal during an incident.
+    assert body["commit"] == "b01080f"
+    assert body["branch"] == "main"
+
+
+def test_says_unknown_rather_than_empty_when_not_deployed_by_coolify(monkeypatch):
+    client = build_client(monkeypatch, commit="", branch="")
+    body = client.get("/api/health").json()
+
+    # An empty string in a dashboard reads as "no commit"; "unknown" reads as
+    # "nobody told me". Only the second is true.
+    assert body["commit"] == "unknown"
+    assert body["branch"] == "unknown"
+
+
+def test_whitespace_only_values_are_not_mistaken_for_a_commit(monkeypatch):
+    client = build_client(monkeypatch, commit="   ", branch="\t")
+    body = client.get("/api/health").json()
+
+    assert body["commit"] == "unknown"
+    assert body["branch"] == "unknown"
+
+
+def test_existing_fields_are_unchanged(monkeypatch):
+    """Mobile and the healthcheck read these. Adding must not disturb them."""
+    client = build_client(monkeypatch, commit="abc1234", branch="staging")
+    body = client.get("/api/health").json()
+
+    assert body["status"] == "ok"
+    assert set(body) == {"status", "rate_limit", "cache", "commit", "branch"}

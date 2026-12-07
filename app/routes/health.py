@@ -17,10 +17,15 @@ logger = logging.getLogger(__name__)
 @router.get("/health")
 def health_check():
     """Fast liveness probe for Render and admin warmup — must not block on Redis/DB."""
+    commit = settings.source_commit.strip()
     return {
         "status": "ok",
         "rate_limit": "active" if settings.rate_limit_is_active else "disabled",
         "cache": "active" if settings.cache_is_active else "disabled",
+        # Which code is this? Until these existed the only way to tell staging
+        # from production was to compare the data they returned.
+        "commit": commit[:7] if commit else "unknown",
+        "branch": settings.coolify_branch.strip() or "unknown",
     }
 
 

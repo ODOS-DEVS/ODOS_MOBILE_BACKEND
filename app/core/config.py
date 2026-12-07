@@ -25,6 +25,15 @@ class Settings(BaseSettings):
         "http://127.0.0.1:4173,"
         "https://odos-admin.onrender.com"
     )
+    # Coolify injects these into the running container. Absent everywhere else —
+    # locally, in CI, and in any other host — which is why both default to empty
+    # and /api/health reports "unknown" rather than pretending to know.
+    #
+    # Read at runtime, not baked in at build time: Coolify withholds SOURCE_COMMIT
+    # from the Docker build by default to keep layer caching, and turning that on
+    # would make every commit a cache miss. Runtime costs nothing.
+    source_commit: str = ""
+    coolify_branch: str = ""
     media_root: str = "uploads"
     # S3-compatible object storage (Contabo). When all of these are set it is
     # used for uploads; otherwise Cloudinary is used. Production sets them,
