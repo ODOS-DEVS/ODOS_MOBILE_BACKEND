@@ -225,7 +225,10 @@ def credit_customer_wallet_for_order_refund(
     already = db.scalar(
         select(CustomerWalletTransaction.id).where(
             CustomerWalletTransaction.kind == "credit_order_refund",
-            CustomerWalletTransaction.metadata_json["order_refund_id"].astext == str(refund.id),
+            # as_string, not astext: metadata_json is JSON rather than JSONB, and astext
+            # is a JSONB-only operator that raises AttributeError before any SQL runs.
+            CustomerWalletTransaction.metadata_json["order_refund_id"].as_string()
+            == str(refund.id),
         )
     )
     if already:
