@@ -118,6 +118,7 @@ from app.controllers.order_cancellation_controller import (
     list_refund_payloads,
     mark_refund_failed,
     mark_refund_paid,
+    settle_refund_to_wallet,
 )
 from app.controllers.vendor_controller import (
     approve_vendor_application,
@@ -203,6 +204,7 @@ from app.schemas.order import (
     AdminOrderRefundRead,
     AdminRefundFailed,
     AdminRefundPaid,
+    AdminRefundToWallet,
     OrderCancellationDecision,
     OrderRead,
     OrderRefundRead,
@@ -979,6 +981,25 @@ def post_refund_paid(
         provider_reference=payload.provider_reference,
         note=payload.note,
     )
+
+
+@router.post("/order-refunds/{refund_id}/pay-to-wallet", response_model=OrderRefundRead)
+def post_refund_to_wallet(
+    refund_id: UUID,
+    payload: AdminRefundToWallet,
+    current_user: RequireRefundProcess,
+    db: Session = Depends(get_db),
+):
+    """Pay a refund into the shopper's ODOS wallet.
+
+    No provider reference, because none is typed: ODOS performs this transfer
+    itself and the wallet transaction it creates is the evidence. The sibling
+    /paid route still requires one, because a bank or mobile transfer happens
+    outside ODOS and nothing here can witness it.
+
+    Lands instantly, which is the point for someone waiting on their money.
+    """
+    return settle_refund_to_wallet(db, current_user, refund_id, note=payload.note)
 
 
 @router.post("/order-refunds/{refund_id}/failed", response_model=OrderRefundRead)
