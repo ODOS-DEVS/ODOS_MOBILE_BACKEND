@@ -1,6 +1,7 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.controllers.payment_controller import (
@@ -9,9 +10,11 @@ from app.controllers.payment_controller import (
     handle_kutanapay_webhook,
     handle_paystack_webhook,
     paystack_checkout_redirect,
+    simulated_payment_outcome,
     verify_checkout_session,
 )
 from app.core.auth import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.rate_limit import limit_payment_checkout
 from app.models import User
@@ -97,3 +100,70 @@ async def receive_kutanapay_webhook(
         signature=x_webhook_signature,
         event_type=x_webhook_event,
     )
+
+
+# --- Staging only -----------------------------------------------------------
+#
+# Both routes 404 unless settings.payments_are_simulated, which is false wherever a
+# real payment could be taken. On production they do not appear to exist.
+
+
+def _require_simulation() -> None:
+    if not settings.payments_are_simulated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+
+
+@router.get("/simulated/{reference}", response_class=HTMLResponse, include_in_schema=False)
+def simulated_checkout_page(reference: str):
+    """Stands in for the gateway's hosted checkout.
+
+    Deliberately plain and deliberately labelled: anyone who reaches this page should
+    be in no doubt that no money is moving.
+    """
+    _require_simulation()
+    return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simulated payment</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ margin:0; min-height:100vh; display:grid; place-items:center;
+         font-family: system-ui, sans-serif; background:#f5f6f7; color:#15191d; }}
+  @media (prefers-color-scheme: dark) {{ body {{ background:#0f1418; color:#e9eef2; }} }}
+  .card {{ width:min(26rem,92vw); padding:1.75rem; border-radius:10px; background:#fff;
+           box-shadow:0 1px 3px rgba(0,0,0,.14); }}
+  @media (prefers-color-scheme: dark) {{ .card {{ background:#171e24; }} }}
+  .tag {{ display:inline-block; font-size:.72rem; letter-spacing:.09em; text-transform:uppercase;
+          background:#8a6a12; color:#fff; padding:.2rem .5rem; border-radius:3px; }}
+  h1 {{ font-size:1.2rem; margin:.9rem 0 .35rem; }}
+  p {{ margin:0 0 1.25rem; opacity:.75; font-size:.92rem; line-height:1.5; }}
+  code {{ font-family: ui-monospace, Menlo, monospace; font-size:.8rem; opacity:.7; }}
+  form {{ display:flex; flex-direction:column; gap:.6rem; }}
+  button {{ font:inherit; font-weight:600; padding:.7rem; border-radius:7px; cursor:pointer; border:1px solid transparent; }}
+  .ok {{ background:#0b6e4b; color:#fff; }}
+  .no {{ background:transparent; border-color:currentColor; color:inherit; }}
+</style></head>
+<body><div class="card">
+  <span class="tag">Staging</span>
+  <h1>Simulated payment</h1>
+  <p>No money moves here. Choose an outcome and this order follows exactly the same
+     path it would after a real one.</p>
+  <form method="post" action="/api/payments/simulated/{reference}">
+    <button class="ok" name="outcome" value="success" type="submit">Payment successful</button>
+    <button class="no" name="outcome" value="failed" type="submit">Payment failed</button>
+  </form>
+  <p style="margin:1.1rem 0 0"><code>{reference}</code></p>
+</div></body></html>""")
+
+
+@router.post("/simulated/{reference}", include_in_schema=False)
+def settle_simulated_checkout(
+    reference: str,
+    outcome: Annotated[str, Form()],
+    db: Session = Depends(get_db),
+):
+    """Settle it, then send the customer where the real gateway would have."""
+    _require_simulation()
+    _, landing = simulated_payment_outcome(db, reference=reference, outcome=outcome)
+    # 303 so the browser follows with GET rather than re-posting the form.
+    return RedirectResponse(landing or "/", status_code=status.HTTP_303_SEE_OTHER)
