@@ -60,6 +60,7 @@ from app.services.financial_integrity_service import run_financial_integrity_che
 from app.services.payment_reconciliation_service import process_stuck_payment_reconciliation
 from app.services.promo_reminder_service import process_promo_expiry_reminders
 from app.services.realtime_service import realtime_manager
+from app.services.refund_escalation_service import process_refund_escalations
 from app.services.return_auto_approval_service import process_return_auto_approvals
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
@@ -82,6 +83,7 @@ SERVICES_MAINTENANCE_INTERVAL_SECONDS = 300
 DELIVERY_AUTO_RELEASE_INTERVAL_SECONDS = 1800
 # Hourly. The vendor window is measured in hours, so a tighter loop buys nothing.
 RETURN_AUTO_APPROVAL_INTERVAL_SECONDS = 3600
+REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
@@ -218,6 +220,15 @@ async def _return_auto_approval_loop() -> None:
         await asyncio.sleep(RETURN_AUTO_APPROVAL_INTERVAL_SECONDS)
 
 
+async def _refund_escalation_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(process_refund_escalations)
+        except Exception:
+            logger.exception("Refund escalation loop failed")
+        await asyncio.sleep(REFUND_ESCALATION_INTERVAL_SECONDS)
+
+
 async def _booking_escrow_loop() -> None:
     while True:
         try:
@@ -294,6 +305,7 @@ async def on_startup() -> None:
     asyncio.create_task(_payment_reconciliation_loop())
     asyncio.create_task(_delivery_auto_release_loop())
     asyncio.create_task(_return_auto_approval_loop())
+    asyncio.create_task(_refund_escalation_loop())
     asyncio.create_task(_financial_integrity_loop())
     asyncio.create_task(_booking_escrow_loop())
     asyncio.create_task(_services_maintenance_loop())
