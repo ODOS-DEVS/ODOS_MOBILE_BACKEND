@@ -95,11 +95,20 @@ def _category_slug_variants(category: str, category_row: Category | None) -> lis
     return [value for value in variants if value]
 
 
-def _build_category_match_filters(
-    db: Session,
-    category: str,
-) -> tuple[list, bool, list[str]]:
-    """Match products linked via category_slugs, category label, or audience (Gents/Ladies/Kids)."""
+def _build_category_match_filters(db: Session, category: str) -> list:
+    """Match a product on its own category: the slugs it carries, its label, or its audience.
+
+    Everything here reads a column on the **product**. The store it belongs to is deliberately
+    not consulted.
+
+    It used to be. A store declares who it serves through `audience_slugs`, and that was OR-ed
+    into this filter, so every product in a store that had ticked "men" answered a `gents`
+    query. One beauty shop serving all three audiences put 58 skincare products into Gents,
+    against 19 that were actually men's — a shopper tapping Gents mostly got women's skincare.
+
+    `audience` is the parameter for "who is this store for" and still searches store tags. A
+    category is a statement about the product.
+    """
     category_row = _find_category_for_filter(db, category)
     slug_variants = _category_slug_variants(category, category_row)
     filters = []
@@ -108,6 +117,8 @@ def _build_category_match_filters(
         filters.append(Product.category_slugs.overlap(slug_variants))
         for slug in slug_variants:
             filters.append(Product.category_slugs.contains([slug]))
+            # The product's own audience, not its store's: a product filed as menswear
+            # belongs in Gents even if its category_slugs were never filled in.
             filters.append(Product.audience_slug == slug)
 
     if category_row:
@@ -120,8 +131,7 @@ def _build_category_match_filters(
     if normalized:
         filters.append(_normalized_column_value(Product.category) == normalized)
 
-    needs_store_join = bool(slug_variants)
-    return filters, needs_store_join, slug_variants
+    return filters
 
 
 def list_catalog_categories(db: Session) -> list[Category]:
@@ -207,15 +217,8 @@ def list_catalog_products(
             )
 
     if category:
-        category_filters, needs_store_join, slug_variants = _build_category_match_filters(
-            db,
-            category,
-        )
-        if needs_store_join:
-            statement = statement.outerjoin(Store, Product.store_id == Store.id)
-            for slug in slug_variants:
-                category_filters.append(Store.audience_slugs.contains([slug]))
-        statement = statement.where(or_(*category_filters)).distinct() if category_filters else statement.where(false())
+        category_filters = _build_category_match_filters(db, category)
+        statement = statement.where(or_(*category_filters)) if category_filters else statement.where(false())
 
     if subcategory:
         normalized_subcategory = _normalize_filter_value(subcategory)
