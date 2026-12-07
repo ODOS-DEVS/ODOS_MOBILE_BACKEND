@@ -37,8 +37,8 @@ OPEN_ORDER_STATUSES = {
 }
 
 
-#: A shop a shopper may buy from. "suspended" is the only other value written
-#: today; a deleted shop would belong here too.
+#: A shop a shopper may buy from. "suspended" and "deleted" are the other two,
+#: and both mean the same thing here: nothing of theirs is for sale.
 SELLABLE_STORE_STATUSES = ("active",)
 
 

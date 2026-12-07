@@ -44,6 +44,11 @@ from app.schemas.admin import (
 from app.schemas.pagination import AdminPageRead
 from app.services.media_service import remove_media_file, save_image_upload
 from app.services.realtime_service import realtime_manager
+from app.services.store_lifecycle_service import (
+    LifecycleRefusal,
+    delete_store,
+    restore_store,
+)
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -527,3 +532,53 @@ def delete_admin_category(
     category.is_active = False
     db.commit()
     broadcast_catalog_category_change(category)
+
+
+def delete_admin_store(db: Session, admin: User, store_id: str) -> AdminStoreRead:
+    """Close a shop and take everything of its off the site.
+
+    The row stays. Orders, payouts, reviews and receipts point at it, and a
+    shopper reading last month's receipt should still see who they bought from —
+    marked as closed, not blanked.
+
+    Its products stop selling because their shop stopped selling, through the one
+    clause every shopper surface already runs through. No per-product flag is set,
+    because a second flag is a second thing that can disagree with the first.
+    """
+    store = db.get(Store, store_id)
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    try:
+        delete_store(db, store, actor=admin)
+    except LifecycleRefusal as refusal:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(refusal)
+        ) from refusal
+
+    db.commit()
+    db.refresh(store)
+    return _serialize_store(store)
+
+
+def restore_admin_store(db: Session, admin: User, store_id: str) -> AdminStoreRead:
+    """Bring a deleted shop back, while the grace period lasts.
+
+    It returns suspended rather than active: a shop coming back from deletion
+    should be looked at before it sells again, and lifting that is a second,
+    deliberate step.
+    """
+    store = db.get(Store, store_id)
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    try:
+        restore_store(db, store, actor=admin)
+    except LifecycleRefusal as refusal:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(refusal)
+        ) from refusal
+
+    db.commit()
+    db.refresh(store)
+    return _serialize_store(store)
