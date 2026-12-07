@@ -51,6 +51,7 @@ BOOKING_ESCROW_INTERVAL_SECONDS = 900
 SERVICES_MAINTENANCE_INTERVAL_SECONDS = 300
 DELIVERY_AUTO_RELEASE_INTERVAL_SECONDS = 1800
 RETURN_AUTO_APPROVAL_INTERVAL_SECONDS = 3600
+REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 # Hourly: this detects slow drift rather than a live incident, and it scans
 # every wallet on each run.
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
@@ -127,6 +128,10 @@ celery_app.conf.beat_schedule = {
     "payment-reconciliation": {
         "task": "app.tasks.payment_reconciliation",
         "schedule": float(PAYMENT_RECONCILIATION_INTERVAL_SECONDS),
+    },
+    "refund-escalation": {
+        "task": "app.tasks.refund_escalation",
+        "schedule": float(REFUND_ESCALATION_INTERVAL_SECONDS),
     },
     "return-auto-approval": {
         "task": "app.tasks.return_auto_approval",
