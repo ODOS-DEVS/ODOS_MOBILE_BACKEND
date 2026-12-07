@@ -66,21 +66,22 @@ def list_vendor_refunds(db: Session, user: User) -> list[VendorRefundRead]:
 
     their_order_ids = select(OrderItem.order_id).where(OrderItem.vendor_user_id == user.id)
 
-    refunds = list(
-        db.scalars(
-            select(OrderRefund)
-            .options(selectinload(OrderRefund.order).selectinload(Order.user))
-            .where(
-                or_(
-                    OrderRefund.vendor_user_id == user.id,
-                    (OrderRefund.vendor_user_id.is_(None))
-                    & (OrderRefund.order_id.in_(their_order_ids)),
-                )
+    # Joined rather than lazy-loaded: OrderRefund declares no relationships, and
+    # fetching each order separately would be a query per row.
+    rows = db.execute(
+        select(OrderRefund, Order)
+        .join(Order, OrderRefund.order_id == Order.id)
+        .options(selectinload(Order.user))
+        .where(
+            or_(
+                OrderRefund.vendor_user_id == user.id,
+                (OrderRefund.vendor_user_id.is_(None))
+                & (OrderRefund.order_id.in_(their_order_ids)),
             )
-            .order_by(OrderRefund.created_at.desc())
-        ).all()
-    )
-    return [_serialize(refund, order=refund.order) for refund in refunds]
+        )
+        .order_by(OrderRefund.created_at.desc())
+    ).all()
+    return [_serialize(refund, order=order) for refund, order in rows]
 
 
 def get_vendor_refund(db: Session, user: User, refund_id: uuid.UUID) -> OrderRefund:
@@ -94,7 +95,6 @@ def get_vendor_refund(db: Session, user: User, refund_id: uuid.UUID) -> OrderRef
     their_order_ids = select(OrderItem.order_id).where(OrderItem.vendor_user_id == user.id)
     return db.scalar(
         select(OrderRefund)
-        .options(selectinload(OrderRefund.order))
         .where(
             OrderRefund.id == refund_id,
             or_(
