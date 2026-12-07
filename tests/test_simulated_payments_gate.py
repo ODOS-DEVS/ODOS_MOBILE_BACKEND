@@ -59,3 +59,39 @@ def test_production_shape_can_never_simulate():
 def test_whitespace_is_not_a_key(blank):
     """A key of spaces cannot take a payment, so it must not block simulation either."""
     assert settings(payments_simulated=True, kutanapay_api_key=blank).payments_are_simulated is True
+
+
+class TestGatewayGuard:
+    """The guard that refuses checkout when no gateway is configured.
+
+    Simulation exists *because* no gateway is configured, so the guard has to stand
+    aside for it — but only for it. It blocked every simulated checkout on first
+    deploy with "Card and mobile money payments are temporarily unavailable", which
+    is what this covers.
+    """
+
+    def _guard(self, monkeypatch, *, simulated: bool):
+        from app.controllers import payment_controller
+        from app.core import config as config_module
+
+        monkeypatch.setattr(
+            type(config_module.settings),
+            "payments_are_simulated",
+            property(lambda _self: simulated),
+        )
+        return payment_controller._ensure_gateway_available
+
+    def test_stands_aside_under_simulation(self, monkeypatch):
+        self._guard(monkeypatch, simulated=True)()  # must not raise
+
+    def test_still_refuses_when_not_simulating_and_unconfigured(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from app.core import config as config_module
+
+        guard = self._guard(monkeypatch, simulated=False)
+        monkeypatch.setattr(config_module.settings, "kutanapay_api_key", "", raising=False)
+
+        with pytest.raises(HTTPException) as raised:
+            guard()
+        assert raised.value.status_code == 503
