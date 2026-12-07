@@ -130,10 +130,41 @@ environment of the `Odos Backend` project in Coolify.
 | Admin | `admin.odos.market` | `admin-staging.odos.market` |
 | Branch | `main` | `staging` |
 | Database | `postgresql-odos-db` | `postgresql-odos-staging` |
-| Data | real vendors | the demo rows migration `9bc09934b1e8` seeds |
+| Data | real vendors | an anonymised copy of production, taken 2026-12-07 |
 
 Both staging domains resolve through the existing `*.odos.market` wildcard A
 record — no per-subdomain DNS entry was needed or created.
+
+### Staging's data is a scrubbed copy of production
+
+Taken 2026-12-07 so testing starts from the real catalogue rather than eight
+demo rows. Every store, product, price, order, booking, review and wallet
+balance is the real one. Every **identity** is not: names, emails, phone
+numbers, Ghana Card numbers, dates of birth, street addresses, saved card
+details and push tokens were all replaced after the restore.
+
+Accounts are `user<n>@staging.invalid` and share one password held by the
+team. Find a vendor's login with:
+
+```sql
+SELECT u.email, s.title FROM users u JOIN stores s ON s.vendor_user_id = u.id;
+```
+
+Two consequences worth knowing.
+
+**Staging and production now return identical data**, so comparing responses
+no longer distinguishes them. Use `/api/health` and read `branch` instead —
+`main` is production, `staging` is staging. That field exists for this.
+
+**Staging now holds real commercial data** — real prices, real sales history,
+real revenue — even though no individual is identifiable. It is excluded from
+search engines but has no password on it. Treat the address as confidential
+until one is added.
+
+Refreshing the copy: `pg_dump` production, restore into the staging database,
+then re-run the anonymisation before starting the API. Do not skip the scrub,
+and do not start the API in between — the scheduled jobs act on whatever
+contact details they find.
 
 ### What is deliberately off
 
