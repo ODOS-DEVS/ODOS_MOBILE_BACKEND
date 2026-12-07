@@ -15,7 +15,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.controllers.notification_controller import create_notification_event
-from app.models import InventoryMovement, Order, OrderItem, Product, User
+from app.models import InventoryMovement, Order, OrderItem, Product, Store, User
 from app.models.inventory import INVENTORY_MOVEMENT_REASONS
 from app.services.push_service import build_push_data, send_expo_push_notification
 
@@ -37,12 +37,33 @@ OPEN_ORDER_STATUSES = {
 }
 
 
+#: A shop a shopper may buy from. "suspended" is the only other value written
+#: today; a deleted shop would belong here too.
+SELLABLE_STORE_STATUSES = ("active",)
+
+
 def customer_visible_product_filters():
-    """SQLAlchemy filters for shopper-facing catalog surfaces."""
+    """SQLAlchemy filters for shopper-facing catalog surfaces.
+
+    The shop has to be open, not just the product listed. Suspending a store used
+    to change stores.status and nothing else: its products stayed listed,
+    searchable and buyable, so a suspended vendor went on taking orders and money.
+
+    A product with no store is excluded by the same clause, deliberately. Nobody
+    is answerable for fulfilling it, and 36 such rows exist — invisible to their
+    vendor because they carry no owner either.
+
+    Vacation mode is left alone. That is a shop saying "back soon" and the
+    storefront already labels it; suspension is ODOS saying "not while we look
+    into this".
+    """
     return and_(
         Product.is_active.is_(True),
         Product.status == "active",
         Product.stock > 0,
+        Product.store_id.in_(
+            select(Store.id).where(Store.status.in_(SELLABLE_STORE_STATUSES))
+        ),
     )
 
 
