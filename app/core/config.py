@@ -115,6 +115,16 @@ class Settings(BaseSettings):
     # approve. Protects against a compromised seller account draining value,
     # and gives ODOS sight of the expensive cases.
     vendor_self_refund_limit: float = 200.0
+
+    # How long a vendor has after a shopper opens a return before ODOS approves it for
+    # them. Not a decision window — vendors cannot refuse a refund — but time to arrange
+    # collection, contact the shopper, or escalate a suspected abuse.
+    #
+    # 24 hours spans a night, so an alert arriving at 9pm is not held against anyone,
+    # while the shopper has a definite worst case. Longer windows are the norm where a
+    # vendor gets a vote; here the extra days would cost the shopper and buy the vendor
+    # nothing. Moving to "under_review" hands it to an admin and stops this clock.
+    return_vendor_response_hours: int = 24
     paystack_secret_key: str = ""
     paystack_public_key: str = ""
     paystack_webhook_secret: str = ""
