@@ -143,7 +143,7 @@ balance is the real one. Every **identity** is not: names, emails, phone
 numbers, Ghana Card numbers, dates of birth, street addresses, saved card
 details and push tokens were all replaced after the restore.
 
-Accounts are `user<n>@staging.invalid` and share one password held by the
+Accounts are `user<n>@staging.odos.market` and share one password held by the
 team. Find a vendor's login with:
 
 ```sql
@@ -161,10 +161,21 @@ real revenue — even though no individual is identifiable. It is excluded from
 search engines but has no password on it. Treat the address as confidential
 until one is added.
 
-Refreshing the copy: `pg_dump` production, restore into the staging database,
-then re-run the anonymisation before starting the API. Do not skip the scrub,
-and do not start the API in between — the scheduled jobs act on whatever
-contact details they find.
+Refreshing the copy, in this order:
+
+1. On the staging API, blank `BREVO_API_KEY` and `ARKESEL_API_KEY` and set
+   `SCHEDULER_ENABLED=false`. **Before** any data moves. Those nine scheduled
+   jobs act on whatever contact details they find.
+2. `pg_dump` production, restore into the staging database.
+3. Run `scripts/anonymise_staging.sql` against staging — not production; it
+   refuses to run without an explicit marker.
+4. Restore the email key if you need to test sign-up. Safe once every address
+   in the database is fake.
+
+Do not start the API between steps 2 and 3, and never run a bulk or marketing
+send from staging: those addresses cannot receive mail, every one would hard
+bounce, and Brevo counts bounces against the sending reputation production
+depends on.
 
 ### What is deliberately off
 
@@ -172,6 +183,7 @@ contact details they find.
 |---|---|
 | `REDIS_URL` empty | Sharing production's Redis would overwrite live cached data and spend real users' rate-limit budget. Caching and rate limiting are therefore **disabled** on staging, so it does not exercise either. |
 | `KUTANAPAY_API_KEY` empty, `KUTANAPAY_LIVE=false` | No order payment can be taken. |
+| `PAYMENTS_SIMULATED=true` | Because no payment *can* be taken, checkout instead opens a page asking whether it succeeded, and feeds that answer through the same reconciliation the live webhook uses — amount check, order lock, ledger entries and timeline event included. Only the gateway is absent. The flag is ignored unless KutanaPay is non-live with no key, so production cannot turn it on. |
 | `PAYSTACK_SECRET_KEY` empty, `PAYSTACK_PAYOUTS_ENABLED=false` | Paystack reports `mode: unconfigured`. No transfer can leave an account. |
 | `S3_*` empty | Set, staging would write test images into the bucket serving real product photos. Blank, uploads fall back to Cloudinary — **which staging shares with production**. Test images will appear there. Known trade, not a clean separation. |
 | Search engine indexing off | On both staging domains. |
