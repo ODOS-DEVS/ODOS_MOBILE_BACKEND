@@ -397,6 +397,33 @@ class AdminRefundPaid(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class VendorRefundRead(BaseModel):
+    """A refund against a vendor's order, as the vendor needs to see it.
+
+    Carries the order it belongs to and how long is left on the vendor's window,
+    because a list of amounts with no context is not actionable.
+    """
+
+    id: uuid.UUID
+    reference: str
+    order_id: uuid.UUID
+    order_number: str
+    customer_name: str | None = None
+    amount: float
+    currency: str
+    status: str
+    reason_code: str | None = None
+    reason_note: str | None = None
+    #: True when this refund covers the whole order rather than just this vendor's part.
+    whole_order: bool = False
+    created_at: datetime
+    #: Hours left before it escalates to ODOS. Negative once the window has passed.
+    hours_remaining: float | None = None
+    settled_at: datetime | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class AdminRefundToWallet(BaseModel):
     """Paying a refund into the shopper's ODOS wallet.
 
