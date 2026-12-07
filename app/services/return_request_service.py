@@ -232,7 +232,9 @@ def apply_return_request_status_change(
     status: str,
     note: str | None,
     refund_amount: float | None,
-    reviewed_by_user_id: uuid.UUID,
+    # Nullable because ODOS itself can move a request when the vendor window expires,
+    # and no account is behind that. The column has always allowed it.
+    reviewed_by_user_id: uuid.UUID | None,
     max_refund_amount: float | None = None,
     actor_role: str = "admin",
     waive_return: bool = False,
