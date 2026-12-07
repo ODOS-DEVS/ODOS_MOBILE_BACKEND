@@ -397,5 +397,16 @@ class AdminRefundPaid(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class AdminRefundToWallet(BaseModel):
+    """Paying a refund into the shopper's ODOS wallet.
+
+    No provider_reference: ODOS performs this transfer, and the wallet transaction
+    it creates is the reference. AdminRefundPaid still demands one, because that
+    route records a transfer made outside ODOS.
+    """
+
+    note: str | None = Field(default=None, max_length=500)
+
+
 class AdminRefundFailed(BaseModel):
     reason: str = Field(min_length=2, max_length=500)

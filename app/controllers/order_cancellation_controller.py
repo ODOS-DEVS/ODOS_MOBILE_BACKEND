@@ -442,6 +442,78 @@ def mark_refund_paid(
     return refund
 
 
+def settle_refund_to_wallet(
+    db: Session,
+    actor: User,
+    refund_id: uuid.UUID,
+    *,
+    actor_role: str = "admin",
+    note: str | None = None,
+) -> OrderRefund:
+    """Pay a refund into the shopper's ODOS wallet.
+
+    mark_refund_paid exists because KutanaPay has no refund endpoint: the money
+    moves by bank or mobile transfer and somebody types the reference back in. That
+    reference is mandatory there for a good reason — without it, "refunded" is a
+    word someone typed rather than evidence of anything.
+
+    This route needs no typed reference, and not because the rule was relaxed. The
+    transfer is one ODOS performs itself, so it produces its own evidence: the
+    wallet transaction. Its id becomes the reference. The requirement that a refund
+    be backed by a record of money moving is unchanged; what changed is that the
+    record is generated rather than asserted.
+
+    It also lands instantly, which is the point for the shopper.
+    """
+    refund = db.get(OrderRefund, refund_id, with_for_update=True)
+    if not refund:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Refund not found.")
+    if refund.status == "successful":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That refund is already recorded as paid out.",
+        )
+
+    # Imported here rather than at module scope: customer_wallet_controller imports
+    # from this module, and a top-level import closes the cycle.
+    from app.controllers.customer_wallet_controller import (
+        credit_customer_wallet_for_order_refund,
+    )
+
+    transaction = credit_customer_wallet_for_order_refund(db, refund)
+    if transaction is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="This refund could not be paid into a wallet. Settle it as a transfer instead.",
+        )
+
+    refund.status = "successful"
+    # The evidence, generated rather than taken on trust.
+    refund.provider_reference = f"wallet:{transaction.id}"
+    refund.confirmed_by = actor.id
+    refund.confirmed_at = datetime.now(UTC)
+    refund.reason_note = note or refund.reason_note
+
+    order = db.get(Order, refund.order_id)
+    if order:
+        paid_back = refunded_total(db, order) + float(refund.amount or 0)
+        order.refund_status = (
+            st.REFUND_SUCCESSFUL
+            if paid_back >= float(order.total_amount or 0) - 0.01
+            else st.REFUND_PARTIAL
+        )
+        record_order_status_event(
+            db,
+            order,
+            status="refund_completed",
+            actor_role=actor_role,
+            note=f"{refund.reference} · paid into ODOS wallet",
+        )
+    db.commit()
+    db.refresh(refund)
+    return refund
+
+
 def mark_refund_failed(
     db: Session, admin: User, refund_id: uuid.UUID, *, reason: str
 ) -> OrderRefund:
