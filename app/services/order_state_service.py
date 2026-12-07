@@ -217,12 +217,23 @@ def can_decide_cancellation(order: Order) -> Decision:
 # Fulfilment
 # ---------------------------------------------------------------------------
 
-def can_vendor_advance(order: Order, next_stage: str) -> Decision:
-    """Whether a vendor may move their package to `next_stage`.
+def can_advance_fulfilment(
+    order: Order,
+    next_stage: str,
+    *,
+    current_stage: str | None = None,
+) -> Decision:
+    """Whether fulfilment may move to `next_stage`, whoever is asking.
 
     Payment first, then the order being alive, then the ladder. Cancelling is
     always permitted: a vendor must be able to stand down, and refusing would
     strand the order.
+
+    `current_stage` exists because fulfilment happens on a package while these
+    rules read the order. A multi-vendor order is several packages at several
+    stages, and `order.vendor_status` cannot describe all of them — so the caller
+    passes the stage of the package it is actually moving. Omitted, it falls back
+    to the order, which is right for a single-package order.
     """
     target = _norm(next_stage)
     if target == "cancelled":
@@ -245,7 +256,7 @@ def can_vendor_advance(order: Order, next_stage: str) -> Decision:
             "continuing to prepare it.",
         )
 
-    current = vendor_stage(order)
+    current = _norm(current_stage) or vendor_stage(order)
     if target == current:
         return ALLOWED
     if target not in FULFILMENT_LADDER:
@@ -260,6 +271,11 @@ def can_vendor_advance(order: Order, next_stage: str) -> Decision:
             "Orders move one stage at a time, and cannot go backwards.",
         )
     return ALLOWED
+
+
+def can_vendor_advance(order: Order, next_stage: str) -> Decision:
+    """Kept for callers that only know about the order. See can_advance_fulfilment."""
+    return can_advance_fulfilment(order, next_stage)
 
 
 # ---------------------------------------------------------------------------

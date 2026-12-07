@@ -59,6 +59,7 @@ from app.schemas.payment import (
 )
 from app.services.delivery_lifecycle_service import admin_override_deliver, dispatch_order
 from app.services.delivery_service import delivery_method_label, get_delivery_config
+from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import (
     customer_order_status_push_copy,
@@ -554,6 +555,19 @@ def update_admin_order_status(
             after_status=payload.status,
         )
         return _serialize_order(db, order)
+
+    # Held to the same rules as a vendor and a courier. This route assigned
+    # whatever it was given, so an admin could move an order to any stage — or
+    # fulfil one whose payment had never settled. "Same everywhere" is the point:
+    # an admin repairing a stuck order steps through the ladder like anyone else,
+    # and each step is recorded, which is what makes the history trustworthy.
+    if payload.status != order.vendor_status:
+        decision = can_advance_fulfilment(order, payload.status)
+        if not decision:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=decision.reason or "That status change is not allowed.",
+            )
 
     order.vendor_status = payload.status
     if payload.status == "cancelled":

@@ -84,6 +84,7 @@ from app.services.order_package_service import (
     package_for_vendor,
     recompute_order_rollup,
 )
+from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.package_pricing_service import (
     MAX_FREE_DELIVERY_THRESHOLD,
@@ -2239,14 +2240,28 @@ def update_vendor_order_status(
                         "can no longer be cancelled here."
                     ),
                 )
-        elif VENDOR_STATUS_FORWARD_TRANSITIONS.get(current_status) != next_status:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Orders move one stage at a time — your items on this order "
-                    f"are currently {current_status.replace('_', ' ')}."
-                ),
+        else:
+            # order_state_service is the authority on what an order may become, and
+            # this route used to answer the question itself: a local ladder, and no
+            # payment check at all. So an order whose payment was still being
+            # confirmed could be packed and dispatched, which is how one reached a
+            # customer reading "Checking your payment" above "Out for delivery".
+            #
+            # The package's own stage is passed because a multi-vendor order is
+            # several packages at several stages and the order's single column
+            # cannot describe them.
+            decision = can_advance_fulfilment(
+                order, next_status, current_stage=current_status
             )
+            if not decision:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=decision.reason
+                    or (
+                        f"Orders move one stage at a time — your items on this order "
+                        f"are currently {current_status.replace('_', ' ')}."
+                    ),
+                )
 
     previous_stage = current_status
     package.vendor_status = next_status
