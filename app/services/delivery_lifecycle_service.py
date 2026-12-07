@@ -46,6 +46,7 @@ from app.controllers.wallet_controller import publish_vendor_wallet_updates, set
 from app.models import Order, OrderPackage, User
 from app.services.loyalty_service import award_order_loyalty_points
 from app.services.order_package_service import ensure_packages, recompute_order_rollup
+from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import dispatch_customer_order_push
 from app.services.sms_service import send_delivery_out_for_delivery_sms
@@ -92,6 +93,11 @@ class DeliveryError(HTTPException):
     def __init__(self, code: str, detail: str, status_code: int = status.HTTP_400_BAD_REQUEST) -> None:
         super().__init__(status_code=status_code, detail=detail)
         self.code = code
+
+
+def is_redispatch_candidate(package) -> bool:
+    """A package going out again, rather than for the first time."""
+    return package.delivery_status == RESCHEDULED
 
 
 def _err(code: str, detail: str, status_code: int = status.HTTP_400_BAD_REQUEST) -> DeliveryError:
@@ -189,6 +195,20 @@ def dispatch_package(
             "This package can't be dispatched from its current delivery state "
             f"({package.delivery_status}).",
         )
+
+    # The same ladder a vendor is held to. This route wrote "out_for_delivery"
+    # straight over whatever the package was, so a bag could go out having never
+    # been confirmed — and the customer's progress bar then showed Confirmed and
+    # Preparing as done because it inferred them from the stage it landed on.
+    #
+    # A redispatch is exempt: the package has already been out once and is going
+    # again, so it is not stepping up the ladder.
+    if not is_redispatch_candidate(package):
+        decision = can_advance_fulfilment(
+            order, "out_for_delivery", current_stage=package.vendor_status
+        )
+        if not decision:
+            raise _err("ORDER_NOT_READY_FOR_DISPATCH", decision.reason or "")
 
     is_redispatch = package.delivery_status == RESCHEDULED
     now = datetime.now(UTC)
