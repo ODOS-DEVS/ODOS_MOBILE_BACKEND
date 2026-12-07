@@ -30,6 +30,19 @@ from sqlalchemy.orm import Session
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
+# Skipping is right on a laptop with no database and wrong on a build server, where it
+# turns a suite that never ran into a green tick. That is not hypothetical: 38 integration
+# tests — including every financial-constraint and order-settlement check — reported as
+# passing from the day CI was created until 2026-12-07, because the job set DATABASE_URL
+# and this file reads TEST_DATABASE_URL.
+#
+# GitHub Actions sets CI=true. Anywhere that claims to be CI has to mean it.
+if os.getenv("CI") and not TEST_DATABASE_URL:
+    raise RuntimeError(
+        "TEST_DATABASE_URL is not set, so every integration test would skip and the run "
+        "would pass without executing one of them. Point it at the CI database."
+    )
+
 requires_db = pytest.mark.skipif(
     not TEST_DATABASE_URL,
     reason="TEST_DATABASE_URL is not set; see tests/conftest.py for how to start one",
