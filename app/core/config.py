@@ -157,6 +157,11 @@ class Settings(BaseSettings):
     #: here either blocks a working gateway or credits balance from a fake one.
     kutanapay_live: bool = False
     kutanapay_currency: str = "GHS"
+    # Staging only. Replaces the gateway with a page that asks whether the payment
+    # succeeded, then runs the real reconciliation against the answer — the same code
+    # the live webhook runs, including the amount check. See payments_are_simulated:
+    # the flag alone is not enough to turn it on.
+    payments_simulated: bool = False
     redis_url: str = ""
     rate_limit_enabled: bool = True
     cache_enabled: bool = True
@@ -258,6 +263,21 @@ class Settings(BaseSettings):
     @property
     def cache_is_active(self) -> bool:
         return self.cache_enabled and bool(self.redis_url.strip())
+
+    @property
+    def payments_are_simulated(self) -> bool:
+        """True only where taking a real payment is impossible.
+
+        Simulation and live collection are mutually exclusive by construction rather
+        than by discipline: this returns False whenever KutanaPay could actually charge
+        someone, so setting PAYMENTS_SIMULATED on a box that holds a real key does
+        nothing. The flag opts in; the absence of a gateway is what permits it.
+        """
+        if not self.payments_simulated:
+            return False
+        if self.kutanapay_live:
+            return False
+        return not self.kutanapay_api_key.strip()
 
     @property
     def paystack_is_configured(self) -> bool:
