@@ -23,7 +23,14 @@ pytestmark = requires_db
 
 
 def _vendor(db, make_user):
-    return make_user(role="vendor")
+    """An approved vendor. require_vendor_access refuses anything less, which is
+    correct — a pending application has no business reading refund records."""
+    from app.models.user import VendorStatus
+
+    user = make_user(role="vendor")
+    user.vendor_status = VendorStatus.APPROVED
+    db.flush()
+    return user
 
 
 def _order_with_item(db, *, buyer, vendor):
