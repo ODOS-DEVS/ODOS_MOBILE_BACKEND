@@ -8,9 +8,10 @@ Everything is on one Contabo VPS at `169.58.197.157`, managed by Coolify.
 |---|---|---|---|
 | API | `appbe.odos.market` | `ODOS_MOBILE_BACKEND` | `main` |
 | Shopper site | `odos.market`, `www.odos.market` | `web_odos` | `main` |
-| Admin | `g56wepl.odos.market` | `ODOS_ADMIN` | `main` |
+| Admin | `admin.odos.market` | `ODOS_ADMIN` | `main` |
 | Staging API | `appbe-staging.odos.market` | `ODOS_MOBILE_BACKEND` | `staging` |
 | Staging site | `staging.odos.market` | `web_odos` | `staging` |
+| Staging admin | `admin-staging.odos.market` | `ODOS_ADMIN` | `staging` |
 
 **Coolify auto-deploys.** A merge into a watched branch starts a build and
 a rolling container swap without anyone pressing anything — `main` for the
@@ -126,6 +127,7 @@ environment of the `Odos Backend` project in Coolify.
 |---|---|---|
 | Website | `odos.market` | `staging.odos.market` |
 | API | `appbe.odos.market` | `appbe-staging.odos.market` |
+| Admin | `admin.odos.market` | `admin-staging.odos.market` |
 | Branch | `main` | `staging` |
 | Database | `postgresql-odos-db` | `postgresql-odos-staging` |
 | Data | real vendors | the demo rows migration `9bc09934b1e8` seeds |
@@ -169,5 +171,6 @@ is kept level — otherwise staging drifts behind production and tests the past.
   limiting instead of running without them.
 - **A separate Cloudinary folder or account**, so test uploads stop landing
   alongside production media.
-- **A staging admin app.** Admin runs in production only.
+- **A domain-level password on the staging site.** It is excluded from search
+  engines but reachable by anyone who knows the address.
 
