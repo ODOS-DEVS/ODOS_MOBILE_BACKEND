@@ -183,6 +183,7 @@ depends on.
 |---|---|
 | `REDIS_URL` empty | Sharing production's Redis would overwrite live cached data and spend real users' rate-limit budget. Caching and rate limiting are therefore **disabled** on staging, so it does not exercise either. |
 | `KUTANAPAY_API_KEY` empty, `KUTANAPAY_LIVE=false` | No order payment can be taken. |
+| `PAYMENTS_SIMULATED=true` | Because no payment *can* be taken, checkout instead opens a page asking whether it succeeded, and feeds that answer through the same reconciliation the live webhook uses — amount check, order lock, ledger entries and timeline event included. Only the gateway is absent. The flag is ignored unless KutanaPay is non-live with no key, so production cannot turn it on. |
 | `PAYSTACK_SECRET_KEY` empty, `PAYSTACK_PAYOUTS_ENABLED=false` | Paystack reports `mode: unconfigured`. No transfer can leave an account. |
 | `S3_*` empty | Set, staging would write test images into the bucket serving real product photos. Blank, uploads fall back to Cloudinary — **which staging shares with production**. Test images will appear there. Known trade, not a clean separation. |
 | Search engine indexing off | On both staging domains. |
