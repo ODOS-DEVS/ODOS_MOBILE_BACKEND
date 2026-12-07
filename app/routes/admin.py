@@ -23,6 +23,7 @@ from app.controllers.admin_controller import (
     create_admin_voucher,
     delete_admin_category,
     delete_admin_market,
+    delete_admin_store,
     duplicate_admin_voucher,
     get_admin_bootstrap_status,
     get_admin_dashboard,
@@ -57,6 +58,7 @@ from app.controllers.admin_controller import (
     mark_admin_notification_read,
     moderate_admin_review,
     pause_admin_voucher,
+    restore_admin_store,
     resume_admin_voucher,
     review_admin_voucher,
     update_admin_category,
@@ -271,6 +273,9 @@ RequireCancellationDecide = Annotated[
 RequireOrderCancel = Annotated[User, Depends(require_permission("orders.cancel"))]
 RequireProductDelete = Annotated[User, Depends(require_permission("products.delete"))]
 RequireStoresAdmin = Annotated[User, Depends(require_admin_feature("stores"))]
+#: Deleting a shop or a vendor account is irreversible for the vendor, so it
+#: sits above the per-feature bands rather than inside the "stores" one.
+RequireSuperAdmin = Annotated[User, Depends(require_super_admin)]
 RequireMarketsAdmin = Annotated[User, Depends(require_admin_feature("markets"))]
 RequireCategoriesAdmin = Annotated[User, Depends(require_admin_feature("categories"))]
 RequireReviewsAdmin = Annotated[User, Depends(require_admin_feature("reviews"))]
@@ -517,6 +522,38 @@ def reject_application(
         application_id,
         payload.rejection_reason,
     )
+
+
+@router.delete("/stores/{store_id}", response_model=AdminStoreRead)
+def delete_store_route(
+    store_id: str,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Close a shop. Super admin only.
+
+    Everything of its leaves the site at once — products stop being sellable
+    because their shop is. The row stays so orders, payouts and receipts keep
+    naming who the shopper bought from, marked as closed.
+
+    Reversible by an admin for store_deletion_grace_days, and never by the
+    vendor.
+    """
+    return delete_admin_store(db, current_user, store_id)
+
+
+@router.post("/stores/{store_id}/restore", response_model=AdminStoreRead)
+def restore_store_route(
+    store_id: str,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Bring a deleted shop back, inside the grace period.
+
+    It returns suspended, not active: a shop coming back should be looked at
+    before it sells again.
+    """
+    return restore_admin_store(db, current_user, store_id)
 
 
 @router.get("/stores", response_model=AdminPageRead[AdminStoreRead])

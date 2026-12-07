@@ -125,6 +125,12 @@ class Settings(BaseSettings):
     # vendor gets a vote; here the extra days would cost the shopper and buy the vendor
     # nothing. Moving to "under_review" hands it to an admin and stops this clock.
     return_vendor_response_hours: int = 24
+
+    # How long an admin may undo a shop deletion. Deletion is final for the vendor —
+    # they cannot restore it themselves — but a shop deleted in frustration on a
+    # Tuesday is often wanted back on Thursday, and re-registering loses its
+    # reviews, ratings and order history for good.
+    store_deletion_grace_days: int = 30
     paystack_secret_key: str = ""
     paystack_public_key: str = ""
     paystack_webhook_secret: str = ""

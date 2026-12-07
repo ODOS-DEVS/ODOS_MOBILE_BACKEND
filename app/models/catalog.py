@@ -203,6 +203,11 @@ class Store(Base):
         nullable=False,
     )
     vacation_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: When the shop was deleted. The row stays: orders, payouts and reviews point
+    #: at it, and a receipt should still name who the shopper bought from.
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
     business_hours: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     # --- What this business actually sells ------------------------------
