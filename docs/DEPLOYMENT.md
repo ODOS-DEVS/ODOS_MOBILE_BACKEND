@@ -142,7 +142,7 @@ record — no per-subdomain DNS entry was needed or created.
 | `REDIS_URL` empty | Sharing production's Redis would overwrite live cached data and spend real users' rate-limit budget. Caching and rate limiting are therefore **disabled** on staging, so it does not exercise either. |
 | `KUTANAPAY_API_KEY` empty, `KUTANAPAY_LIVE=false` | No order payment can be taken. |
 | `PAYSTACK_SECRET_KEY` empty, `PAYSTACK_PAYOUTS_ENABLED=false` | Paystack reports `mode: unconfigured`. No transfer can leave an account. |
-| `S3_*` empty | Set, staging would write test images into the bucket serving real product photos. Blank, uploads fall back to Cloudinary — **which staging shares with production**. Test images will appear there. Known trade, not a clean separation. |
+| `S3_*` unset | Production does not use S3 either — both environments serve media from Cloudinary (`res.cloudinary.com`), confirmed from live image URLs. So staging **shares one Cloudinary account with production** and test uploads land beside real product photos. Not isolation; the cheapest option that does not touch anything production depends on. |
 | Search engine indexing off | On both staging domains. |
 | `ASSISTANT_ENABLED=false` | Does not spend AI quota. |
 
