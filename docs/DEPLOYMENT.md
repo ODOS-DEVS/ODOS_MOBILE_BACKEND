@@ -143,7 +143,7 @@ balance is the real one. Every **identity** is not: names, emails, phone
 numbers, Ghana Card numbers, dates of birth, street addresses, saved card
 details and push tokens were all replaced after the restore.
 
-Accounts are `user<n>@staging.invalid` and share one password held by the
+Accounts are `user<n>@staging.odos.market` and share one password held by the
 team. Find a vendor's login with:
 
 ```sql
@@ -161,10 +161,21 @@ real revenue — even though no individual is identifiable. It is excluded from
 search engines but has no password on it. Treat the address as confidential
 until one is added.
 
-Refreshing the copy: `pg_dump` production, restore into the staging database,
-then re-run the anonymisation before starting the API. Do not skip the scrub,
-and do not start the API in between — the scheduled jobs act on whatever
-contact details they find.
+Refreshing the copy, in this order:
+
+1. On the staging API, blank `BREVO_API_KEY` and `ARKESEL_API_KEY` and set
+   `SCHEDULER_ENABLED=false`. **Before** any data moves. Those nine scheduled
+   jobs act on whatever contact details they find.
+2. `pg_dump` production, restore into the staging database.
+3. Run `scripts/anonymise_staging.sql` against staging — not production; it
+   refuses to run without an explicit marker.
+4. Restore the email key if you need to test sign-up. Safe once every address
+   in the database is fake.
+
+Do not start the API between steps 2 and 3, and never run a bulk or marketing
+send from staging: those addresses cannot receive mail, every one would hard
+bounce, and Brevo counts bounces against the sending reputation production
+depends on.
 
 ### What is deliberately off
 
