@@ -70,9 +70,52 @@ Set in the Coolify dashboard, per application. Nothing is read from a
 committed file. See `ENVIRONMENT_VARIABLES.md` for the list and what each is
 for.
 
-`NEXT_PUBLIC_*` variables in `web_odos` are compiled into the JavaScript
-bundle **at build time**. Changing one needs a **Redeploy**, not a Restart —
-a Restart reuses the existing build and the new value will not be there.
+`NEXT_PUBLIC_*` in `web_odos` and `VITE_*` in `ODOS_ADMIN` are compiled into
+the JavaScript bundle **at build time**. Changing one needs a **Redeploy**,
+not a Restart — a Restart reuses the existing build and the new value will
+not be there. They must also have **Buildtime** ticked on the variable in
+Coolify, or the value never reaches the build at all.
+
+The API is Python and reads its environment at startup, so a **Restart** is
+enough there.
+
+### Edit variables one row at a time
+
+**Do not edit in Coolify's Developer View.** Pasting a block of variables
+works, but *editing a value inside that textarea silently does not save* —
+the UI accepts it, shows no error, and keeps the old value. Use the
+single-variable row editor instead.
+
+This is not theoretical. On 2026-12-06 the staging API was created by pasting
+production's variables into Developer View and editing the ones that had to
+differ. Four of them kept production's values:
+
+| Variable | Consequence |
+|---|---|
+| `DATABASE_URL` | Staging ran against the **production database** and served live vendor data |
+| `KUTANAPAY_API_KEY` + `KUTANAPAY_LIVE` | Staging could take **real payments** on the live key |
+| `PAYSTACK_PAYOUTS_ENABLED` | Staging could trigger **real transfers** |
+| `CORS_ORIGINS` | Staging allowed production's origins and rejected its own |
+
+Nothing was damaged, which was partly luck: the `staging` branch carried no
+migration `main` lacked, so the boot-time migration applied nothing to the
+production database, and no order was placed before it was caught.
+
+### Verify by effect, never by the form
+
+After changing anything that matters, read it back from the running service.
+Every one of the faults above was invisible in the dashboard and obvious from
+outside:
+
+| Question | How to answer it |
+|---|---|
+| Which database is this? | `GET /api/catalog/stores` — staging returns the demo rows seeded by migration `9bc09934b1e8` (`zara-store`), production returns real vendors (`dimar-beauty-hub`). Identical responses mean one database. |
+| Can it take money? | `GET /api/health/payments` — check `ready_to_collect`, `wallet_topups_allowed`, `payouts_enabled`, and compare `api_key_fingerprint` between environments. Matching fingerprints mean the same key. |
+| Is Redis shared? | `GET /api/health` — `rate_limit` and `cache` read `active` only when `REDIS_URL` is set. |
+| Which origins are allowed? | `curl -s -D- -o /dev/null -H "Origin: https://example.com" <api>/api/health` and look for `access-control-allow-origin`. |
+
+`/api/health/payments` exists precisely for this; `.env.example` has said so
+all along.
 
 ## Staging
 
@@ -96,7 +139,7 @@ record — no per-subdomain DNS entry was needed or created.
 |---|---|
 | `REDIS_URL` empty | Sharing production's Redis would overwrite live cached data and spend real users' rate-limit budget. Caching and rate limiting are therefore **disabled** on staging, so it does not exercise either. |
 | `KUTANAPAY_API_KEY` empty, `KUTANAPAY_LIVE=false` | No order payment can be taken. |
-| `PAYSTACK_PAYOUTS_ENABLED=false` | No transfer can leave an account. |
+| `PAYSTACK_SECRET_KEY` empty, `PAYSTACK_PAYOUTS_ENABLED=false` | Paystack reports `mode: unconfigured`. No transfer can leave an account. |
 | `S3_*` empty | Set, staging would write test images into the bucket serving real product photos. Blank, uploads fall back to Cloudinary — **which staging shares with production**. Test images will appear there. Known trade, not a clean separation. |
 | Search engine indexing off | On both staging domains. |
 | `ASSISTANT_ENABLED=false` | Does not spend AI quota. |
