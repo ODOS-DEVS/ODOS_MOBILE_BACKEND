@@ -676,6 +676,21 @@ def verify_checkout_session(
     # had in fact completed.
     if payment_transaction.provider == "kutanapay":
         return _verify_kutanapay_payment(db, payment_transaction)
+    if payment_transaction.provider == "simulated":
+        # Settled by the staging simulator, which ran the same reconciliation a live
+        # payment would. There is no gateway to re-ask, so the recorded status is the
+        # answer — without this the reference fell through to Paystack and the customer
+        # was told payments were not configured while looking at a settled order.
+        return _serialize_payment_verification(
+            payment_transaction.order,
+            payment_transaction,
+            provider_status=payment_transaction.status,
+            message=(
+                "Payment confirmed successfully."
+                if payment_transaction.status == "success"
+                else "Your payment didn't go through, so this order was never confirmed."
+            ),
+        )
     if payment_transaction.provider == "ipay":
         # iPay was retired as the collections gateway. Rows created while it
         # was live still exist and must not be re-verified against Paystack,
