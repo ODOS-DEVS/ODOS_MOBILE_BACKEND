@@ -292,6 +292,14 @@ class AdminStoreRead(BaseModel):
     #: document carries a registered name and number and is only ever
     #: streamed to a verification admin through its own endpoint.
     has_business_certificate: bool = False
+    #: When the shop was closed, or null if it is open. Deletion is reversible
+    #: for a grace period, so an admin needs to see both that it happened and
+    #: how long is left -- without this the restore endpoint exists but nothing
+    #: can tell you which shops it applies to.
+    deleted_at: datetime | None = None
+    #: The moment restoring stops being possible. Computed, not stored.
+    restore_deadline: datetime | None = None
+    can_restore: bool = False
 
 
 class AdminStoreProductRead(BaseModel):
