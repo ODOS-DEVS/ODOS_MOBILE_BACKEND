@@ -131,6 +131,10 @@ class VendorApplication(Base):
     store_description: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     ghana_card_number: Mapped[str | None] = mapped_column(String(60), nullable=True)
     business_registration_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    #: Optional at application time. Supplying it is what lets an admin grant
+    #: the verified badge -- the number alone is a claim, the certificate is
+    #: evidence. Held as a storage key, never a public URL.
+    business_certificate_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
     logo_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     banner_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     shop_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

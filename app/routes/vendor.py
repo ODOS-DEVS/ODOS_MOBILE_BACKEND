@@ -72,6 +72,7 @@ from app.controllers.vendor_controller import (
     update_vendor_product_status,
     update_vendor_store,
     update_vendor_voucher,
+    upload_vendor_business_certificate,
 )
 from app.controllers.wallet_controller import (
     create_vendor_withdrawal_request,
@@ -292,6 +293,20 @@ def get_my_vendor_application(
     db: Session = Depends(get_db),
 ):
     return fetch_my_vendor_application(db, current_user)
+
+
+@router.post("/store/certificate", response_model=VendorStoreRead)
+async def post_vendor_business_certificate(
+    current_user: Annotated[User, Depends(get_current_user)],
+    certificate: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+):
+    """Submit a business certificate for review.
+
+    Puts the shop in the queue rather than granting the badge. The document is
+    stored privately and only an admin can read it back.
+    """
+    return await upload_vendor_business_certificate(db, current_user, certificate)
 
 
 @router.get("/me", response_model=VendorProfileRead | None)

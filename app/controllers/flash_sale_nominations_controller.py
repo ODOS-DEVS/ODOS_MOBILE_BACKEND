@@ -23,6 +23,9 @@ from app.schemas.vendor import VendorFlashSaleNominationCreate, VendorFlashSaleN
 from app.services.email_service import send_admin_flash_sale_nomination_email
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import notify_admins_by_sms
+from app.services.store_verification_service import (
+    require_verified_for_merchandising,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +177,10 @@ def create_vendor_flash_sale_nomination(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
+    # A flash sale is ODOS promoting this shop by name. Checked before the
+    # product lookup so an unverified vendor gets the reason rather than a
+    # confusing 404 about a product they can see.
+    require_verified_for_merchandising(store)
 
     product = db.scalar(
         select(Product).where(
