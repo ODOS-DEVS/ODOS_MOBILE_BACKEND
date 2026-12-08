@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.models.vendor import VendorApplication, VendorStatus
 from app.schemas.vendor import VendorApplicationRead
 from app.services.email_service import render_vendor_application_rejected_email
