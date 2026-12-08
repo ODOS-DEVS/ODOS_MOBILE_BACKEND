@@ -98,6 +98,10 @@ from app.services.push_service import (
 )
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
+from app.services.vendor_category_service import (
+    activate_business_category,
+    canonical_category_title,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -825,8 +829,15 @@ async def submit_vendor_application(
     # A services-only business has no shelf to sit on, so its primary trade
     # stands in for the product category. The column is NOT NULL and every
     # admin list reads it; a blank would be worse than the true answer.
+    # The form posts a slug; admin screens and `stores.category` read a title.
+    # Canonicalising here means one spelling reaches both, so a shop filed under
+    # "hair-wigs" and a shopper browsing "Hair & Wigs" land in the same place.
+    # An unrecognised value is kept as typed -- older clients post free text, and
+    # approval creates the matching category rather than dropping the answer.
     application.business_category = (
-        category if category else categories[0].title
+        (canonical_category_title(db, category) or category)
+        if category
+        else categories[0].title
     )
     application.business_description = business_description.strip()
     application.phone_number = phone_number.strip()
@@ -2832,6 +2843,12 @@ def approve_vendor_application(
 
     market = get_market(db, application.market_id)
     applicant = application.user
+    # A shop going live in a dormant category would sit somewhere no shopper can
+    # browse to. Done at approval rather than at submission so a pending or
+    # rejected application never lights up an empty aisle.
+    activated_category = activate_business_category(db, application.business_category)
+    if activated_category is not None:
+        application.business_category = activated_category.title
     store = get_vendor_store(db, applicant)
     if not store:
         store = Store(
