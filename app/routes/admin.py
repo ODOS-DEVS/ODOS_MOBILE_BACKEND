@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from app.controllers.admin.account_closure import close_vendor_account
 from app.controllers.admin_controller import (
     archive_admin_flash_sale_event,
     archive_admin_promo_banner,
@@ -522,6 +523,24 @@ def reject_application(
         application_id,
         payload.rejection_reason,
     )
+
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
+def close_vendor_account_route(
+    user_id: UUID,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Close an account and every shop it owns. Super admin only.
+
+    One action rather than two: a shop outliving its owner's account would stay
+    listed with nobody able to sign in and run it.
+
+    Refused while the account has orders in flight or money owed either way —
+    the same blockers a person deleting their own account must clear. An admin
+    does not get to skip them: those obligations outlive whoever is asking.
+    """
+    return close_vendor_account(db, current_user, user_id)
 
 
 @router.delete("/stores/{store_id}", response_model=AdminStoreRead)
