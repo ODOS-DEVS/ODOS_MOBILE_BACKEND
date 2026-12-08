@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -59,6 +59,7 @@ from app.controllers.admin_controller import (
     mark_admin_notification_read,
     moderate_admin_review,
     pause_admin_voucher,
+    read_store_business_certificate,
     restore_admin_store,
     resume_admin_voucher,
     review_admin_voucher,
@@ -72,6 +73,7 @@ from app.controllers.admin_controller import (
     update_admin_promo_banner,
     update_admin_return_request,
     update_admin_store_status,
+    update_admin_store_verification,
     update_admin_user_permission,
     update_admin_user_status,
     update_admin_vendor_status,
@@ -178,6 +180,7 @@ from app.schemas.admin import (
     AdminStoreRead,
     AdminStoreStatusUpdate,
     AdminStoreUpsert,
+    AdminStoreVerificationUpdate,
     AdminUserDetailRead,
     AdminUserRead,
     AdminUserStatusUpdate,
@@ -602,6 +605,50 @@ def patch_store_status(
     db: Session = Depends(get_db),
 ):
     return update_admin_store_status(db, current_user, store_id, payload)
+
+
+@router.get("/stores/{store_id}/certificate")
+async def get_store_business_certificate(
+    store_id: str,
+    current_user: RequireStoresAdmin,
+    db: Session = Depends(get_db),
+):
+    """Stream a shop's business certificate to a verification admin.
+
+    Streamed rather than redirected to a URL. A URL handed to a browser outlives
+    the request and can be forwarded, and the reason this document is stored
+    privately is precisely that it should not be forwardable. Content-Disposition
+    is attachment: a user-supplied PDF rendered inline on our own origin is an
+    XSS surface.
+    """
+    body, content_type = await read_store_business_certificate(
+        db, current_user, store_id
+    )
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="certificate-{store_id}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.patch("/stores/{store_id}/verification", response_model=AdminStoreRead)
+def patch_store_verification(
+    store_id: str,
+    payload: AdminStoreVerificationUpdate,
+    current_user: RequireStoresAdmin,
+    db: Session = Depends(get_db),
+):
+    """Grant or take back the verified badge.
+
+    Refuses to grant it to a shop with no business certificate on file -- the
+    badge is meant to tell a shopper that someone read one.
+    """
+    return update_admin_store_verification(
+        db, current_user, store_id, verified=payload.verified
+    )
 
 
 @router.post("/stores", response_model=AdminStoreRead, status_code=status.HTTP_201_CREATED)
