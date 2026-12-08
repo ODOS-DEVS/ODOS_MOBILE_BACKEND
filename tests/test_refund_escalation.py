@@ -1,11 +1,11 @@
-"""ODOS settles a refund the vendor left past their window.
+"""ODOS refunds a cancelled paid order.
 
-The seller centre shows a countdown and says the refund goes to ODOS when it
-expires. Without this job that countdown is a promise nothing keeps — the refund
-would simply sit pending forever, with the shopper waiting on money they are owed.
+A vendor is settled only when a package is delivered, so a cancelled paid order
+never reached them — the money is still ODOS's and ODOS gives it back. There is
+no vendor step and no window, because there is no action a vendor could take.
 
-The window does not change who pays. It changes who presses the button, and how
-long the shopper waits.
+There was a window briefly. It assumed the vendor would settle the refund and
+gave them a day to do it, which made a shopper wait on something nobody could do.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _run(monkeypatch, refunds, *, settler=None, actor=SimpleNamespace(id=uuid.uu
         calls.append({"refund_id": refund_id, **kwargs})
 
     monkeypatch.setattr(service, "SessionLocal", lambda: _Db(actor))
-    monkeypatch.setattr(service, "_expired", lambda _db, *, now: refunds)
+    monkeypatch.setattr(service, "_outstanding", lambda _db, *, now: refunds)
     monkeypatch.setattr(
         "app.controllers.order_cancellation_controller.settle_refund_to_wallet",
         settler or default,
@@ -49,7 +49,7 @@ def _run(monkeypatch, refunds, *, settler=None, actor=SimpleNamespace(id=uuid.uu
     return service.process_refund_escalations(), calls
 
 
-def test_an_expired_refund_is_paid_by_odos(monkeypatch):
+def test_an_outstanding_refund_is_paid_by_odos(monkeypatch):
     refund = _refund()
     settled, calls = _run(monkeypatch, [refund])
 
@@ -59,7 +59,7 @@ def test_an_expired_refund_is_paid_by_odos(monkeypatch):
     assert calls[0]["actor_role"] == "system"
 
 
-def test_nothing_expired_is_not_an_error(monkeypatch):
+def test_nothing_outstanding_is_not_an_error(monkeypatch):
     settled, calls = _run(monkeypatch, [])
     assert settled == 0
     assert calls == []

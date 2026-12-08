@@ -299,14 +299,22 @@ def _finalise_cancellation(
         body=body,
         accent="warning",
     )
+    # Only paid orders reach a vendor, so a cancelled one disappearing from their
+    # list is otherwise unexplained — and a vendor who sees "refund" without
+    # context reasonably assumes it is coming out of their money. It is not: they
+    # are settled on delivery, this order was never delivered, and ODOS is still
+    # holding the payment. Saying so is the difference between a notice and a scare.
+    vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
+    if refund is not None:
+        vendor_body += " ODOS is refunding the customer — nothing is owed by you."
     for vendor_id in _order_vendor_ids(db, order):
         _notify(
             db,
             vendor_id,
             order=order,
             kind="order_cancelled",
-            title="Order cancelled",
-            body=f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it.",
+            title="Paid order cancelled",
+            body=vendor_body,
             accent="warning",
         )
     db.commit()
