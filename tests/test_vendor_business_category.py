@@ -14,6 +14,7 @@ import pytest
 
 from app.models.catalog import Category
 from app.services.vendor_category_service import (
+    MAX_SLUG_LENGTH,
     activate_business_category,
     canonical_category_title,
     list_application_categories,
@@ -139,25 +140,22 @@ def test_a_created_category_sorts_after_the_existing_ones(db, taxonomy):
     assert created.sort_order > taxonomy["test-electronics"].sort_order
 
 
-def test_a_clashing_slug_does_not_collide(db, taxonomy):
-    """`categories.slug` is unique, and the id is derived from it."""
-    first = activate_business_category(db, "test-hair-wigs-x")
-    db.flush()
-    # Same slug, different title -- the second must not fail the unique index.
-    clash = Category(
-        id="category-occupied",
-        slug="occupied-slug",
-        title="Occupied",
-        subtitle="x",
-        image_key="bag",
-        sort_order=1,
-        is_active=True,
+def test_an_existing_slug_is_reused_rather_than_duplicated(db, taxonomy):
+    """Resolution matches on slug first, so the same name cannot create a twin."""
+    again = activate_business_category(db, "Test Hair Wigs")
+    assert again is not None
+    assert again.id == "category-test-hair-wigs", "a second 'Hair & Wigs' must not appear"
+
+
+def test_a_long_title_stays_inside_both_column_limits(db, taxonomy):
+    """`slug` and `id` are String(50), and the id prefixes the slug."""
+    created = activate_business_category(
+        db, "Industrial Refrigeration And Commercial Cold Room Installation Services"
     )
-    db.add(clash)
-    db.flush()
-    second = activate_business_category(db, "Occupied Slug")
-    assert second is not None
-    assert second.slug != "occupied-slug" or second.id == "category-occupied"
+    assert created is not None
+    assert len(created.slug) <= MAX_SLUG_LENGTH
+    assert len(created.id) <= 50
+    assert not created.slug.endswith("-"), "truncation must not leave a trailing hyphen"
 
 
 def test_nothing_is_activated_for_a_blank_answer(db, taxonomy):
