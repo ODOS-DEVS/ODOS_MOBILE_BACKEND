@@ -18,7 +18,7 @@ from app.controllers.flash_sale_nominations_controller import (
     create_vendor_flash_sale_nomination,
     list_vendor_flash_sale_nominations,
 )
-from app.controllers.order_cancellation_controller import cancel_vendor_package, settle_refund_to_wallet
+from app.controllers.order_cancellation_controller import cancel_vendor_package
 from app.controllers.store_section_controller import (
     add_products_to_section,
     create_vendor_section,
@@ -32,7 +32,7 @@ from app.controllers.store_section_controller import (
     set_section_cover,
     update_vendor_section,
 )
-from app.controllers.vendor.refunds import get_vendor_refund, list_vendor_refunds
+from app.controllers.vendor.refunds import list_vendor_refunds
 from app.controllers.vendor_controller import (
     acknowledge_vendor_order,
     archive_vendor_voucher,
@@ -337,47 +337,17 @@ def get_vendor_refunds(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    """Refunds raised against this vendor's orders.
+    """Refunds on this vendor's orders, for their awareness.
 
-    A cancelled paid order creates an OrderRefund; a returned item creates a
-    ReturnRequest. /returns only ever showed the second, so a vendor whose
-    customer cancelled saw nothing and learned of it from their balance.
+    Read-only on purpose. A vendor is settled only when a package is delivered,
+    so a cancelled paid order never reached them — ODOS is still holding that
+    money and ODOS refunds it. There is nothing here for a vendor to pay back.
+
+    They need to see it because only paid orders reach them. An order appears,
+    then vanishes from their list when it is cancelled, and without this they
+    are left wondering what happened to it.
     """
     return list_vendor_refunds(db, current_user)
-
-
-@router.post("/refunds/{refund_id}/settle", response_model=VendorRefundRead)
-def post_vendor_refund_settle(
-    refund_id: UUID,
-    current_user: Annotated[User, Depends(get_current_user)],
-    db: Session = Depends(get_db),
-):
-    """Pay this refund into the shopper's ODOS wallet, now.
-
-    A vendor cannot refuse a refund, so this is not an approval — it is the
-    chance to settle it immediately rather than let the window run down. The
-    money comes from their settlement either way; doing it now is what the
-    shopper notices.
-    """
-    refund = get_vendor_refund(db, current_user, refund_id)
-    if refund is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="That refund was not found for this vendor.",
-        )
-    settle_refund_to_wallet(db, current_user, refund.id, actor_role="vendor")
-    # Re-read through the vendor serializer so the response matches the list exactly,
-    # rather than hand-building a second shape that can drift from it.
-    refreshed = next(
-        (row for row in list_vendor_refunds(db, current_user) if row.id == refund_id),
-        None,
-    )
-    if refreshed is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="The refund was settled but could not be reloaded.",
-        )
-    return refreshed
 
 
 @router.get("/returns", response_model=list[VendorReturnRequestRead])
