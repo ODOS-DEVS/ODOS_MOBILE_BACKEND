@@ -93,6 +93,7 @@ from app.schemas.order import OrderCancellationRequest, VendorRefundRead
 from app.schemas.user import MessageResponse
 from app.schemas.vendor import (
     VendorAnalyticsRead,
+    VendorApplicationCategoryRead,
     VendorApplicationRead,
     VendorCustomerRead,
     VendorDashboardRead,
@@ -134,6 +135,7 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services.vendor_category_service import list_application_categories
 
 router = APIRouter(prefix="/vendor", tags=["vendor"])
 
@@ -265,6 +267,23 @@ async def create_vendor_application(
         has_physical_premises=has_physical_premises,
         portfolio_images=portfolio_images,
     )
+
+
+@router.get(
+    "/applications/categories",
+    response_model=list[VendorApplicationCategoryRead],
+)
+def get_vendor_application_categories(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The categories the application form offers.
+
+    Wider than `/catalog/categories`, which hides inactive rows from shoppers.
+    Signed in rather than public, because which categories an admin has switched
+    off is operational detail a shopper has no reason to see.
+    """
+    return list_application_categories(db)
 
 
 @router.get("/applications/me", response_model=VendorApplicationRead | None)

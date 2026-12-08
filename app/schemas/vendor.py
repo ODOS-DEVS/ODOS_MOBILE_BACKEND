@@ -7,6 +7,21 @@ from app.models import VendorStatus
 from app.schemas.order import OrderStatusEventRead
 
 
+class VendorApplicationCategoryRead(BaseModel):
+    """A category the application form can offer.
+
+    `is_active` travels with the row so the form can say a dormant category will
+    be reopened, rather than presenting it as though it were already live.
+    """
+
+    slug: str
+    title: str
+    subtitle: str
+    is_active: bool
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class VendorApplicationRead(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
