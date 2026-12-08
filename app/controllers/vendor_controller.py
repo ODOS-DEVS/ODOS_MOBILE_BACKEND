@@ -70,6 +70,7 @@ from app.services.email_service import (
     send_admin_vendor_application_email,
     send_vendor_application_approved_email,
     send_vendor_application_pending_email,
+    send_vendor_application_rejected_email,
 )
 from app.services.finance_math import vendor_allocation_map
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
@@ -916,6 +917,11 @@ async def submit_vendor_application(
 
     user.vendor_status = VendorStatus.PENDING
     user.vendor_rejection_reason = None
+    # Cleared here too. `serialize_vendor_profile` reads
+    # `user.vendor_rejection_reason or application.rejection_reason`, so leaving
+    # this behind showed a fresh, pending application the reason the last one was
+    # turned down.
+    application.rejection_reason = None
     if user.role == UserRole.VENDOR:
         user.role = UserRole.CUSTOMER
 
@@ -3003,6 +3009,24 @@ def reject_vendor_application(
     )
     db.commit()
     db.refresh(application)
+
+    # After the commit: the decision is recorded whether or not the mail server
+    # is reachable, and a bounced email must not roll back a review an admin has
+    # already made. The in-app notification above carries the same reason, so
+    # the applicant is told either way.
+    if application.user.email:
+        try:
+            send_vendor_application_rejected_email(
+                to_email=application.user.email,
+                to_name=application.user.full_name,
+                store_name=application.store_name or application.business_name,
+                reason=reason,
+            )
+        except Exception:
+            logger.exception(
+                "Could not email the rejection for application %s", application.id
+            )
+
     return application
 
 
