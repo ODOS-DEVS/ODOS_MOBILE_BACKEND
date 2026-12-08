@@ -6,12 +6,24 @@ Off unless SENTRY_DSN is set, so local runs, CI and tests send nothing.
 from __future__ import annotations
 
 import logging
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-_SENSITIVE = ("authorization", "cookie", "x-api-key", "password", "token", "secret")
+_SENSITIVE = ("authorization", "cookie", "x-api-key", "password", "token", "secret", "code", "invite")
+
+
+def _scrub_query(query: str) -> str:
+    """Redact the value of any sensitive-looking query parameter."""
+    pairs = parse_qsl(query, keep_blank_values=True)
+    return urlencode(
+        [
+            (k, "[Filtered]" if any(s in k.lower() for s in _SENSITIVE) else v)
+            for k, v in pairs
+        ]
+    )
 
 
 def _scrub(event: dict, hint: dict) -> dict:
@@ -24,6 +36,12 @@ def _scrub(event: dict, hint: dict) -> dict:
                 headers[key] = "[Filtered]"
     request.pop("cookies", None)
     request.pop("data", None)
+    # Reset and verification tokens can travel in the query string.
+    if isinstance(request.get("query_string"), str):
+        request["query_string"] = _scrub_query(request["query_string"])
+    if isinstance(request.get("url"), str):
+        parts = urlsplit(request["url"])
+        request["url"] = urlunsplit(parts._replace(query=_scrub_query(parts.query)))
     return event
 
 
@@ -32,6 +50,7 @@ def init_error_reporting(service: str) -> None:
         return
     try:
         import sentry_sdk
+        from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk is not installed")
         return
@@ -42,6 +61,10 @@ def init_error_reporting(service: str) -> None:
         release=settings.source_commit or None,
         traces_sample_rate=settings.sentry_traces_sample_rate,
         send_default_pii=False,
+        event_scrubber=EventScrubber(
+            denylist=DEFAULT_DENYLIST + list(_SENSITIVE), recursive=True
+        ),
         before_send=_scrub,
+        before_send_transaction=_scrub,
     )
     sentry_sdk.set_tag("service", service)
