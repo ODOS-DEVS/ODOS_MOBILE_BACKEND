@@ -232,6 +232,30 @@ class Store(Base):
         server_default="unverified",
         nullable=False,
     )
+
+    #: Whether ODOS has checked that this is a registered business.
+    #: unverified | pending | verified.
+    #:
+    #: Distinct from `provider_verification`, which is about the person behind a
+    #: service -- a plumber's credentials. This is about the shop: a business
+    #: certificate an admin has looked at. A shop can be a verified business
+    #: with an unverified provider, and the reverse.
+    verification_status: Mapped[str] = mapped_column(
+        String(20),
+        default="unverified",
+        server_default="unverified",
+        nullable=False,
+        index=True,
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Storage key for the certificate, never a URL. A business certificate
+    #: carries a registered name and number, so reading it is an authorised
+    #: request rather than anyone who has ever seen the link.
+    business_certificate_key: Mapped[str | None] = mapped_column(
+        String(500), nullable=True
+    )
     provider_headline: Mapped[str | None] = mapped_column(String(200), nullable=True)
     provider_bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_years_experience: Mapped[int | None] = mapped_column(Integer, nullable=True)
