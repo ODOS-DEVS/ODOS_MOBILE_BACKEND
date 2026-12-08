@@ -47,7 +47,9 @@ from app.services.media_service import fetch_private_document, remove_media_file
 from app.services.realtime_service import realtime_manager
 from app.services.store_lifecycle_service import (
     LifecycleRefusal,
+    can_restore,
     delete_store,
+    restore_deadline,
     restore_store,
 )
 from app.services.store_verification_service import (
@@ -96,6 +98,9 @@ def _serialize_store(store: Store) -> AdminStoreRead:
         verification_status=store.verification_status or "unverified",
         verified_at=store.verified_at,
         has_business_certificate=bool((store.business_certificate_key or "").strip()),
+        deleted_at=store.deleted_at,
+        restore_deadline=restore_deadline(store),
+        can_restore=can_restore(store),
     )
 
 
