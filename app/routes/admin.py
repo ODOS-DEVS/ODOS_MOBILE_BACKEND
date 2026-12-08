@@ -128,6 +128,7 @@ from app.controllers.order_cancellation_controller import (
 from app.controllers.vendor_controller import (
     approve_vendor_application,
     list_vendor_applications,
+    read_application_business_certificate,
     reject_vendor_application,
 )
 from app.controllers.wallet_controller import (
@@ -502,6 +503,32 @@ def get_vendor_applications(
 ):
     limit, offset = list_params
     return list_vendor_applications(db, current_user, limit=limit, offset=offset)
+
+
+@router.get("/vendor-applications/{application_id}/certificate")
+async def get_application_business_certificate(
+    application_id: str,
+    current_user: RequireVendorsAdmin,
+    db: Session = Depends(get_db),
+):
+    """Stream an applicant's business certificate to the admin reviewing them.
+
+    Streamed rather than redirected: the document has no public URL by design,
+    and a link handed to a browser outlives the request. Content-Disposition is
+    attachment, because a user-supplied PDF rendered inline on our own origin is
+    an XSS surface.
+    """
+    body, content_type = await read_application_business_certificate(
+        db, current_user, application_id
+    )
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="certificate-{application_id}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationRead)

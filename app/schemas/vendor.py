@@ -95,6 +95,10 @@ class VendorApplicationRead(BaseModel):
         return value or []
 
     model_config = ConfigDict(from_attributes=True)
+    #: Whether a business certificate is on file, not the certificate. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a reviewing admin through its own endpoint.
+    has_business_certificate: bool = False
 
 
 class VendorApplicationListItem(VendorApplicationRead):
