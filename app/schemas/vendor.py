@@ -34,11 +34,6 @@ class VendorApplicationRead(BaseModel):
     business_name: str
     business_category: str
     business_description: str
-    #: Why the last review turned it down, in the admin's own words. Cleared when
-    #: the application is resubmitted, so a pending one never shows a stale one.
-    #: Additive and nullable: existing clients ignore it, and nothing reads it
-    #: unless `status` is `rejected`.
-    rejection_reason: str | None = None
     phone_number: str
     whatsapp_number: str | None
     region: str
@@ -73,6 +68,8 @@ class VendorApplicationRead(BaseModel):
     has_physical_premises: bool | None = None
     portfolio_image_urls: list[str] = Field(default_factory=list)
 
+    #: Why the last review turned it down, in the admin's own words. Cleared when
+    #: the application is resubmitted, so a pending one never carries a stale one.
     rejection_reason: str | None
     reviewed_at: datetime | None
     submitted_at: datetime
