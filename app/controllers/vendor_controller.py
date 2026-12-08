@@ -75,6 +75,7 @@ from app.services.email_service import (
 from app.services.finance_math import vendor_allocation_map
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
 from app.services.media_service import (
+    fetch_private_document,
     remove_media_file,
     save_image_upload,
     save_image_uploads,
@@ -768,6 +769,7 @@ async def submit_vendor_application(
     logo_image: UploadFile | None,
     banner_image: UploadFile | None,
     shop_image: UploadFile | None,
+    business_certificate: UploadFile | None = None,
     service_category_ids: str | None = None,
     service_areas: str | None = None,
     service_location_modes: str | None = None,
@@ -909,6 +911,14 @@ async def submit_vendor_application(
         application.shop_image_url = await save_image_upload(
             shop_image,
             folder="vendors/applications/shop",
+        )
+
+    if business_certificate is not None:
+        # Private storage, and only the key is kept. A business certificate
+        # carries a registered name and number, so it never gets a public URL
+        # the way the logo and banner above do.
+        application.business_certificate_key = await save_private_document_upload(
+            business_certificate, "vendors/certificates"
         )
     if portfolio_images:
         # Replaces rather than appends: a resubmitted application sends the
@@ -2864,6 +2874,16 @@ def approve_vendor_application(
     activated_category = activate_business_category(db, application.business_category)
     if activated_category is not None:
         application.business_category = activated_category.title
+
+    # The certificate follows the application onto the shop, so a document
+    # supplied at application time is the same one an admin reads later. Without
+    # this the applicant uploaded it, a reviewer saw it, and the approved shop
+    # started with nothing on file -- having to ask for it a second time.
+    #
+    # `submit_certificate` puts the shop in the review queue rather than
+    # granting the badge: approving someone to trade is a separate decision from
+    # accepting their paperwork, and only the second one earns the badge.
+    certificate_key = (application.business_certificate_key or "").strip()
     store = get_vendor_store(db, applicant)
     if not store:
         store = Store(
@@ -2946,6 +2966,11 @@ def approve_vendor_application(
         store.vendor_user_id = applicant.id
         store.status = "active"
 
+    # Applied here, where the create and update paths have converged, so a
+    # re-approval carries it too.
+    if certificate_key:
+        submit_certificate(store, certificate_key)
+
     application.status = VendorStatus.APPROVED
     application.reviewed_at = datetime.now(UTC)
     application.rejection_reason = None
@@ -2974,6 +2999,45 @@ def approve_vendor_application(
         broadcast_catalog_store_change(store)
     _dispatch_vendor_application_approved_email(user=applicant, application=application)
     return application
+
+
+async def read_application_business_certificate(
+    db: Session, user: User, application_id: str
+) -> tuple[bytes, str]:
+    """An applicant's business certificate, for the admin reviewing them.
+
+    The point of collecting it at application time is that a reviewer can read
+    it before deciding. Without this endpoint the document would sit in storage
+    until after approval, which is exactly the wrong order.
+
+    Returns bytes rather than a URL: the document is stored privately so that
+    seeing it requires passing our own auth, and a URL would undo that the
+    moment it was forwarded.
+    """
+    require_admin(user)
+    application = db.scalar(
+        select(VendorApplication).where(VendorApplication.id == application_id)
+    )
+    if not application:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That vendor application was not found.",
+        )
+
+    key = (application.business_certificate_key or "").strip()
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This applicant did not supply a business certificate.",
+        )
+
+    # The application id, never the key.
+    logger.info(
+        "Admin %s read the business certificate on application %s",
+        user.id,
+        application.id,
+    )
+    return await fetch_private_document(key)
 
 
 def reject_vendor_application(

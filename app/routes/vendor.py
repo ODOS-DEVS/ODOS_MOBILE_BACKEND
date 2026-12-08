@@ -229,6 +229,10 @@ async def create_vendor_application(
     logo_image: UploadFile | None = File(default=None),
     banner_image: UploadFile | None = File(default=None),
     shop_image: UploadFile | None = File(default=None),
+    #: The business certificate, supplied at application time so a reviewer can
+    #: check it before deciding rather than after. Optional: the backend treats
+    #: an absent one as absent, and plenty of real traders are unregistered.
+    business_certificate: UploadFile | None = File(default=None),
     #: Photographs of finished work -- a provider's shop front.
     portfolio_images: list[UploadFile] | None = File(default=None),
 ):
@@ -260,6 +264,7 @@ async def create_vendor_application(
         logo_image=logo_image,
         banner_image=banner_image,
         shop_image=shop_image,
+        business_certificate=business_certificate,
         service_category_ids=service_category_ids,
         service_areas=service_areas,
         service_location_modes=service_location_modes,

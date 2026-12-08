@@ -226,3 +226,49 @@ def test_a_stored_certificate_reference_is_never_a_url():
     assert "s3:" in source and "cloudinary:" in source, (
         "keys are namespaced by backend, not stored as addresses"
     )
+
+
+# -- The certificate supplied at application time ---------------------------
+
+
+def test_the_application_says_whether_a_certificate_is_on_file():
+    """A reviewer needs to know there is something to open before opening it."""
+    from app.schemas.vendor import VendorApplicationRead
+
+    assert "has_business_certificate" in VendorApplicationRead.model_fields
+
+
+def test_the_applications_certificate_key_is_never_served():
+    from app.schemas.vendor import VendorApplicationListItem, VendorApplicationRead
+
+    for schema in (VendorApplicationRead, VendorApplicationListItem):
+        assert "business_certificate_key" not in schema.model_fields, schema.__name__
+
+
+def test_the_model_reports_on_file_without_handing_over_the_key():
+    from app.models.vendor import VendorApplication
+
+    application = VendorApplication()
+    assert application.has_business_certificate is False
+
+    application.business_certificate_key = "   "
+    assert application.has_business_certificate is False, "whitespace is not a document"
+
+    application.business_certificate_key = "cloudinary:odos/certs/x"
+    assert application.has_business_certificate is True
+
+
+def test_approval_queues_the_certificate_rather_than_granting_the_badge():
+    """Approving someone to trade and accepting their paperwork are two
+    decisions. Only the second earns the badge."""
+    from types import SimpleNamespace
+
+    store = SimpleNamespace(
+        id="store-1",
+        verification_status="unverified",
+        verified_at=None,
+        business_certificate_key=None,
+    )
+    verification.submit_certificate(store, "cloudinary:odos/certs/x")
+    assert store.verification_status == "pending"
+    assert store.verified_at is None
