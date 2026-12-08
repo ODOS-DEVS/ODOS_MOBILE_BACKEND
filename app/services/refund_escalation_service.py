@@ -1,30 +1,27 @@
-"""Settle a refund the vendor left past their window.
+"""Refund a cancelled paid order, promptly.
 
-A cancelled paid order owes the shopper money. The vendor is told, and has
-`return_vendor_response_hours` to pay it themselves — not to decide, because a
-refund cannot be refused, but so the shopper is not left waiting on someone
-else's admin.
+A vendor is settled only when a package is delivered, so a cancelled paid order
+never reached them. The money is still ODOS's, and ODOS is the only party that
+can give it back — which is why there is no vendor step here and no window to
+wait out.
 
-When the window passes ODOS pays it, into the shopper's ODOS wallet, using the
-same settlement path a vendor or an admin would. The seller centre tells vendors
-exactly this is going to happen; without this job that countdown would be a
-promise nothing kept.
+There used to be one. It assumed the vendor would settle the refund themselves
+and gave them a day to do it, which made a shopper wait on an action nobody
+could take. Refunds are now paid on the next pass.
 
-The money comes out of the vendor's settlement either way. Which is the point:
-the window changes who presses the button and how long the shopper waits, not
-who pays.
+An admin can still settle one immediately from the admin screen; this is the
+floor, not the only route.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models import OrderRefund, User
 
@@ -35,12 +32,12 @@ logger = logging.getLogger(__name__)
 ESCALATABLE_FROM = "pending"
 
 
-def _expired(db: Session, *, now: datetime) -> list[OrderRefund]:
-    cutoff = now - timedelta(hours=settings.return_vendor_response_hours)
+def _outstanding(db: Session, *, now: datetime) -> list[OrderRefund]:
+    """Every refund nobody has settled. No waiting period: see the module docstring."""
     return list(
         db.scalars(
             select(OrderRefund)
-            .where(OrderRefund.status == ESCALATABLE_FROM, OrderRefund.created_at <= cutoff)
+            .where(OrderRefund.status == ESCALATABLE_FROM)
             .order_by(OrderRefund.created_at.asc())
         ).all()
     )
@@ -65,7 +62,7 @@ def process_refund_escalations() -> int:
             logger.warning("No admin account to attribute refund escalations to; skipping")
             return 0
 
-        for refund in _expired(db, now=datetime.now(UTC)):
+        for refund in _outstanding(db, now=datetime.now(UTC)):
             try:
                 settle_refund_to_wallet(db, actor, refund.id, actor_role="system")
                 settled += 1
@@ -80,5 +77,5 @@ def process_refund_escalations() -> int:
         db.close()
 
     if settled:
-        logger.info("Settled %s refund(s) past the vendor window", settled)
+        logger.info("Settled %s outstanding refund(s)", settled)
     return settled
