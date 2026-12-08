@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     source_commit: str = ""
     coolify_branch: str = ""
     media_root: str = "uploads"
+    # GlitchTip / Sentry error reporting. Empty DSN = disabled (local, CI, tests).
+    sentry_dsn: str = ""
+    sentry_environment: str = "production"
+    sentry_traces_sample_rate: float = 0.0
     # S3-compatible object storage (Contabo). When all of these are set it is
     # used for uploads; otherwise Cloudinary is used. Production sets them,
     # dev and test leave them empty.

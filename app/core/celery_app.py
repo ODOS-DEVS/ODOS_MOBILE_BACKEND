@@ -36,6 +36,7 @@ from celery import Celery
 from celery.schedules import crontab  # noqa: F401  (available for future cron-style jobs)
 
 from app.core.config import settings
+from app.core.error_reporting import init_error_reporting
 
 # Intervals match the in-process loops exactly, so switching between the two modes does not
 # change how often anything runs.
@@ -69,6 +70,8 @@ def _broker_url() -> str:
     """
     return (settings.redis_url or "").strip() or "redis://redis:6379/0"
 
+
+init_error_reporting("worker")
 
 celery_app = Celery("odos", broker=_broker_url(), backend=_broker_url())
 
