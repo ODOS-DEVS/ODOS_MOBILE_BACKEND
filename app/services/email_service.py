@@ -507,6 +507,78 @@ def send_vendor_application_approved_email(
     )
 
 
+def render_vendor_application_rejected_email(
+    *,
+    full_name: str | None,
+    store_name: str,
+    reason: str,
+) -> tuple[str, str, str]:
+    """Why the application was turned down, and how to come back.
+
+    The reason is the whole point of the email. A rejection that only says "not
+    approved" leaves someone guessing at which of fifteen fields was wrong, and
+    the likeliest outcome is they give up or resubmit the same thing. So the
+    reviewer's words are quoted as written -- escaped, since an admin typed them
+    -- and the next step is named: the same form reopens with their answers
+    still in it.
+
+    Not called a rejection anywhere a vendor can read. Applying again is
+    expected rather than exceptional, and the subject line is the first thing
+    they see.
+    """
+    name = _greeting_name(full_name)
+    clean_store = store_name.strip() or "your store"
+    safe_store = escape(clean_store)
+    clean_reason = reason.strip() or "Please review the store information and apply again."
+    subject = f"About your application for {clean_store}"
+    body = (
+        _h1(f"{safe_store} needs a few changes")
+        + _p(f"Hi {name}, a person on our team reviewed your application and we can’t approve it as it stands. Here’s what they said:")
+        + _detail_panel([("What needs changing", clean_reason)])
+        + _p("You can apply again as soon as you’ve sorted it — the form reopens with your answers still in it, so you only need to change what’s mentioned above.")
+        + _cta("Apply again", f"{STOREFRONT_URL}/account?tab=vendor")
+        + _fine(
+            f'If this doesn’t make sense, reply to this email or write to <a href="mailto:{SUPPORT_EMAIL}" style="color:{_MUTED};">{SUPPORT_EMAIL}</a> — a real person answers, and they can tell you exactly what we need.',
+            last=True,
+        )
+    )
+    html_content = _shell(
+        preheader=f"{clean_store} needs a few changes before we can approve it.",
+        body=body,
+        audience_line="Sent because you applied to sell on ODOS.",
+    )
+    text_content = (
+        f"Hi {(full_name or 'there').strip() or 'there'},\n\n"
+        f"A person on our team reviewed your application for {clean_store} and we can't approve it as it stands.\n\n"
+        f"What needs changing: {clean_reason}\n\n"
+        "You can apply again as soon as you've sorted it - the form reopens with your answers still in it, so you only need to change what's mentioned above:\n\n"
+        f"{STOREFRONT_URL}/account?tab=vendor\n\n"
+        f"If this doesn't make sense, reply to this email or write to {SUPPORT_EMAIL} - a real person answers."
+    )
+    return subject, html_content, text_content
+
+
+def send_vendor_application_rejected_email(
+    *,
+    to_email: str,
+    to_name: str | None,
+    store_name: str,
+    reason: str,
+) -> None:
+    subject, html_content, text_content = render_vendor_application_rejected_email(
+        full_name=to_name,
+        store_name=store_name,
+        reason=reason,
+    )
+    send_transactional_email(
+        to_email=to_email,
+        to_name=to_name,
+        subject=subject,
+        html_content=html_content,
+        text_content=text_content,
+    )
+
+
 def _render_admin_alert_email(
     *,
     eyebrow: str,
