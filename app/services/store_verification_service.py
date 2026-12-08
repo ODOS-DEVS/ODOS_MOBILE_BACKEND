@@ -95,3 +95,56 @@ def _flush_store_caches(store: Store) -> None:
     """The badge rides along on cached store payloads."""
     invalidate_catalog_store(store.id)
     invalidate_catalog_stores()
+
+
+# --------------------------------------------------------------------------
+# What an unverified shop cannot do
+#
+# Three limits, and the reasoning for each. A shop can always list products and
+# take orders -- blocking trade would punish a shopper for a vendor's paperwork,
+# and the shopper is the one who paid.
+#
+#   The badge        Nothing to say, so nothing is said.
+#   Merchandising    Campaigns, flash sales and homepage placement are ODOS
+#                    putting its own name behind a shop. We do not promote a
+#                    business we have not checked.
+#   Withdrawals      Money is held, not lost: it keeps accruing and is paid out
+#                    in full on verification. Paying out to an unchecked
+#                    business is the one irreversible step here.
+# --------------------------------------------------------------------------
+
+_MERCHANDISING_REFUSAL = (
+    "Only verified shops can join campaigns and flash sales. Upload your "
+    "business certificate from your store settings and we'll review it."
+)
+_WITHDRAWAL_REFUSAL = (
+    "Withdrawals need a verified shop. Your earnings are safe and keep adding "
+    "up -- upload your business certificate from your store settings and we'll "
+    "review it, then you can withdraw the full amount."
+)
+
+
+def require_verified_for_merchandising(store: Store) -> None:
+    """Campaigns, flash sales, homepage placement.
+
+    These put the ODOS name behind a shop, which is not something to do for a
+    business nobody has checked.
+    """
+    if not is_verified(store):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_MERCHANDISING_REFUSAL,
+        )
+
+
+def require_verified_for_withdrawal(store: Store | None) -> None:
+    """Paying money out is the one step here that cannot be undone.
+
+    A missing store is treated as unverified rather than waved through: the
+    alternative is that the strictest limit is the easiest one to slip past.
+    """
+    if store is None or not is_verified(store):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_WITHDRAWAL_REFUSAL,
+        )

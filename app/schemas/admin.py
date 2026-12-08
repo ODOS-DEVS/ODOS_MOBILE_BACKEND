@@ -284,6 +284,14 @@ class AdminStoreRead(BaseModel):
     logo_image: str | None
     status: str
     created_at: datetime
+    #: Whether ODOS has checked this is a registered business.
+    #: unverified | pending | verified.
+    verification_status: str = "unverified"
+    verified_at: datetime | None = None
+    #: Whether a certificate is on file, not the certificate itself. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a verification admin through its own endpoint.
+    has_business_certificate: bool = False
 
 
 class AdminStoreProductRead(BaseModel):
@@ -318,6 +326,12 @@ class AdminStoreDetailRead(AdminStoreRead):
     updated_at: datetime
     products: list[AdminStoreProductRead]
     stats: AdminStoreStatsRead
+
+
+class AdminStoreVerificationUpdate(BaseModel):
+    """Grant or take back the verified badge."""
+
+    verified: bool
 
 
 class AdminStoreStatusUpdate(BaseModel):

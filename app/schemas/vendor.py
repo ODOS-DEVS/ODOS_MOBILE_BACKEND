@@ -227,6 +227,14 @@ class VendorStoreRead(BaseModel):
     is_on_vacation: bool = False
     vacation_message: str | None = None
     business_hours: dict | None = None
+    #: Whether ODOS has checked this is a registered business.
+    #: unverified | pending | verified.
+    verification_status: str = "unverified"
+    verified_at: datetime | None = None
+    #: Whether a certificate is on file, not the certificate itself. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a verification admin through its own endpoint.
+    has_business_certificate: bool = False
 
 
 class VendorDeliverySettingsRead(BaseModel):

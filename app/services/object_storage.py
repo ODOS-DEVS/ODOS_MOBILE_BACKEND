@@ -91,6 +91,44 @@ def put_object(
     )
 
 
+def put_private_object(
+    key: str,
+    body: bytes,
+    content_type: str,
+    *,
+    content_disposition: str | None = None,
+) -> None:
+    """Store an object that the bucket will not serve to the public.
+
+    Separate from `put_object`, which sets `public-read` unconditionally. A
+    business certificate written through that path would be readable by anyone
+    who ever saw the URL, which is the thing this exists to prevent.
+
+    Unexercised: S3 is not configured on any ODOS environment today, so every
+    document currently goes through the Cloudinary branch, which was checked
+    against the live API. This is here so that switching the bucket on cannot
+    silently make certificates public.
+    """
+    extra: dict[str, str] = {}
+    if content_disposition:
+        extra["ContentDisposition"] = content_disposition
+    _client().put_object(
+        Bucket=settings.s3_bucket.strip(),
+        Key=key,
+        Body=body,
+        ContentType=content_type,
+        ACL="private",
+        **extra,
+    )
+
+
+def get_object(key: str) -> tuple[bytes, str]:
+    """An object's bytes and content type, read with our own credentials."""
+    response = _client().get_object(Bucket=settings.s3_bucket.strip(), Key=key)
+    content_type = response.get("ContentType") or "application/octet-stream"
+    return response["Body"].read(), content_type
+
+
 def delete_prefix(prefix: str) -> None:
     """Delete every object under `prefix`.
 

@@ -74,7 +74,12 @@ from app.services.email_service import (
 )
 from app.services.finance_math import vendor_allocation_map
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
-from app.services.media_service import remove_media_file, save_image_upload, save_image_uploads
+from app.services.media_service import (
+    remove_media_file,
+    save_image_upload,
+    save_image_uploads,
+    save_private_document_upload,
+)
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
     order_is_fulfilment_eligible,
@@ -99,6 +104,7 @@ from app.services.push_service import (
 )
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
+from app.services.store_verification_service import submit_certificate
 from app.services.vendor_category_service import (
     activate_business_category,
     canonical_category_title,
@@ -411,6 +417,9 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         is_on_vacation=store.is_on_vacation,
         vacation_message=store.vacation_message,
         business_hours=store.business_hours,
+        verification_status=store.verification_status or "unverified",
+        verified_at=store.verified_at,
+        has_business_certificate=bool((store.business_certificate_key or "").strip()),
     )
 
 
@@ -3038,6 +3047,35 @@ def reject_vendor_application(
 # it overcharged the shop delivering two streets away and underpaid the one
 # crossing Accra, while ODOS kept the whole fee for a ride it never made.
 # --------------------------------------------------------------------------
+
+
+async def upload_vendor_business_certificate(
+    db: Session,
+    user: User,
+    certificate: UploadFile,
+) -> VendorStoreRead:
+    """Put the shop in the verification queue with its certificate attached.
+
+    Does not grant the badge -- a vendor who could verify themselves would make
+    it worthless. The document goes to private storage and only its key is kept,
+    so the certificate is never reachable from a URL.
+    """
+    require_vendor_access(user)
+    store = get_vendor_store(db, user)
+    if not store:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No managed store was found for this vendor.",
+        )
+
+    key = await save_private_document_upload(certificate, "vendors/certificates")
+    submit_certificate(store, key)
+    db.commit()
+    db.refresh(store)
+    # Deliberately not logged with the key: it is the handle to a document
+    # carrying a registered business name and number.
+    logger.info("Business certificate received for store %s", store.id)
+    return serialize_vendor_store(store)
 
 
 def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
