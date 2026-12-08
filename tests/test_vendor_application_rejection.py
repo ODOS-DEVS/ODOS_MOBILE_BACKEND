@@ -77,11 +77,16 @@ def test_a_nameless_store_does_not_render_an_empty_sentence():
 
 
 def test_the_reason_travels_on_the_applications_own_payload():
-    """The in-app notification had it; the application itself did not, so no
-    client could show the reason beside the status it belongs to."""
+    """The web needs the reason beside the status it belongs to.
+
+    It was already on this schema -- a second declaration was briefly added
+    above the first, which only made the field look like a new one. The contract
+    is unchanged from what production already serves: present and nullable,
+    populated from the column of the same name.
+    """
     assert "rejection_reason" in VendorApplicationRead.model_fields
-    field = VendorApplicationRead.model_fields["rejection_reason"]
-    assert field.default is None, "additive and optional: older clients ignore it"
+    annotation = VendorApplicationRead.model_fields["rejection_reason"].annotation
+    assert annotation == (str | None), "nullable: an application nobody refused has no reason"
 
 
 # -- The controller, against a real database ---------------------------------
