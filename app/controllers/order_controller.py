@@ -24,6 +24,7 @@ from app.models import (
     OrderItem,
     Product,
     ReturnRequest,
+    Store,
     User,
     VoucherRedemption,
 )
@@ -49,6 +50,7 @@ from app.services.email_service import (
     send_admin_delivery_problem_email,
     send_admin_return_request_email,
 )
+from app.services.inventory_service import SELLABLE_STORE_STATUSES
 from app.services.order_package_service import (
     build_packages_for_order,
     ensure_packages,
@@ -270,6 +272,24 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         ).all()
     }
 
+    # Which of those shops can still take an order. Checkout checked the
+    # product and never the shop behind it, so an item whose store had been
+    # suspended or closed stayed buyable: it vanished from the catalogue, but
+    # anything already in a cart -- or on a page opened before the suspension --
+    # went through and was paid for. The shop was in no position to fulfil it.
+    #
+    # Read from the same set the catalogue filters on, so "sellable" means one
+    # thing across the system rather than two that drift.
+    sellable_store_ids = set(
+        db.scalars(
+            select(Store.id).where(
+                Store.id.in_({p.store_id for p in products.values() if p.store_id}),
+                Store.status.in_(SELLABLE_STORE_STATUSES),
+                Store.deleted_at.is_(None),
+            )
+        ).all()
+    )
+
     for item in items:
         product = products.get(item.product_id)
         if not product:
@@ -278,6 +298,14 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
                 detail="One or more items are no longer available.",
             )
         if not product.is_active or product.status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{item.title} is no longer available.",
+            )
+        # Deliberately the same wording as an unavailable product. Whose shop
+        # was suspended, and why, is not a shopper's business -- and it is the
+        # same outcome for them either way.
+        if product.store_id not in sellable_store_ids:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{item.title} is no longer available.",
