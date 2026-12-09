@@ -90,7 +90,10 @@ def test_resetting_to_the_current_password_is_refused(user, monkeypatch):
     with pytest.raises(HTTPException) as caught:
         auth_controller.reset_password(db, _payload(CURRENT))
 
-    assert caught.value.status_code == 400
+    # 422 rather than 400: clients read a 400 from this endpoint as "the reset
+    # session is dead" and send the person back to the code step, which would
+    # be a lie here and would waste a token that still works.
+    assert caught.value.status_code == 422
     assert "current password" in caught.value.detail.lower()
 
 

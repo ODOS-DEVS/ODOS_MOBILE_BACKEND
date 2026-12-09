@@ -1068,8 +1068,12 @@ def reset_password(
     # Checked after the token, so an invalid session is still reported as an
     # invalid session rather than leaking whether a guessed password was right.
     if verify_password(payload.new_password, user.hashed_password):
+        # 422, not 400. Every 400 from this endpoint means the reset session is
+        # dead, and clients act on that by throwing the person back to the code
+        # step -- which for this error would be a lie, and would cost them a
+        # working token. The session is fine; the password is the problem.
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="That is your current password. Choose a different one.",
         )
 
