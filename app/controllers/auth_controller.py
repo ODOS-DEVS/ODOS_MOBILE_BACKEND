@@ -1060,6 +1060,19 @@ def reset_password(
             detail="This password reset session has already been used. Request a new code.",
         )
 
+    # A reset that sets the same password back is not a reset. Someone who came
+    # here because they think their password is compromised would leave believing
+    # they had changed it, and the old one would still work -- which is the one
+    # outcome this flow must not produce.
+    #
+    # Checked after the token, so an invalid session is still reported as an
+    # invalid session rather than leaking whether a guessed password was right.
+    if verify_password(payload.new_password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="That is your current password. Choose a different one.",
+        )
+
     user.hashed_password = hash_password(payload.new_password)
     user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
     _clear_password_reset_code(user)
