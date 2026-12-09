@@ -23,7 +23,10 @@ from app.services.discovery_rotation_service import (
     rotation_bucket,
     rotation_seed,
 )
-from app.services.inventory_service import customer_visible_product_filters
+from app.services.inventory_service import (
+    PLATFORM_STORE_SLUG,
+    customer_visible_product_filters,
+)
 from app.services.package_pricing_service import annotate_store_delivery
 from app.services.pricing_service import (
     get_campaign_price_map,
@@ -316,6 +319,11 @@ def list_stores(
         Store.is_active.is_(True),
         Store.status == "active",
         Store.is_on_vacation.is_(False),
+        # Filtered here rather than relied on being empty. The rotation drops
+        # stores with nothing to sell, which hid this by accident -- but
+        # `list_stores` is the shopper's definition of "shops on ODOS", and the
+        # support shop is not one of them whatever else changes.
+        Store.slug != PLATFORM_STORE_SLUG,
     )
 
     if market_slug:
