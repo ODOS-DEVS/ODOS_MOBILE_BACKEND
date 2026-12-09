@@ -29,7 +29,15 @@ def _strip_html_to_text(fragment: str) -> str:
 # and every style inline because email clients strip <style> blocks.
 # --------------------------------------------------------------------------
 
-STOREFRONT_URL = "https://odos.market"
+def _storefront_url() -> str:
+    """Where this environment's emails should send people.
+
+    A function rather than a constant: it was baked in at import time as
+    `https://odos.market`, so every email from staging linked to production. A
+    tester following a staging password-reset link was resetting their real
+    password on the live site.
+    """
+    return settings.storefront_url.strip().rstrip("/") or "https://odos.market"
 SUPPORT_EMAIL = "info@odos.market"
 
 _INK = "#16140F"
@@ -72,7 +80,7 @@ def _shell(*, preheader: str, body: str, audience_line: str) -> str:
                     <tr>
                       <td style="padding:22px 12px 0;font-family:{_FONT};font-size:12px;line-height:19px;color:{_MUTED};text-align:center;">
                         {escape(audience_line)}<br>
-                        <a href="{STOREFRONT_URL}" style="color:{_MUTED};text-decoration:underline;">odos.market</a>
+                        <a href="{_storefront_url()}" style="color:{_MUTED};text-decoration:underline;">odos.market</a>
                         &nbsp;&middot;&nbsp;
                         <a href="mailto:{SUPPORT_EMAIL}" style="color:{_MUTED};text-decoration:underline;">{SUPPORT_EMAIL}</a>
                       </td>
@@ -311,7 +319,7 @@ def render_email_verified_success_email(
         _h1("You\u2019re all set")
         + _p(f"Hi {name}, your email is confirmed and your ODOS account is ready.")
         + _p("Markets, stores and deals from all over Ghana are waiting \u2014 and everything you order is delivered to your door.")
-        + _cta("Start shopping", STOREFRONT_URL)
+        + _cta("Start shopping", _storefront_url())
         + _fine("If you didn\u2019t verify an ODOS account just now, write to us \u2014 this address may have been used by someone else.", last=True)
     )
     html_content = _shell(
@@ -322,7 +330,7 @@ def render_email_verified_success_email(
     text_content = (
         f"Hi {(full_name or 'there').strip() or 'there'},\n\n"
         "Your email is confirmed and your ODOS account is ready.\n\n"
-        f"Start shopping: {STOREFRONT_URL}\n\n"
+        f"Start shopping: {_storefront_url()}\n\n"
         f"If you didn't verify an ODOS account just now, write to {SUPPORT_EMAIL}."
     )
     return subject, html_content, text_content
@@ -467,7 +475,7 @@ def render_vendor_application_approved_email(
         _h1(f"{safe_store} is live")
         + _p(f"Hi {name}, we\u2019ve reviewed your application and approved it. Your Seller Center is open from today.")
         + _p("Add your products, set stock and prices, and you\u2019re trading \u2014 orders, chats with shoppers, and your earnings all live in one place.")
-        + _cta("Open your Seller Center", f"{STOREFRONT_URL}/seller")
+        + _cta("Open your Seller Center", f"{_storefront_url()}/seller")
         + _fine(
             f'Questions about getting set up? Reply to this email or write to <a href="mailto:{SUPPORT_EMAIL}" style="color:{_MUTED};">{SUPPORT_EMAIL}</a> \u2014 a real person answers.',
             last=True,
@@ -481,7 +489,7 @@ def render_vendor_application_approved_email(
     text_content = (
         f"Hi {(full_name or 'there').strip() or 'there'},\n\n"
         f"{clean_store} has been approved. Your Seller Center is open from today:\n\n"
-        f"{STOREFRONT_URL}/seller\n\n"
+        f"{_storefront_url()}/seller\n\n"
         "Add your products, set stock and prices, and you're trading - orders, chats with shoppers, and your earnings all live in one place.\n\n"
         f"Questions? Reply to this email or write to {SUPPORT_EMAIL}."
     )
@@ -536,7 +544,7 @@ def render_vendor_application_rejected_email(
         + _p(f"Hi {name}, a person on our team reviewed your application and we can’t approve it as it stands. Here’s what they said:")
         + _detail_panel([("What needs changing", clean_reason)])
         + _p("You can apply again as soon as you’ve sorted it — the form reopens with your answers still in it, so you only need to change what’s mentioned above.")
-        + _cta("Apply again", f"{STOREFRONT_URL}/account?tab=vendor")
+        + _cta("Apply again", f"{_storefront_url()}/account?tab=vendor")
         + _fine(
             f'If this doesn’t make sense, reply to this email or write to <a href="mailto:{SUPPORT_EMAIL}" style="color:{_MUTED};">{SUPPORT_EMAIL}</a> — a real person answers, and they can tell you exactly what we need.',
             last=True,
@@ -552,7 +560,7 @@ def render_vendor_application_rejected_email(
         f"A person on our team reviewed your application for {clean_store} and we can't approve it as it stands.\n\n"
         f"What needs changing: {clean_reason}\n\n"
         "You can apply again as soon as you've sorted it - the form reopens with your answers still in it, so you only need to change what's mentioned above:\n\n"
-        f"{STOREFRONT_URL}/account?tab=vendor\n\n"
+        f"{_storefront_url()}/account?tab=vendor\n\n"
         f"If this doesn't make sense, reply to this email or write to {SUPPORT_EMAIL} - a real person answers."
     )
     return subject, html_content, text_content
