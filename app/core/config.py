@@ -59,7 +59,14 @@ class Settings(BaseSettings):
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
-    admin_panel_url: str = "https://odos-admin.onrender.com"
+    #: Where emails send people. Every link in a transactional email is built
+    #: from this, so staging must set it or its emails will walk testers onto
+    #: production -- which is how a test password reset ends up being a real one.
+    storefront_url: str = "https://odos.market"
+    #: Where admin alerts point. The old default was a Render host that now
+    #: 404s, so an alert sent without this configured arrived with a dead link
+    #: on the one button it exists to offer.
+    admin_panel_url: str = "https://admin.odos.market"
     email_verification_code_expire_minutes: int = 10
     phone_verification_code_expire_minutes: int = 10
     arkesel_api_key: str = ""

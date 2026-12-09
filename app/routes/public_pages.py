@@ -5,8 +5,14 @@ URL that a reviewer can open, and both have to lead somewhere real -- a parked
 domain or a dead link is a rejection under Guideline 1.5.
 
 They are served from the API rather than a separate site so there is one thing
-to deploy and one certificate to keep valid. The content mirrors the in-app
-Legal & Policies screen; if one changes, change the other.
+to deploy and one certificate to keep valid.
+
+The same words now also appear on the website, at odos.market/privacy and
+/terms, in `libs/legal-content.ts`. That is deliberate: the site linked to those
+paths relatively and 404'd, because the only copies were here. There is no good
+way to share a Python string with a TypeScript module across two deployments, so
+a policy change has to be made in both places -- and in the mobile app's
+Legal & Policies screen, which is the third.
 """
 
 from fastapi import APIRouter
