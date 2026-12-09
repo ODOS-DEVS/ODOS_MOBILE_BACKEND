@@ -41,6 +41,14 @@ OPEN_ORDER_STATUSES = {
 #: and both mean the same thing here: nothing of theirs is for sale.
 SELLABLE_STORE_STATUSES = ("active",)
 
+#: The shop ODOS talks to people through, not one anybody can buy from.
+#:
+#: Support chat needs a store row to hang a thread on, so opening the first
+#: support conversation creates one -- active, and at sort_order 0, which put it
+#: first in the shopper's store list. It has no products, so tapping it led to
+#: an empty shelf with ODOS's own name on it.
+PLATFORM_STORE_SLUG = "odos-official"
+
 
 def customer_visible_product_filters():
     """SQLAlchemy filters for shopper-facing catalog surfaces.
