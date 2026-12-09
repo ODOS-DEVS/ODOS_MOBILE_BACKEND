@@ -19,6 +19,11 @@ from app.models import (
     WishlistItem,
 )
 from app.schemas.recommendation import RecommendationFeedRead
+from app.services.discovery_rotation_service import (
+    rotate_for_discovery,
+    rotation_bucket,
+    rotation_seed,
+)
 
 EVENT_WEIGHTS: dict[str, float] = {
     "purchase": 10.0,
@@ -396,13 +401,23 @@ def _cold_start_products(db: Session, limit: int) -> list[Product]:
             if _is_recommendable(product):
                 merged.setdefault(product.id, product)
 
-    ranked = sorted(
-        merged.values(),
-        key=lambda product: (
-            _catalog_quality_score(product),
-            product.updated_at or datetime.min.replace(tzinfo=UTC),
-        ),
-        reverse=True,
+    # Was a plain sort on quality then recency: the same products in the same
+    # order on every visit, for everyone, forever. For a shopper we know nothing
+    # about -- most visits to a marketplace this young -- that is the entire home
+    # page, identical every time, and a product below the fold was seen by
+    # nobody.
+    #
+    # Rotated rather than shuffled. Quality still decides who is likely to be
+    # near the top; the bucket decides which of the near-equals take the turn,
+    # and a few slots go by strict round robin so nothing stays unseen.
+    bucket = rotation_bucket()
+    ranked = rotate_for_discovery(
+        list(merged.values()),
+        limit=len(merged),
+        bucket=bucket,
+        seed=rotation_seed(bucket),
+        identity=lambda product: product.id,
+        score=_catalog_quality_score,
     )
     return _pick_diverse_products(ranked, limit)
 

@@ -18,6 +18,12 @@ from app.models import (
 )
 from app.schemas.catalog import FlashSaleEventRead, ProductRead
 from app.services.delivery_service import get_delivery_config
+from app.services.discovery_rotation_service import (
+    rotate_for_discovery,
+    rotation_bucket,
+    rotation_seed,
+)
+from app.services.inventory_service import customer_visible_product_filters
 from app.services.package_pricing_service import annotate_store_delivery
 from app.services.pricing_service import (
     get_campaign_price_map,
@@ -303,6 +309,8 @@ def list_stores(
     market_slug: str | None = None,
     category: str | None = None,
     audience: str | None = None,
+    rotate: bool = False,
+    bucket: int | None = None,
 ) -> list[Store]:
     statement: Select[tuple[Store]] = select(Store).where(
         Store.is_active.is_(True),
@@ -326,7 +334,85 @@ def list_stores(
     # has to reach the browse list, not only the store page.
     annotate_store_delivery(stores, get_delivery_config(db))
     annotate_store_verification(db, stores)
+
+    if rotate:
+        stores = rotate_stores_for_discovery(db, stores, bucket=bucket)
     return stores
+
+
+#: Shops with nothing to sell are held out of a rotated list rather than
+#: down-ranked. A guaranteed slot would otherwise eventually hand the front page
+#: to an empty shelf, and a shopper who taps through to nothing does not conclude
+#: the shop is new -- they conclude ODOS is.
+def _sellable_product_counts(db: Session, store_ids: list[str]) -> dict[str, int]:
+    if not store_ids:
+        return {}
+    rows = db.execute(
+        select(Product.store_id, func.count(Product.id))
+        .where(Product.store_id.in_(store_ids), customer_visible_product_filters())
+        .group_by(Product.store_id)
+    ).all()
+    return {store_id: int(count) for store_id, count in rows}
+
+
+def _store_discovery_score(store: Store, product_count: int) -> float:
+    """How strongly a shop deserves the front page, from what we can measure.
+
+    Deliberately shallow: every term reads off the row or off one grouped count,
+    because this runs on a cached list request and a per-store query here would
+    be a round trip per card.
+
+    Order volume would be the better signal and is not on the store row. When it
+    is, it belongs here -- rating is what a handful of customers said, which is
+    noisier than what everybody did.
+    """
+    score = 1.0
+
+    # Ratings start at 0 for a shop nobody has reviewed, which is not the same
+    # as a bad shop. An unrated shop sits at the midpoint rather than the floor,
+    # so it is not buried before it has had the chance to earn anything.
+    score += (float(store.rating) if store.rating else 2.5) / 2.0
+
+    # ODOS has read this business's certificate. That is the strongest thing we
+    # can say about a shop to a stranger.
+    if (store.verification_status or "unverified") == "verified":
+        score += 1.5
+
+    # A shop with one item is a thinner visit than one with forty, and the curve
+    # flattens because the difference between 40 and 400 does not matter here.
+    score += min(product_count, 20) / 20.0
+
+    # The admin's own hand-ranking, kept as a gentle nudge rather than the
+    # ordering it used to be on its own.
+    score += max(0.0, (50 - min(store.sort_order or 0, 50)) / 50.0) * 0.5
+
+    return score
+
+
+def rotate_stores_for_discovery(
+    db: Session, stores: list[Store], *, bucket: int | None = None
+) -> list[Store]:
+    """Reorder a shop list so a later visit does not look like the last one.
+
+    The old order was `sort_order, title` -- fixed forever, which meant a shop
+    far enough down it never reached the front page at all, however good it was.
+    """
+    counts = _sellable_product_counts(db, [store.id for store in stores])
+    stocked = [store for store in stores if counts.get(store.id, 0) > 0]
+    if not stocked:
+        # Nothing has stock. Returning the original order is more honest than
+        # rotating an empty shelf into a different empty shelf.
+        return stores
+
+    period = rotation_bucket() if bucket is None else bucket
+    return rotate_for_discovery(
+        stocked,
+        limit=len(stocked),
+        bucket=period,
+        seed=rotation_seed(period),
+        identity=lambda store: store.id,
+        score=lambda store: _store_discovery_score(store, counts.get(store.id, 0)),
+    )
 
 
 def get_store(db: Session, store_id: str) -> Store | None:
