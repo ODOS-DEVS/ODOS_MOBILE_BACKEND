@@ -194,12 +194,15 @@ def build_stores_cache_key(
     market_slug: str | None,
     category: str | None,
     audience: str | None,
+    rotation_bucket: int | None = None,
 ) -> str:
     parts = ["catalog", "stores"]
     for name, value in (
         ("market_slug", market_slug),
         ("category", category),
         ("audience", audience),
+        # Part of the key, because the order of the answer depends on it.
+        ("rot", rotation_bucket),
     ):
         if value is not None:
             parts.append(f"{name}={value}")
