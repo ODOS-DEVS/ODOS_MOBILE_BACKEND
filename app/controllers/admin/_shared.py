@@ -36,6 +36,7 @@ from app.schemas.payment import (
     AdminPaymentTransactionRead,
 )
 from app.services.finance_math import amount_from_subunit, round_money
+from app.services.inventory_service import PLATFORM_STORE_SLUG
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -123,7 +124,7 @@ def _ensure_platform_store(db: Session) -> Store:
         .order_by(User.updated_at.desc())
         .limit(1)
     )
-    existing = db.scalar(select(Store).where(Store.slug == "odos-official"))
+    existing = db.scalar(select(Store).where(Store.slug == PLATFORM_STORE_SLUG))
     if existing:
         if admin_avatar_url:
             _sync_platform_store_avatar(existing, admin_avatar_url)
@@ -131,7 +132,7 @@ def _ensure_platform_store(db: Session) -> Store:
 
     store = Store(
         id=_generate_store_id(),
-        slug="odos-official",
+        slug=PLATFORM_STORE_SLUG,
         title="ODOS Official",
         category="Marketplace",
         market_id=None,

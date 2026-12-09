@@ -30,6 +30,7 @@ from app.schemas.chat import (
     SupportChatStatusUpdate,
     SupportChatThreadEnsurePayload,
 )
+from app.services.inventory_service import PLATFORM_STORE_SLUG
 from app.services.media_service import save_chat_attachment_upload
 from app.services.push_service import (
     build_push_data,
@@ -198,11 +199,11 @@ def _get_store_or_404(db: Session, store_id: str) -> Store:
 
 
 def _get_platform_store_or_404(db: Session) -> Store:
-    store = db.scalar(select(Store).where(Store.slug == "odos-official"))
+    store = db.scalar(select(Store).where(Store.slug == PLATFORM_STORE_SLUG))
     if not store:
         store = Store(
             id=f"store-{uuid.uuid4().hex[:10]}",
-            slug="odos-official",
+            slug=PLATFORM_STORE_SLUG,
             title="ODOS Support",
             category="Support",
             market_id=None,
