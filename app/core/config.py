@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     sentry_dsn: str = ""
     sentry_environment: str = "production"
     sentry_traces_sample_rate: float = 0.0
+    # Also ship Python log records (warning and above by default) to the Logs tab.
+    sentry_enable_logs: bool = True
     # S3-compatible object storage (Contabo). When all of these are set it is
     # used for uploads; otherwise Cloudinary is used. Production sets them,
     # dev and test leave them empty.

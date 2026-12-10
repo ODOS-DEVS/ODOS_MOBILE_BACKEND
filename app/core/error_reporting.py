@@ -61,6 +61,7 @@ def init_error_reporting(service: str) -> None:
         release=settings.source_commit or None,
         traces_sample_rate=settings.sentry_traces_sample_rate,
         send_default_pii=False,
+        enable_logs=settings.sentry_enable_logs,
         event_scrubber=EventScrubber(
             denylist=DEFAULT_DENYLIST + list(_SENSITIVE), recursive=True
         ),
