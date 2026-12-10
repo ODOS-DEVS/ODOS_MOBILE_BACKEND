@@ -61,6 +61,7 @@ from app.schemas.catalog import (
     StoreSectionRead,
 )
 from app.services.deal_catalog_service import list_deal_products
+from app.services.discovery_rotation_service import rotation_bucket
 from app.services.store_section_service import list_sections, products_in_section
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
@@ -191,10 +192,16 @@ def get_stores(
     audience: str | None = Query(default=None, max_length=50),
     db: Session = Depends(get_db),
 ):
+    # The arrangement changes with the rotation bucket, so the bucket is part of
+    # the key. Without it the cache would pin one arrangement for its whole TTL
+    # past the point the bucket had moved on, and a visitor would be served the
+    # previous rotation for up to two minutes after it expired.
+    bucket = rotation_bucket()
     cache_key = build_stores_cache_key(
         market_slug=market_slug,
         category=category,
         audience=audience,
+        rotation_bucket=bucket,
     )
 
     return cached_list(
@@ -206,6 +213,12 @@ def get_stores(
             market_slug=market_slug,
             category=category,
             audience=audience,
+            # Every surface that lists shops gets the rotation, not just the home
+            # page. A shop buried by `sort_order, title` was buried everywhere,
+            # and the lookups that read this list filter it by slug, so their
+            # answer does not depend on the order.
+            rotate=True,
+            bucket=bucket,
         ),
         response=response,
     )

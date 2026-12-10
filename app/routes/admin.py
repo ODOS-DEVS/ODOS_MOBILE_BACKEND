@@ -2,11 +2,12 @@ from datetime import UTC, date, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from app.controllers.admin.account_closure import close_vendor_account
 from app.controllers.admin_controller import (
     archive_admin_flash_sale_event,
     archive_admin_promo_banner,
@@ -23,6 +24,7 @@ from app.controllers.admin_controller import (
     create_admin_voucher,
     delete_admin_category,
     delete_admin_market,
+    delete_admin_store,
     duplicate_admin_voucher,
     get_admin_bootstrap_status,
     get_admin_dashboard,
@@ -57,6 +59,8 @@ from app.controllers.admin_controller import (
     mark_admin_notification_read,
     moderate_admin_review,
     pause_admin_voucher,
+    read_store_business_certificate,
+    restore_admin_store,
     resume_admin_voucher,
     review_admin_voucher,
     update_admin_category,
@@ -69,6 +73,7 @@ from app.controllers.admin_controller import (
     update_admin_promo_banner,
     update_admin_return_request,
     update_admin_store_status,
+    update_admin_store_verification,
     update_admin_user_permission,
     update_admin_user_status,
     update_admin_vendor_status,
@@ -118,10 +123,12 @@ from app.controllers.order_cancellation_controller import (
     list_refund_payloads,
     mark_refund_failed,
     mark_refund_paid,
+    settle_refund_to_wallet,
 )
 from app.controllers.vendor_controller import (
     approve_vendor_application,
     list_vendor_applications,
+    read_application_business_certificate,
     reject_vendor_application,
 )
 from app.controllers.wallet_controller import (
@@ -174,6 +181,7 @@ from app.schemas.admin import (
     AdminStoreRead,
     AdminStoreStatusUpdate,
     AdminStoreUpsert,
+    AdminStoreVerificationUpdate,
     AdminUserDetailRead,
     AdminUserRead,
     AdminUserStatusUpdate,
@@ -203,6 +211,7 @@ from app.schemas.order import (
     AdminOrderRefundRead,
     AdminRefundFailed,
     AdminRefundPaid,
+    AdminRefundToWallet,
     OrderCancellationDecision,
     OrderRead,
     OrderRefundRead,
@@ -269,6 +278,9 @@ RequireCancellationDecide = Annotated[
 RequireOrderCancel = Annotated[User, Depends(require_permission("orders.cancel"))]
 RequireProductDelete = Annotated[User, Depends(require_permission("products.delete"))]
 RequireStoresAdmin = Annotated[User, Depends(require_admin_feature("stores"))]
+#: Deleting a shop or a vendor account is irreversible for the vendor, so it
+#: sits above the per-feature bands rather than inside the "stores" one.
+RequireSuperAdmin = Annotated[User, Depends(require_super_admin)]
 RequireMarketsAdmin = Annotated[User, Depends(require_admin_feature("markets"))]
 RequireCategoriesAdmin = Annotated[User, Depends(require_admin_feature("categories"))]
 RequireReviewsAdmin = Annotated[User, Depends(require_admin_feature("reviews"))]
@@ -493,6 +505,32 @@ def get_vendor_applications(
     return list_vendor_applications(db, current_user, limit=limit, offset=offset)
 
 
+@router.get("/vendor-applications/{application_id}/certificate")
+async def get_application_business_certificate(
+    application_id: str,
+    current_user: RequireVendorsAdmin,
+    db: Session = Depends(get_db),
+):
+    """Stream an applicant's business certificate to the admin reviewing them.
+
+    Streamed rather than redirected: the document has no public URL by design,
+    and a link handed to a browser outlives the request. Content-Disposition is
+    attachment, because a user-supplied PDF rendered inline on our own origin is
+    an XSS surface.
+    """
+    body, content_type = await read_application_business_certificate(
+        db, current_user, application_id
+    )
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="certificate-{application_id}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationRead)
 def approve_application(
     application_id: str,
@@ -515,6 +553,56 @@ def reject_application(
         application_id,
         payload.rejection_reason,
     )
+
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
+def close_vendor_account_route(
+    user_id: UUID,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Close an account and every shop it owns. Super admin only.
+
+    One action rather than two: a shop outliving its owner's account would stay
+    listed with nobody able to sign in and run it.
+
+    Refused while the account has orders in flight or money owed either way —
+    the same blockers a person deleting their own account must clear. An admin
+    does not get to skip them: those obligations outlive whoever is asking.
+    """
+    return close_vendor_account(db, current_user, user_id)
+
+
+@router.delete("/stores/{store_id}", response_model=AdminStoreRead)
+def delete_store_route(
+    store_id: str,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Close a shop. Super admin only.
+
+    Everything of its leaves the site at once — products stop being sellable
+    because their shop is. The row stays so orders, payouts and receipts keep
+    naming who the shopper bought from, marked as closed.
+
+    Reversible by an admin for store_deletion_grace_days, and never by the
+    vendor.
+    """
+    return delete_admin_store(db, current_user, store_id)
+
+
+@router.post("/stores/{store_id}/restore", response_model=AdminStoreRead)
+def restore_store_route(
+    store_id: str,
+    current_user: RequireSuperAdmin,
+    db: Session = Depends(get_db),
+):
+    """Bring a deleted shop back, inside the grace period.
+
+    It returns suspended, not active: a shop coming back should be looked at
+    before it sells again.
+    """
+    return restore_admin_store(db, current_user, store_id)
 
 
 @router.get("/stores", response_model=AdminPageRead[AdminStoreRead])
@@ -544,6 +632,50 @@ def patch_store_status(
     db: Session = Depends(get_db),
 ):
     return update_admin_store_status(db, current_user, store_id, payload)
+
+
+@router.get("/stores/{store_id}/certificate")
+async def get_store_business_certificate(
+    store_id: str,
+    current_user: RequireStoresAdmin,
+    db: Session = Depends(get_db),
+):
+    """Stream a shop's business certificate to a verification admin.
+
+    Streamed rather than redirected to a URL. A URL handed to a browser outlives
+    the request and can be forwarded, and the reason this document is stored
+    privately is precisely that it should not be forwardable. Content-Disposition
+    is attachment: a user-supplied PDF rendered inline on our own origin is an
+    XSS surface.
+    """
+    body, content_type = await read_store_business_certificate(
+        db, current_user, store_id
+    )
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="certificate-{store_id}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.patch("/stores/{store_id}/verification", response_model=AdminStoreRead)
+def patch_store_verification(
+    store_id: str,
+    payload: AdminStoreVerificationUpdate,
+    current_user: RequireStoresAdmin,
+    db: Session = Depends(get_db),
+):
+    """Grant or take back the verified badge.
+
+    Refuses to grant it to a shop with no business certificate on file -- the
+    badge is meant to tell a shopper that someone read one.
+    """
+    return update_admin_store_verification(
+        db, current_user, store_id, verified=payload.verified
+    )
 
 
 @router.post("/stores", response_model=AdminStoreRead, status_code=status.HTTP_201_CREATED)
@@ -979,6 +1111,25 @@ def post_refund_paid(
         provider_reference=payload.provider_reference,
         note=payload.note,
     )
+
+
+@router.post("/order-refunds/{refund_id}/pay-to-wallet", response_model=OrderRefundRead)
+def post_refund_to_wallet(
+    refund_id: UUID,
+    payload: AdminRefundToWallet,
+    current_user: RequireRefundProcess,
+    db: Session = Depends(get_db),
+):
+    """Pay a refund into the shopper's ODOS wallet.
+
+    No provider reference, because none is typed: ODOS performs this transfer
+    itself and the wallet transaction it creates is the evidence. The sibling
+    /paid route still requires one, because a bank or mobile transfer happens
+    outside ODOS and nothing here can witness it.
+
+    Lands instantly, which is the point for someone waiting on their money.
+    """
+    return settle_refund_to_wallet(db, current_user, refund_id, note=payload.note)
 
 
 @router.post("/order-refunds/{refund_id}/failed", response_model=OrderRefundRead)

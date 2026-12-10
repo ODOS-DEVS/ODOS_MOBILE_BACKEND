@@ -7,6 +7,21 @@ from app.models import VendorStatus
 from app.schemas.order import OrderStatusEventRead
 
 
+class VendorApplicationCategoryRead(BaseModel):
+    """A category the application form can offer.
+
+    `is_active` travels with the row so the form can say a dormant category will
+    be reopened, rather than presenting it as though it were already live.
+    """
+
+    slug: str
+    title: str
+    subtitle: str
+    is_active: bool
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class VendorApplicationRead(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
@@ -53,6 +68,8 @@ class VendorApplicationRead(BaseModel):
     has_physical_premises: bool | None = None
     portfolio_image_urls: list[str] = Field(default_factory=list)
 
+    #: Why the last review turned it down, in the admin's own words. Cleared when
+    #: the application is resubmitted, so a pending one never carries a stale one.
     rejection_reason: str | None
     reviewed_at: datetime | None
     submitted_at: datetime
@@ -78,6 +95,10 @@ class VendorApplicationRead(BaseModel):
         return value or []
 
     model_config = ConfigDict(from_attributes=True)
+    #: Whether a business certificate is on file, not the certificate. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a reviewing admin through its own endpoint.
+    has_business_certificate: bool = False
 
 
 class VendorApplicationListItem(VendorApplicationRead):
@@ -207,6 +228,14 @@ class VendorStoreRead(BaseModel):
     is_on_vacation: bool = False
     vacation_message: str | None = None
     business_hours: dict | None = None
+    #: Whether ODOS has checked this is a registered business.
+    #: unverified | pending | verified.
+    verification_status: str = "unverified"
+    verified_at: datetime | None = None
+    #: Whether a certificate is on file, not the certificate itself. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a verification admin through its own endpoint.
+    has_business_certificate: bool = False
 
 
 class VendorDeliverySettingsRead(BaseModel):

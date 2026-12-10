@@ -384,6 +384,75 @@ def _reconcile_payment_transaction(
     )
 
 
+def _ensure_gateway_available() -> None:
+    """Refuse checkout when no gateway can take the payment.
+
+    Skipped under simulation, which is permitted precisely because no gateway is
+    configured — the guard would otherwise reject every simulated checkout before it
+    began, which is exactly what it did on first deploy.
+    """
+    if settings.payments_are_simulated:
+        return
+    ensure_kutanapay_configured()
+
+
+def _simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
+    """Stand in for KutanaPay where no gateway exists, returning its shape.
+
+    The URL points at a page on this API that asks what the payment did. Whatever is
+    answered is fed through the same reconciliation the live webhook uses, so the
+    amount check, the order lock and the ledger entries all run for real — only the
+    gateway is absent.
+    """
+    base = str(request.base_url).rstrip("/")
+    return {
+        "id": f"sim_{reference}",
+        "checkout_url": f"{base}/api/payments/simulated/{reference}",
+        "payment_reference": reference,
+        "expires_at": None,
+        "redirect_url": redirect_url,
+    }
+
+
+def simulated_payment_outcome(
+    db: Session,
+    *,
+    reference: str,
+    outcome: str,
+) -> tuple[PaymentVerificationRead, str | None]:
+    """Settle a simulated payment and hand back where the customer should land.
+
+    Refuses outright wherever a real payment could be taken — see
+    settings.payments_are_simulated. A 404 rather than a 403: on production this
+    endpoint should not appear to exist.
+    """
+    if not settings.payments_are_simulated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+
+    transaction = db.scalar(
+        select(PaymentTransaction).where(PaymentTransaction.reference == reference)
+    )
+    if transaction is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown payment reference.")
+
+    if transaction.provider != "simulated":
+        # A transaction created against the real gateway must never be settled here,
+        # even if the box is later reconfigured for simulation.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+
+    landing = (transaction.authorization_data or {}).get("redirect_url")
+
+    # The amount is taken from our own record, so the amount check in reconciliation
+    # passes for a success and the rest of the path runs exactly as it would live.
+    payload = {
+        "status": "success" if outcome == "success" else "failed",
+        "amount": transaction.amount_subunit,
+        "currency": transaction.currency,
+        "gateway_response": "Simulated payment (staging)",
+    }
+    return _reconcile_payment_transaction(db, transaction, payload), landing
+
+
 def create_checkout_session(
     db: Session,
     request: Request,
@@ -607,6 +676,21 @@ def verify_checkout_session(
     # had in fact completed.
     if payment_transaction.provider == "kutanapay":
         return _verify_kutanapay_payment(db, payment_transaction)
+    if payment_transaction.provider == "simulated":
+        # Settled by the staging simulator, which ran the same reconciliation a live
+        # payment would. There is no gateway to re-ask, so the recorded status is the
+        # answer — without this the reference fell through to Paystack and the customer
+        # was told payments were not configured while looking at a settled order.
+        return _serialize_payment_verification(
+            payment_transaction.order,
+            payment_transaction,
+            provider_status=payment_transaction.status,
+            message=(
+                "Payment confirmed successfully."
+                if payment_transaction.status == "success"
+                else "Your payment didn't go through, so this order was never confirmed."
+            ),
+        )
     if payment_transaction.provider == "ipay":
         # iPay was retired as the collections gateway. Rows created while it
         # was live still exist and must not be re-verified against Paystack,
@@ -854,7 +938,7 @@ def create_kutanapay_checkout_session(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="In-app wallet payments must use POST /wallet/customer/checkout.",
         )
-    ensure_kutanapay_configured()
+    _ensure_gateway_available()
     _release_stale_checkouts(db, current_user)
 
     reference = generate_kutanapay_reference()
@@ -862,7 +946,9 @@ def create_kutanapay_checkout_session(
         db,
         current_user,
         payload,
-        payment_provider="kutanapay",
+        # Recorded as it happened: an order settled by the simulator was never
+        # near KutanaPay, and its record should not claim otherwise.
+        payment_provider="simulated" if settings.payments_are_simulated else "kutanapay",
         payment_reference=reference,
     )
 
@@ -879,7 +965,7 @@ def create_kutanapay_checkout_session(
         kind="order",
     )
 
-    checkout = kutanapay_create_checkout(
+    checkout = _simulated_checkout(request, reference=reference, redirect_url=redirect_url) if settings.payments_are_simulated else kutanapay_create_checkout(
         # Cedis, not pesewas. KutanaPay quotes major units; the ledger below
         # stores subunits, which is why the two are converted separately.
         amount=order.total_amount,
@@ -901,7 +987,9 @@ def create_kutanapay_checkout_session(
     transaction = PaymentTransaction(
         order_id=order.id,
         user_id=current_user.id,
-        provider="kutanapay",
+        # Marked distinctly so a simulated payment can never be settled by the real
+        # webhook, nor a real one by the simulator.
+        provider="simulated" if settings.payments_are_simulated else "kutanapay",
         reference=reference,
         access_code=None,
         authorization_url=checkout["checkout_url"],
@@ -917,6 +1005,9 @@ def create_kutanapay_checkout_session(
         authorization_data={
             "payment_reference": checkout.get("payment_reference"),
             "expires_at": checkout.get("expires_at"),
+            # Only the simulator sets this; it needs somewhere to send the customer
+            # afterwards, which the real gateway holds on its own side.
+            "redirect_url": checkout.get("redirect_url"),
         },
     )
     db.add(transaction)

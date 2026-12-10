@@ -65,3 +65,4 @@ uvloop==0.22.1
 vine==5.1.0
 watchfiles==1.1.1
 websockets==16.0
+sentry-sdk==2.35.0

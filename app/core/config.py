@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     source_commit: str = ""
     coolify_branch: str = ""
     media_root: str = "uploads"
+    # GlitchTip / Sentry error reporting. Empty DSN = disabled (local, CI, tests).
+    sentry_dsn: str = ""
+    sentry_environment: str = "production"
+    sentry_traces_sample_rate: float = 0.0
     # S3-compatible object storage (Contabo). When all of these are set it is
     # used for uploads; otherwise Cloudinary is used. Production sets them,
     # dev and test leave them empty.
@@ -59,7 +63,14 @@ class Settings(BaseSettings):
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
-    admin_panel_url: str = "https://odos-admin.onrender.com"
+    #: Where emails send people. Every link in a transactional email is built
+    #: from this, so staging must set it or its emails will walk testers onto
+    #: production -- which is how a test password reset ends up being a real one.
+    storefront_url: str = "https://odos.market"
+    #: Where admin alerts point. The old default was a Render host that now
+    #: 404s, so an alert sent without this configured arrived with a dead link
+    #: on the one button it exists to offer.
+    admin_panel_url: str = "https://admin.odos.market"
     email_verification_code_expire_minutes: int = 10
     phone_verification_code_expire_minutes: int = 10
     arkesel_api_key: str = ""
@@ -115,6 +126,22 @@ class Settings(BaseSettings):
     # approve. Protects against a compromised seller account draining value,
     # and gives ODOS sight of the expensive cases.
     vendor_self_refund_limit: float = 200.0
+
+    # How long a vendor has after a shopper opens a return before ODOS approves it for
+    # them. Not a decision window — vendors cannot refuse a refund — but time to arrange
+    # collection, contact the shopper, or escalate a suspected abuse.
+    #
+    # 24 hours spans a night, so an alert arriving at 9pm is not held against anyone,
+    # while the shopper has a definite worst case. Longer windows are the norm where a
+    # vendor gets a vote; here the extra days would cost the shopper and buy the vendor
+    # nothing. Moving to "under_review" hands it to an admin and stops this clock.
+    return_vendor_response_hours: int = 24
+
+    # How long an admin may undo a shop deletion. Deletion is final for the vendor —
+    # they cannot restore it themselves — but a shop deleted in frustration on a
+    # Tuesday is often wanted back on Thursday, and re-registering loses its
+    # reviews, ratings and order history for good.
+    store_deletion_grace_days: int = 30
     paystack_secret_key: str = ""
     paystack_public_key: str = ""
     paystack_webhook_secret: str = ""
@@ -157,6 +184,11 @@ class Settings(BaseSettings):
     #: here either blocks a working gateway or credits balance from a fake one.
     kutanapay_live: bool = False
     kutanapay_currency: str = "GHS"
+    # Staging only. Replaces the gateway with a page that asks whether the payment
+    # succeeded, then runs the real reconciliation against the answer — the same code
+    # the live webhook runs, including the amount check. See payments_are_simulated:
+    # the flag alone is not enough to turn it on.
+    payments_simulated: bool = False
     redis_url: str = ""
     rate_limit_enabled: bool = True
     cache_enabled: bool = True
@@ -258,6 +290,21 @@ class Settings(BaseSettings):
     @property
     def cache_is_active(self) -> bool:
         return self.cache_enabled and bool(self.redis_url.strip())
+
+    @property
+    def payments_are_simulated(self) -> bool:
+        """True only where taking a real payment is impossible.
+
+        Simulation and live collection are mutually exclusive by construction rather
+        than by discipline: this returns False whenever KutanaPay could actually charge
+        someone, so setting PAYMENTS_SIMULATED on a box that holds a real key does
+        nothing. The flag opts in; the absence of a gateway is what permits it.
+        """
+        if not self.payments_simulated:
+            return False
+        if self.kutanapay_live:
+            return False
+        return not self.kutanapay_api_key.strip()
 
     @property
     def paystack_is_configured(self) -> bool:

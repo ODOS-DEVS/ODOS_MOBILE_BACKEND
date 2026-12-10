@@ -24,6 +24,7 @@ from app.models import (
     OrderItem,
     Product,
     ReturnRequest,
+    Store,
     User,
     VoucherRedemption,
 )
@@ -49,6 +50,7 @@ from app.services.email_service import (
     send_admin_delivery_problem_email,
     send_admin_return_request_email,
 )
+from app.services.inventory_service import SELLABLE_STORE_STATUSES
 from app.services.order_package_service import (
     build_packages_for_order,
     ensure_packages,
@@ -270,6 +272,24 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         ).all()
     }
 
+    # Which of those shops can still take an order. Checkout checked the
+    # product and never the shop behind it, so an item whose store had been
+    # suspended or closed stayed buyable: it vanished from the catalogue, but
+    # anything already in a cart -- or on a page opened before the suspension --
+    # went through and was paid for. The shop was in no position to fulfil it.
+    #
+    # Read from the same set the catalogue filters on, so "sellable" means one
+    # thing across the system rather than two that drift.
+    sellable_store_ids = set(
+        db.scalars(
+            select(Store.id).where(
+                Store.id.in_({p.store_id for p in products.values() if p.store_id}),
+                Store.status.in_(SELLABLE_STORE_STATUSES),
+                Store.deleted_at.is_(None),
+            )
+        ).all()
+    )
+
     for item in items:
         product = products.get(item.product_id)
         if not product:
@@ -278,6 +298,14 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
                 detail="One or more items are no longer available.",
             )
         if not product.is_active or product.status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{item.title} is no longer available.",
+            )
+        # Deliberately the same wording as an unavailable product. Whose shop
+        # was suspended, and why, is not a shopper's business -- and it is the
+        # same outcome for them either way.
+        if product.store_id not in sellable_store_ids:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{item.title} is no longer available.",
@@ -1063,6 +1091,12 @@ def create_return_request(
     )
     db.commit()
     db.refresh(refreshed_request)
+    _notify_vendor_of_return_request(
+        db,
+        order=order,
+        order_item=order_item,
+        return_request=refreshed_request,
+    )
     _dispatch_admin_return_request_alert(
         db,
         user=user,
@@ -1125,6 +1159,85 @@ def _dispatch_admin_delivery_problem_alert(db: Session, *, order: Order, reason:
             f"#{order.order_number}. Settlement is on hold until resolved."
         ),
     )
+
+
+def _notify_vendor_of_return_request(
+    db: Session,
+    *,
+    order: Order,
+    order_item: OrderItem,
+    return_request: ReturnRequest,
+) -> None:
+    """Tell the vendor a shopper has opened a return or refund on their item.
+
+    Until this existed the shopper was notified and an admin was alerted, and the vendor —
+    the person who packed the item and whose wallet the money comes back out of — was told
+    nothing. They found out when their balance moved, or when an admin asked them about it.
+
+    The vendor cannot refuse a refund, so this is not a request for a decision. It is so
+    they can arrange collection, contact the shopper, or raise a problem with ODOS before
+    the money moves.
+
+    Wrapped like the new-order alert beside it: a failed notification must not undo a
+    return the shopper has already successfully opened.
+    """
+    vendor_user_id = order_item.vendor_user_id
+    if not vendor_user_id:
+        return
+
+    vendor_user = db.get(User, vendor_user_id)
+    if not vendor_user:
+        return
+
+    is_refund = return_request.request_type == "refund"
+    amount = return_request.refund_amount or (order_item.unit_price * return_request.quantity)
+    title = "Refund requested" if is_refund else "Return requested"
+    body = (
+        f"#{order.order_number} · {order_item.title} · GHS {float(amount):.2f}"
+        if is_refund
+        else f"#{order.order_number} · {order_item.title}"
+    )
+
+    try:
+        vendor_event = create_notification_event(
+            db,
+            vendor_user,
+            kind="vendor_return_requested",
+            title=title,
+            body=body,
+            icon="refresh-circle-outline",
+            accent="warning",
+            action_label="View order",
+            route_type="vendor_order",
+            route_target_id=str(order.id),
+            image_key=order_item.image_key,
+        )
+        send_vendor_order_push(
+            user=vendor_user,
+            title=title,
+            body=body,
+            data=build_push_data(
+                push_type="vendor_order",
+                route_type="vendor_order",
+                route_target_id=str(order.id),
+                notification_event=vendor_event,
+                extra={
+                    "orderId": str(order.id),
+                    "orderNumber": order.order_number,
+                    "returnRequestId": str(return_request.id),
+                    "requestType": return_request.request_type,
+                    "alertKind": "return",
+                },
+            ),
+        )
+        db.commit()
+    except Exception:
+        logger.exception(
+            "Failed to alert vendor %s about return request %s",
+            vendor_user_id,
+            return_request.id,
+        )
+        db.rollback()
 
 
 def _dispatch_admin_return_request_alert(

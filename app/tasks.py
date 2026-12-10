@@ -95,6 +95,22 @@ def payment_reconciliation() -> str:
     return _run("payment_reconciliation", process_stuck_payment_reconciliation)
 
 
+@celery_app.task(name="app.tasks.refund_escalation")
+def refund_escalation() -> str:
+    """Settle refunds the vendor left past their window."""
+    from app.services.refund_escalation_service import process_refund_escalations
+
+    return _run("refund_escalation", process_refund_escalations)
+
+
+@celery_app.task(name="app.tasks.return_auto_approval")
+def return_auto_approval() -> str:
+    """Approve returns the vendor let their window lapse on."""
+    from app.services.return_auto_approval_service import process_return_auto_approvals
+
+    return _run("return_auto_approval", process_return_auto_approvals)
+
+
 @celery_app.task(name="app.tasks.delivery_auto_release")
 def delivery_auto_release() -> str:
     """Remind at 36h, then auto-confirm delivery and settle the vendor at 48h."""

@@ -32,6 +32,7 @@ from app.controllers.store_section_controller import (
     set_section_cover,
     update_vendor_section,
 )
+from app.controllers.vendor.refunds import list_vendor_refunds
 from app.controllers.vendor_controller import (
     acknowledge_vendor_order,
     archive_vendor_voucher,
@@ -71,6 +72,7 @@ from app.controllers.vendor_controller import (
     update_vendor_product_status,
     update_vendor_store,
     update_vendor_voucher,
+    upload_vendor_business_certificate,
 )
 from app.controllers.wallet_controller import (
     create_vendor_withdrawal_request,
@@ -88,10 +90,11 @@ from app.schemas.catalog import (
     VendorCampaignSubmissionResult,
     VendorCampaignWorkspaceRead,
 )
-from app.schemas.order import OrderCancellationRequest
+from app.schemas.order import OrderCancellationRequest, VendorRefundRead
 from app.schemas.user import MessageResponse
 from app.schemas.vendor import (
     VendorAnalyticsRead,
+    VendorApplicationCategoryRead,
     VendorApplicationRead,
     VendorCustomerRead,
     VendorDashboardRead,
@@ -133,6 +136,7 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services.vendor_category_service import list_application_categories
 
 router = APIRouter(prefix="/vendor", tags=["vendor"])
 
@@ -225,6 +229,10 @@ async def create_vendor_application(
     logo_image: UploadFile | None = File(default=None),
     banner_image: UploadFile | None = File(default=None),
     shop_image: UploadFile | None = File(default=None),
+    #: The business certificate, supplied at application time so a reviewer can
+    #: check it before deciding rather than after. Optional: the backend treats
+    #: an absent one as absent, and plenty of real traders are unregistered.
+    business_certificate: UploadFile | None = File(default=None),
     #: Photographs of finished work -- a provider's shop front.
     portfolio_images: list[UploadFile] | None = File(default=None),
 ):
@@ -256,6 +264,7 @@ async def create_vendor_application(
         logo_image=logo_image,
         banner_image=banner_image,
         shop_image=shop_image,
+        business_certificate=business_certificate,
         service_category_ids=service_category_ids,
         service_areas=service_areas,
         service_location_modes=service_location_modes,
@@ -266,12 +275,43 @@ async def create_vendor_application(
     )
 
 
+@router.get(
+    "/applications/categories",
+    response_model=list[VendorApplicationCategoryRead],
+)
+def get_vendor_application_categories(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The categories the application form offers.
+
+    Wider than `/catalog/categories`, which hides inactive rows from shoppers.
+    Signed in rather than public, because which categories an admin has switched
+    off is operational detail a shopper has no reason to see.
+    """
+    return list_application_categories(db)
+
+
 @router.get("/applications/me", response_model=VendorApplicationRead | None)
 def get_my_vendor_application(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
     return fetch_my_vendor_application(db, current_user)
+
+
+@router.post("/store/certificate", response_model=VendorStoreRead)
+async def post_vendor_business_certificate(
+    current_user: Annotated[User, Depends(get_current_user)],
+    certificate: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+):
+    """Submit a business certificate for review.
+
+    Puts the shop in the queue rather than granting the badge. The document is
+    stored privately and only an admin can read it back.
+    """
+    return await upload_vendor_business_certificate(db, current_user, certificate)
 
 
 @router.get("/me", response_model=VendorProfileRead | None)
@@ -329,6 +369,24 @@ def get_vendor_customers(
     offset: Annotated[int | None, Query(ge=0)] = None,
 ):
     return list_vendor_customers(db, current_user, q=q, limit=limit, offset=offset)
+
+
+@router.get("/refunds", response_model=list[VendorRefundRead])
+def get_vendor_refunds(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Refunds on this vendor's orders, for their awareness.
+
+    Read-only on purpose. A vendor is settled only when a package is delivered,
+    so a cancelled paid order never reached them — ODOS is still holding that
+    money and ODOS refunds it. There is nothing here for a vendor to pay back.
+
+    They need to see it because only paid orders reach them. An order appears,
+    then vanishes from their list when it is cancelled, and without this they
+    are left wondering what happened to it.
+    """
+    return list_vendor_refunds(db, current_user)
 
 
 @router.get("/returns", response_model=list[VendorReturnRequestRead])

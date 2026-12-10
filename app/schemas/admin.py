@@ -284,6 +284,22 @@ class AdminStoreRead(BaseModel):
     logo_image: str | None
     status: str
     created_at: datetime
+    #: Whether ODOS has checked this is a registered business.
+    #: unverified | pending | verified.
+    verification_status: str = "unverified"
+    verified_at: datetime | None = None
+    #: Whether a certificate is on file, not the certificate itself. The
+    #: document carries a registered name and number and is only ever
+    #: streamed to a verification admin through its own endpoint.
+    has_business_certificate: bool = False
+    #: When the shop was closed, or null if it is open. Deletion is reversible
+    #: for a grace period, so an admin needs to see both that it happened and
+    #: how long is left -- without this the restore endpoint exists but nothing
+    #: can tell you which shops it applies to.
+    deleted_at: datetime | None = None
+    #: The moment restoring stops being possible. Computed, not stored.
+    restore_deadline: datetime | None = None
+    can_restore: bool = False
 
 
 class AdminStoreProductRead(BaseModel):
@@ -318,6 +334,12 @@ class AdminStoreDetailRead(AdminStoreRead):
     updated_at: datetime
     products: list[AdminStoreProductRead]
     stats: AdminStoreStatsRead
+
+
+class AdminStoreVerificationUpdate(BaseModel):
+    """Grant or take back the verified badge."""
+
+    verified: bool
 
 
 class AdminStoreStatusUpdate(BaseModel):

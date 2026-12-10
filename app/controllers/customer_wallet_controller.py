@@ -21,6 +21,8 @@ from app.models import (
     CustomerWallet,
     CustomerWalletTopUp,
     CustomerWalletTransaction,
+    Order,
+    OrderRefund,
     ReturnRequest,
     User,
 )
@@ -189,6 +191,96 @@ def get_or_create_customer_wallet_for_update(
     db.add(wallet)
     db.flush()
     return wallet
+
+
+def credit_customer_wallet_for_order_refund(
+    db: Session,
+    refund: OrderRefund,
+) -> CustomerWalletTransaction | None:
+    """Pay an order refund into the shopper's ODOS wallet.
+
+    The cancellation sibling of credit_customer_wallet_for_return. A cancelled paid
+    order creates an OrderRefund, and until now the money only moved when an admin
+    made a transfer by hand and typed its reference in — KutanaPay exposes no refund
+    endpoint, so that was the only way.
+
+    Paying into the wallet is a transfer ODOS can actually perform, which makes it
+    both faster for the shopper and self-evidencing: the returned transaction is the
+    proof the money moved, so no reference has to be taken on trust.
+
+    Returns the transaction, or None when there is nothing to pay.
+    """
+    order = db.get(Order, refund.order_id)
+    user = order.user if order else None
+    if not user:
+        return None
+
+    amount = round_money(float(refund.amount or 0))
+    if amount <= 0:
+        return None
+
+    # The refund row is locked and status-guarded by the caller, so a double credit
+    # should be impossible. This is the same belt-and-braces the return path keeps:
+    # money is the one place worth checking twice.
+    already = db.scalar(
+        select(CustomerWalletTransaction.id).where(
+            CustomerWalletTransaction.kind == "credit_order_refund",
+            # as_string, not astext: metadata_json is JSON rather than JSONB, and astext
+            # is a JSONB-only operator that raises AttributeError before any SQL runs.
+            CustomerWalletTransaction.metadata_json["order_refund_id"].as_string()
+            == str(refund.id),
+        )
+    )
+    if already:
+        return None
+
+    wallet = get_or_create_customer_wallet_for_update(db, user.id)
+    wallet.available_balance = round_money(wallet.available_balance + amount)
+    wallet.lifetime_refunds = round_money(wallet.lifetime_refunds + amount)
+
+    transaction = CustomerWalletTransaction(
+        wallet_id=wallet.id,
+        user_id=user.id,
+        order_id=order.id,
+        kind="credit_order_refund",
+        title=f"Refund for order {order.order_number}",
+        amount=amount,
+        balance_after=wallet.available_balance,
+        metadata_json={"order_refund_id": str(refund.id), "refund_reference": refund.reference},
+    )
+    db.add(transaction)
+    db.flush()
+
+    refund_event = create_notification_event(
+        db,
+        user,
+        kind="wallet_refund",
+        title="Refund added to your wallet",
+        body=f"GHS {amount:.2f} for order {order.order_number} is now in your ODOS wallet.",
+        icon="wallet-outline",
+        accent="success",
+        action_label="View wallet",
+        route_type="customer_wallet",
+        route_target_id=str(wallet.id),
+    )
+    try:
+        send_expo_push_notification(
+            user=user,
+            title="Refund added to your wallet",
+            body=f"GHS {amount:.2f} is now in your ODOS wallet.",
+            data=build_push_data(
+                push_type="wallet_refund",
+                route_type="customer_wallet",
+                route_target_id=str(wallet.id),
+                notification_event=refund_event,
+            ),
+        )
+    except Exception:
+        # The money has already moved. A push that will not send is not worth
+        # unwinding a credit for.
+        logger.exception("Failed to push wallet refund notice for refund %s", refund.id)
+
+    return transaction
 
 
 def credit_customer_wallet_for_return(

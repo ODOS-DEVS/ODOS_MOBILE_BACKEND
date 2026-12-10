@@ -1060,6 +1060,23 @@ def reset_password(
             detail="This password reset session has already been used. Request a new code.",
         )
 
+    # A reset that sets the same password back is not a reset. Someone who came
+    # here because they think their password is compromised would leave believing
+    # they had changed it, and the old one would still work -- which is the one
+    # outcome this flow must not produce.
+    #
+    # Checked after the token, so an invalid session is still reported as an
+    # invalid session rather than leaking whether a guessed password was right.
+    if verify_password(payload.new_password, user.hashed_password):
+        # 422, not 400. Every 400 from this endpoint means the reset session is
+        # dead, and clients act on that by throwing the person back to the code
+        # step -- which for this error would be a lie, and would cost them a
+        # working token. The session is fine; the password is the problem.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="That is your current password. Choose a different one.",
+        )
+
     user.hashed_password = hash_password(payload.new_password)
     user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
     _clear_password_reset_code(user)

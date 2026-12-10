@@ -870,9 +870,26 @@ def create_vendor_campaign_opt_in(
     campaign_id: uuid.UUID,
     product_id: str,
 ) -> AdminMerchandisingCampaignOptInRead:
-    from app.controllers.vendor_controller import require_vendor_access
+    from app.controllers.vendor_controller import (
+        get_vendor_store,
+        require_vendor_access,
+    )
+    from app.services.store_verification_service import (
+        require_verified_for_merchandising,
+    )
 
     require_vendor_access(vendor_user)
+    # A campaign puts the ODOS name behind this shop, so the shop has to be one
+    # we have checked. Imported locally alongside require_vendor_access above,
+    # which is already deferred here to break an import cycle.
+    store = get_vendor_store(db, vendor_user)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No managed store was found for this vendor.",
+        )
+    require_verified_for_merchandising(store)
+
     campaign = db.get(MerchandisingCampaign, campaign_id)
     if not campaign or not campaign.allow_vendor_opt_in or not campaign_is_live(campaign):
         raise HTTPException(

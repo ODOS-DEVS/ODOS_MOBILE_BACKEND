@@ -493,6 +493,216 @@ async def _upload_raw_to_cloudinary(
     return str(secure_url)
 
 
+# --------------------------------------------------------------------------
+# Documents nobody should be able to read by having seen a link
+#
+# Everything else here is served from a public URL, which is right for a product
+# photo and wrong for a business certificate: it carries a registered name and
+# number, and a URL that leaks stays readable forever.
+#
+# These upload with Cloudinary's `type=authenticated`, which was checked against
+# the real API rather than assumed. An authenticated asset returns 401 on the URL
+# Cloudinary itself hands back, on the unsigned path, and on a hand-signed
+# delivery URL. The only way in is the signed download API, so a document is
+# fetched server-side and streamed to an admin who has already passed our own
+# auth. No publicly reachable address for it is ever created.
+# --------------------------------------------------------------------------
+
+#: What a certificate may be. Photographing a document with a phone is the
+#: common case in Ghana; a PDF from the Registrar General is the other.
+ALLOWED_DOCUMENT_CONTENT_TYPES: dict[str, tuple[bytes, ...] | None] = {
+    "application/pdf": (b"%PDF",),
+    "image/jpeg": None,
+    "image/png": None,
+    "image/webp": None,
+}
+
+MAX_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024
+
+#: How long a fetched document stays retrievable at Cloudinary. Short because
+#: the backend streams it immediately; nothing holds the URL.
+_DOCUMENT_DOWNLOAD_TTL_SECONDS = 120
+
+
+async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
+    """Store a sensitive document and return its storage key, never a URL.
+
+    The key is what goes in the database. Turning it back into bytes requires
+    this module and our credentials, so reading a certificate is an authorised
+    request rather than anyone who has ever seen the link.
+    """
+    _require_storage_configuration()
+
+    content_type = (upload.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_DOCUMENT_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A certificate must be a PDF, JPG, PNG or WEBP file.",
+        )
+
+    file_bytes = await _read_upload_capped(
+        upload,
+        MAX_DOCUMENT_UPLOAD_BYTES,
+        f"Certificates must be {MAX_DOCUMENT_UPLOAD_BYTES // (1024 * 1024)}MB or smaller.",
+    )
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded file was empty.",
+        )
+
+    # The declared type is the uploader's claim. Images go through the already
+    # audited checks -- magic bytes plus a dimension cap, because a 30000x30000
+    # PNG of flat colour is small on the wire and gigabytes once decoded.
+    if content_type.startswith("image/"):
+        if not _matches_declared_image_type(content_type, file_bytes):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="That file doesn't look like a valid image. Try a different file.",
+            )
+        ensure_safe_image_dimensions(content_type, file_bytes)
+    else:
+        magic = ALLOWED_DOCUMENT_CONTENT_TYPES[content_type]
+        if magic and not file_bytes.startswith(magic):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="That file doesn't look like a valid PDF. Try a different file.",
+            )
+
+    extension = _document_extension(content_type)
+    filename = safe_upload_filename(upload.filename, extension)
+    target = _resolve_target(folder)
+
+    if settings.s3_is_configured:
+        key = f"{target['asset_folder']}/{uuid.uuid4().hex}/{filename}"
+        try:
+            await asyncio.to_thread(
+                object_storage.put_private_object,
+                key,
+                file_bytes,
+                content_type,
+                content_disposition=f'attachment; filename="{filename}"',
+            )
+        except Exception as exc:
+            logger.exception("Private document upload failed for %s", key)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="We couldn't store that file right now. Please try again.",
+            ) from exc
+        return f"s3:{key}"
+
+    timestamp = str(int(time.time()))
+    upload_payload = {
+        "timestamp": timestamp,
+        "folder": target["asset_folder"],
+        # The whole point. Checked against the live API: the asset is then 401
+        # on every delivery URL, including the one Cloudinary returns.
+        "type": "authenticated",
+    }
+    response = await asyncio.to_thread(
+        requests.post,
+        f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/upload",
+        data={
+            **upload_payload,
+            "api_key": settings.cloudinary_api_key,
+            "signature": _sign_cloudinary_payload(upload_payload),
+        },
+        files={"file": (filename, file_bytes, content_type)},
+        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
+    )
+    if not response.ok:
+        raise _cloudinary_request_error(response)
+
+    public_id = response.json().get("public_id")
+    if not public_id:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Cloudinary did not return a file reference.",
+        )
+    return f"cloudinary:{public_id}"
+
+
+def _document_extension(content_type: str) -> str:
+    return {
+        "application/pdf": ".pdf",
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }[content_type]
+
+
+async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
+    """The document's bytes and content type, for streaming to an admin.
+
+    Returns bytes rather than a URL on purpose: a URL handed to a browser
+    outlives the request and can be forwarded, and the reason this document is
+    stored privately is that it should not be forwardable.
+    """
+    key = (storage_key or "").strip()
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No document is on file.",
+        )
+
+    if key.startswith("s3:"):
+        object_key = key[len("s3:") :]
+        try:
+            body, content_type = await asyncio.to_thread(
+                object_storage.get_object, object_key
+            )
+        except Exception as exc:
+            logger.exception("Could not read private document %s", object_key)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="We couldn't open that document right now.",
+            ) from exc
+        return body, content_type
+
+    if not key.startswith("cloudinary:"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No document is on file.",
+        )
+
+    public_id = key[len("cloudinary:") :]
+    payload = {
+        "public_id": public_id,
+        "timestamp": str(int(time.time())),
+        "expires_at": str(int(time.time()) + _DOCUMENT_DOWNLOAD_TTL_SECONDS),
+        "type": "authenticated",
+    }
+    response = await asyncio.to_thread(
+        requests.post,
+        f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/download",
+        data={
+            **payload,
+            "api_key": settings.cloudinary_api_key,
+            "signature": _sign_cloudinary_payload(payload),
+        },
+        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
+    )
+    if response.status_code == 404:
+        # A key with nothing behind it is a missing document, not a broken
+        # upstream. Reported as such so an admin is told the certificate is gone
+        # rather than being invited to retry forever.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That document is no longer on file.",
+        )
+    if not response.ok:
+        logger.warning(
+            "Cloudinary refused a document download (HTTP %s)", response.status_code
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="We couldn't open that document right now.",
+        )
+
+    content_type = response.headers.get("content-type", "application/octet-stream")
+    return response.content, content_type.split(";")[0].strip()
+
+
 async def save_chat_attachment_upload(upload: UploadFile) -> tuple[str, str, str | None]:
     """Upload a chat attachment (image, voice note, or document) and
     classify it. Returns (secure_url, attachment_type, original_filename).

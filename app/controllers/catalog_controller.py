@@ -18,6 +18,15 @@ from app.models import (
 )
 from app.schemas.catalog import FlashSaleEventRead, ProductRead
 from app.services.delivery_service import get_delivery_config
+from app.services.discovery_rotation_service import (
+    rotate_for_discovery,
+    rotation_bucket,
+    rotation_seed,
+)
+from app.services.inventory_service import (
+    PLATFORM_STORE_SLUG,
+    customer_visible_product_filters,
+)
 from app.services.package_pricing_service import annotate_store_delivery
 from app.services.pricing_service import (
     get_campaign_price_map,
@@ -95,11 +104,20 @@ def _category_slug_variants(category: str, category_row: Category | None) -> lis
     return [value for value in variants if value]
 
 
-def _build_category_match_filters(
-    db: Session,
-    category: str,
-) -> tuple[list, bool, list[str]]:
-    """Match products linked via category_slugs, category label, or audience (Gents/Ladies/Kids)."""
+def _build_category_match_filters(db: Session, category: str) -> list:
+    """Match a product on its own category: the slugs it carries, its label, or its audience.
+
+    Everything here reads a column on the **product**. The store it belongs to is deliberately
+    not consulted.
+
+    It used to be. A store declares who it serves through `audience_slugs`, and that was OR-ed
+    into this filter, so every product in a store that had ticked "men" answered a `gents`
+    query. One beauty shop serving all three audiences put 58 skincare products into Gents,
+    against 19 that were actually men's — a shopper tapping Gents mostly got women's skincare.
+
+    `audience` is the parameter for "who is this store for" and still searches store tags. A
+    category is a statement about the product.
+    """
     category_row = _find_category_for_filter(db, category)
     slug_variants = _category_slug_variants(category, category_row)
     filters = []
@@ -108,6 +126,8 @@ def _build_category_match_filters(
         filters.append(Product.category_slugs.overlap(slug_variants))
         for slug in slug_variants:
             filters.append(Product.category_slugs.contains([slug]))
+            # The product's own audience, not its store's: a product filed as menswear
+            # belongs in Gents even if its category_slugs were never filled in.
             filters.append(Product.audience_slug == slug)
 
     if category_row:
@@ -120,8 +140,7 @@ def _build_category_match_filters(
     if normalized:
         filters.append(_normalized_column_value(Product.category) == normalized)
 
-    needs_store_join = bool(slug_variants)
-    return filters, needs_store_join, slug_variants
+    return filters
 
 
 def list_catalog_categories(db: Session) -> list[Category]:
@@ -207,15 +226,8 @@ def list_catalog_products(
             )
 
     if category:
-        category_filters, needs_store_join, slug_variants = _build_category_match_filters(
-            db,
-            category,
-        )
-        if needs_store_join:
-            statement = statement.outerjoin(Store, Product.store_id == Store.id)
-            for slug in slug_variants:
-                category_filters.append(Store.audience_slugs.contains([slug]))
-        statement = statement.where(or_(*category_filters)).distinct() if category_filters else statement.where(false())
+        category_filters = _build_category_match_filters(db, category)
+        statement = statement.where(or_(*category_filters)) if category_filters else statement.where(false())
 
     if subcategory:
         normalized_subcategory = _normalize_filter_value(subcategory)
@@ -300,11 +312,18 @@ def list_stores(
     market_slug: str | None = None,
     category: str | None = None,
     audience: str | None = None,
+    rotate: bool = False,
+    bucket: int | None = None,
 ) -> list[Store]:
     statement: Select[tuple[Store]] = select(Store).where(
         Store.is_active.is_(True),
         Store.status == "active",
         Store.is_on_vacation.is_(False),
+        # Filtered here rather than relied on being empty. The rotation drops
+        # stores with nothing to sell, which hid this by accident -- but
+        # `list_stores` is the shopper's definition of "shops on ODOS", and the
+        # support shop is not one of them whatever else changes.
+        Store.slug != PLATFORM_STORE_SLUG,
     )
 
     if market_slug:
@@ -323,7 +342,85 @@ def list_stores(
     # has to reach the browse list, not only the store page.
     annotate_store_delivery(stores, get_delivery_config(db))
     annotate_store_verification(db, stores)
+
+    if rotate:
+        stores = rotate_stores_for_discovery(db, stores, bucket=bucket)
     return stores
+
+
+#: Shops with nothing to sell are held out of a rotated list rather than
+#: down-ranked. A guaranteed slot would otherwise eventually hand the front page
+#: to an empty shelf, and a shopper who taps through to nothing does not conclude
+#: the shop is new -- they conclude ODOS is.
+def _sellable_product_counts(db: Session, store_ids: list[str]) -> dict[str, int]:
+    if not store_ids:
+        return {}
+    rows = db.execute(
+        select(Product.store_id, func.count(Product.id))
+        .where(Product.store_id.in_(store_ids), customer_visible_product_filters())
+        .group_by(Product.store_id)
+    ).all()
+    return {store_id: int(count) for store_id, count in rows}
+
+
+def _store_discovery_score(store: Store, product_count: int) -> float:
+    """How strongly a shop deserves the front page, from what we can measure.
+
+    Deliberately shallow: every term reads off the row or off one grouped count,
+    because this runs on a cached list request and a per-store query here would
+    be a round trip per card.
+
+    Order volume would be the better signal and is not on the store row. When it
+    is, it belongs here -- rating is what a handful of customers said, which is
+    noisier than what everybody did.
+    """
+    score = 1.0
+
+    # Ratings start at 0 for a shop nobody has reviewed, which is not the same
+    # as a bad shop. An unrated shop sits at the midpoint rather than the floor,
+    # so it is not buried before it has had the chance to earn anything.
+    score += (float(store.rating) if store.rating else 2.5) / 2.0
+
+    # ODOS has read this business's certificate. That is the strongest thing we
+    # can say about a shop to a stranger.
+    if (store.verification_status or "unverified") == "verified":
+        score += 1.5
+
+    # A shop with one item is a thinner visit than one with forty, and the curve
+    # flattens because the difference between 40 and 400 does not matter here.
+    score += min(product_count, 20) / 20.0
+
+    # The admin's own hand-ranking, kept as a gentle nudge rather than the
+    # ordering it used to be on its own.
+    score += max(0.0, (50 - min(store.sort_order or 0, 50)) / 50.0) * 0.5
+
+    return score
+
+
+def rotate_stores_for_discovery(
+    db: Session, stores: list[Store], *, bucket: int | None = None
+) -> list[Store]:
+    """Reorder a shop list so a later visit does not look like the last one.
+
+    The old order was `sort_order, title` -- fixed forever, which meant a shop
+    far enough down it never reached the front page at all, however good it was.
+    """
+    counts = _sellable_product_counts(db, [store.id for store in stores])
+    stocked = [store for store in stores if counts.get(store.id, 0) > 0]
+    if not stocked:
+        # Nothing has stock. Returning the original order is more honest than
+        # rotating an empty shelf into a different empty shelf.
+        return stores
+
+    period = rotation_bucket() if bucket is None else bucket
+    return rotate_for_discovery(
+        stocked,
+        limit=len(stocked),
+        bucket=period,
+        seed=rotation_seed(period),
+        identity=lambda store: store.id,
+        score=lambda store: _store_discovery_score(store, counts.get(store.id, 0)),
+    )
 
 
 def get_store(db: Session, store_id: str) -> Store | None:

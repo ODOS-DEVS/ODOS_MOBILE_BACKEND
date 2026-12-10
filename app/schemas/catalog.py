@@ -194,6 +194,20 @@ class StoreRead(BaseModel):
     #: flag behind. Carries no detail about *how* they were verified.
     is_verified: bool = False
 
+    #: Whether ODOS has checked this is a registered business: a person read its
+    #: business certificate and accepted it. unverified | pending | verified.
+    #:
+    #: Not the same question as `is_verified` above, which only says the owning
+    #: vendor's application was approved -- true of every shop a shopper can see,
+    #: so it distinguishes nothing. This one does. Added alongside rather than
+    #: replacing it, because `is_verified` is a shape the live mobile app
+    #: renders.
+    #:
+    #: The certificate itself is deliberately absent. It carries a registered
+    #: name and number and is never served through a public API.
+    verification_status: str = "unverified"
+    verified_at: datetime | None = None
+
     # --- The public face of a service provider --------------------------
     # A shop is judged on its products; a provider is judged on themselves,
     # and until now a customer deciding whether to let someone into their

@@ -586,13 +586,17 @@ from app.controllers.admin.catalog import (  # noqa: E402,F401  (re-exported)
     create_admin_store,
     delete_admin_category,
     delete_admin_market,
+    delete_admin_store,
     get_admin_store,
     list_admin_categories,
     list_admin_markets,
     list_admin_stores,
+    read_store_business_certificate,
+    restore_admin_store,
     update_admin_category,
     update_admin_market,
     update_admin_store_status,
+    update_admin_store_verification,
 )
 from app.controllers.admin.commerce import (  # noqa: E402,F401  (re-exported)
     _get_admin_review,

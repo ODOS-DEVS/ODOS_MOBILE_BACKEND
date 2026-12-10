@@ -733,6 +733,17 @@ def create_vendor_withdrawal_request(
     payload: VendorWithdrawalCreate,
 ) -> VendorWithdrawalRequestRead:
     _require_approved_vendor(current_user)
+    # Paying money out to a business nobody has checked is the one step in this
+    # file that cannot be undone. Earnings keep accruing either way -- this
+    # holds the payout, it does not forfeit it.
+    # Imported inside the function: vendor_controller imports this module, so a
+    # module-level import here would close the cycle.
+    from app.controllers.vendor_controller import get_vendor_store
+    from app.services.store_verification_service import (
+        require_verified_for_withdrawal,
+    )
+
+    require_verified_for_withdrawal(get_vendor_store(db, current_user))
     # Locked (not the eager-loaded read helper) — this function checks the
     # balance and then mutates it, so the row must stay locked across both
     # steps to prevent two concurrent withdrawal requests from both reading

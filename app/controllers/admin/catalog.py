@@ -2,6 +2,7 @@
 that products are filed under.
 """
 
+import logging
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
@@ -42,8 +43,23 @@ from app.schemas.admin import (
     AdminStoreUpsert,
 )
 from app.schemas.pagination import AdminPageRead
-from app.services.media_service import remove_media_file, save_image_upload
+from app.services.media_service import fetch_private_document, remove_media_file, save_image_upload
 from app.services.realtime_service import realtime_manager
+from app.services.store_lifecycle_service import (
+    LifecycleRefusal,
+    can_restore,
+    delete_store,
+    restore_deadline,
+    restore_store,
+)
+from app.services.store_verification_service import (
+    revoke as revoke_store_verification,
+)
+from app.services.store_verification_service import (
+    verify as verify_store,
+)
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -79,6 +95,12 @@ def _serialize_store(store: Store) -> AdminStoreRead:
         logo_image=store.image_url,
         status=store.status,
         created_at=store.created_at,
+        verification_status=store.verification_status or "unverified",
+        verified_at=store.verified_at,
+        has_business_certificate=bool((store.business_certificate_key or "").strip()),
+        deleted_at=store.deleted_at,
+        restore_deadline=restore_deadline(store),
+        can_restore=can_restore(store),
     )
 
 
@@ -247,6 +269,66 @@ def update_admin_store_status(
 
     store.status = payload.status
     store.is_active = payload.status == "active"
+    db.commit()
+    db.refresh(store)
+    broadcast_catalog_store_change(store)
+    return _serialize_store(store)
+
+
+async def read_store_business_certificate(
+    db: Session,
+    current_user: User,
+    store_id: str,
+) -> tuple[bytes, str]:
+    """A shop's business certificate, for a verification admin only.
+
+    Returns bytes rather than a URL: the document is stored privately so that
+    seeing it requires passing our own auth, and handing out a URL would undo
+    that the moment the link was forwarded.
+    """
+    require_admin(current_user)
+    store = db.scalar(select(Store).where(Store.id == store_id))
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    if not (store.business_certificate_key or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This shop has not uploaded a business certificate.",
+        )
+
+    # The store id, never the key: the key is the handle to a document carrying a
+    # registered business name and number.
+    logger.info(
+        "Admin %s read the business certificate for store %s", current_user.id, store.id
+    )
+    return await fetch_private_document(store.business_certificate_key)
+
+
+def update_admin_store_verification(
+    db: Session,
+    current_user: User,
+    store_id: str,
+    *,
+    verified: bool,
+) -> AdminStoreRead:
+    """Grant or take back the verified badge.
+
+    Granting refuses without a certificate on file, so the badge always points
+    at something a person actually read. Revoking keeps the document: it is the
+    record of what was once accepted, and that matters most at the moment the
+    decision is being reversed.
+    """
+    require_admin(current_user)
+    store = db.scalar(select(Store).where(Store.id == store_id))
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    if verified:
+        verify_store(store)
+    else:
+        revoke_store_verification(store)
+
     db.commit()
     db.refresh(store)
     broadcast_catalog_store_change(store)
@@ -527,3 +609,53 @@ def delete_admin_category(
     category.is_active = False
     db.commit()
     broadcast_catalog_category_change(category)
+
+
+def delete_admin_store(db: Session, admin: User, store_id: str) -> AdminStoreRead:
+    """Close a shop and take everything of its off the site.
+
+    The row stays. Orders, payouts, reviews and receipts point at it, and a
+    shopper reading last month's receipt should still see who they bought from —
+    marked as closed, not blanked.
+
+    Its products stop selling because their shop stopped selling, through the one
+    clause every shopper surface already runs through. No per-product flag is set,
+    because a second flag is a second thing that can disagree with the first.
+    """
+    store = db.get(Store, store_id)
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    try:
+        delete_store(db, store, actor=admin)
+    except LifecycleRefusal as refusal:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(refusal)
+        ) from refusal
+
+    db.commit()
+    db.refresh(store)
+    return _serialize_store(store)
+
+
+def restore_admin_store(db: Session, admin: User, store_id: str) -> AdminStoreRead:
+    """Bring a deleted shop back, while the grace period lasts.
+
+    It returns suspended rather than active: a shop coming back from deletion
+    should be looked at before it sells again, and lifting that is a second,
+    deliberate step.
+    """
+    store = db.get(Store, store_id)
+    if not store:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
+
+    try:
+        restore_store(db, store, actor=admin)
+    except LifecycleRefusal as refusal:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(refusal)
+        ) from refusal
+
+    db.commit()
+    db.refresh(store)
+    return _serialize_store(store)

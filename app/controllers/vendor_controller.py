@@ -70,10 +70,17 @@ from app.services.email_service import (
     send_admin_vendor_application_email,
     send_vendor_application_approved_email,
     send_vendor_application_pending_email,
+    send_vendor_application_rejected_email,
 )
 from app.services.finance_math import vendor_allocation_map
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
-from app.services.media_service import remove_media_file, save_image_upload, save_image_uploads
+from app.services.media_service import (
+    fetch_private_document,
+    remove_media_file,
+    save_image_upload,
+    save_image_uploads,
+    save_private_document_upload,
+)
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
     order_is_fulfilment_eligible,
@@ -84,6 +91,7 @@ from app.services.order_package_service import (
     package_for_vendor,
     recompute_order_rollup,
 )
+from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.package_pricing_service import (
     MAX_FREE_DELIVERY_THRESHOLD,
@@ -97,6 +105,11 @@ from app.services.push_service import (
 )
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
+from app.services.store_verification_service import submit_certificate
+from app.services.vendor_category_service import (
+    activate_business_category,
+    canonical_category_title,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,6 +418,9 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         is_on_vacation=store.is_on_vacation,
         vacation_message=store.vacation_message,
         business_hours=store.business_hours,
+        verification_status=store.verification_status or "unverified",
+        verified_at=store.verified_at,
+        has_business_certificate=bool((store.business_certificate_key or "").strip()),
     )
 
 
@@ -753,6 +769,7 @@ async def submit_vendor_application(
     logo_image: UploadFile | None,
     banner_image: UploadFile | None,
     shop_image: UploadFile | None,
+    business_certificate: UploadFile | None = None,
     service_category_ids: str | None = None,
     service_areas: str | None = None,
     service_location_modes: str | None = None,
@@ -824,8 +841,15 @@ async def submit_vendor_application(
     # A services-only business has no shelf to sit on, so its primary trade
     # stands in for the product category. The column is NOT NULL and every
     # admin list reads it; a blank would be worse than the true answer.
+    # The form posts a slug; admin screens and `stores.category` read a title.
+    # Canonicalising here means one spelling reaches both, so a shop filed under
+    # "hair-wigs" and a shopper browsing "Hair & Wigs" land in the same place.
+    # An unrecognised value is kept as typed -- older clients post free text, and
+    # approval creates the matching category rather than dropping the answer.
     application.business_category = (
-        category if category else categories[0].title
+        (canonical_category_title(db, category) or category)
+        if category
+        else categories[0].title
     )
     application.business_description = business_description.strip()
     application.phone_number = phone_number.strip()
@@ -888,6 +912,14 @@ async def submit_vendor_application(
             shop_image,
             folder="vendors/applications/shop",
         )
+
+    if business_certificate is not None:
+        # Private storage, and only the key is kept. A business certificate
+        # carries a registered name and number, so it never gets a public URL
+        # the way the logo and banner above do.
+        application.business_certificate_key = await save_private_document_upload(
+            business_certificate, "vendors/certificates"
+        )
     if portfolio_images:
         # Replaces rather than appends: a resubmitted application sends the
         # whole set, and keeping the old files would leave the reviewer
@@ -904,6 +936,11 @@ async def submit_vendor_application(
 
     user.vendor_status = VendorStatus.PENDING
     user.vendor_rejection_reason = None
+    # Cleared here too. `serialize_vendor_profile` reads
+    # `user.vendor_rejection_reason or application.rejection_reason`, so leaving
+    # this behind showed a fresh, pending application the reason the last one was
+    # turned down.
+    application.rejection_reason = None
     if user.role == UserRole.VENDOR:
         user.role = UserRole.CUSTOMER
 
@@ -2239,14 +2276,28 @@ def update_vendor_order_status(
                         "can no longer be cancelled here."
                     ),
                 )
-        elif VENDOR_STATUS_FORWARD_TRANSITIONS.get(current_status) != next_status:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Orders move one stage at a time — your items on this order "
-                    f"are currently {current_status.replace('_', ' ')}."
-                ),
+        else:
+            # order_state_service is the authority on what an order may become, and
+            # this route used to answer the question itself: a local ladder, and no
+            # payment check at all. So an order whose payment was still being
+            # confirmed could be packed and dispatched, which is how one reached a
+            # customer reading "Checking your payment" above "Out for delivery".
+            #
+            # The package's own stage is passed because a multi-vendor order is
+            # several packages at several stages and the order's single column
+            # cannot describe them.
+            decision = can_advance_fulfilment(
+                order, next_status, current_stage=current_status
             )
+            if not decision:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=decision.reason
+                    or (
+                        f"Orders move one stage at a time — your items on this order "
+                        f"are currently {current_status.replace('_', ' ')}."
+                    ),
+                )
 
     previous_stage = current_status
     package.vendor_status = next_status
@@ -2817,6 +2868,22 @@ def approve_vendor_application(
 
     market = get_market(db, application.market_id)
     applicant = application.user
+    # A shop going live in a dormant category would sit somewhere no shopper can
+    # browse to. Done at approval rather than at submission so a pending or
+    # rejected application never lights up an empty aisle.
+    activated_category = activate_business_category(db, application.business_category)
+    if activated_category is not None:
+        application.business_category = activated_category.title
+
+    # The certificate follows the application onto the shop, so a document
+    # supplied at application time is the same one an admin reads later. Without
+    # this the applicant uploaded it, a reviewer saw it, and the approved shop
+    # started with nothing on file -- having to ask for it a second time.
+    #
+    # `submit_certificate` puts the shop in the review queue rather than
+    # granting the badge: approving someone to trade is a separate decision from
+    # accepting their paperwork, and only the second one earns the badge.
+    certificate_key = (application.business_certificate_key or "").strip()
     store = get_vendor_store(db, applicant)
     if not store:
         store = Store(
@@ -2899,6 +2966,11 @@ def approve_vendor_application(
         store.vendor_user_id = applicant.id
         store.status = "active"
 
+    # Applied here, where the create and update paths have converged, so a
+    # re-approval carries it too.
+    if certificate_key:
+        submit_certificate(store, certificate_key)
+
     application.status = VendorStatus.APPROVED
     application.reviewed_at = datetime.now(UTC)
     application.rejection_reason = None
@@ -2927,6 +2999,45 @@ def approve_vendor_application(
         broadcast_catalog_store_change(store)
     _dispatch_vendor_application_approved_email(user=applicant, application=application)
     return application
+
+
+async def read_application_business_certificate(
+    db: Session, user: User, application_id: str
+) -> tuple[bytes, str]:
+    """An applicant's business certificate, for the admin reviewing them.
+
+    The point of collecting it at application time is that a reviewer can read
+    it before deciding. Without this endpoint the document would sit in storage
+    until after approval, which is exactly the wrong order.
+
+    Returns bytes rather than a URL: the document is stored privately so that
+    seeing it requires passing our own auth, and a URL would undo that the
+    moment it was forwarded.
+    """
+    require_admin(user)
+    application = db.scalar(
+        select(VendorApplication).where(VendorApplication.id == application_id)
+    )
+    if not application:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That vendor application was not found.",
+        )
+
+    key = (application.business_certificate_key or "").strip()
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This applicant did not supply a business certificate.",
+        )
+
+    # The application id, never the key.
+    logger.info(
+        "Admin %s read the business certificate on application %s",
+        user.id,
+        application.id,
+    )
+    return await fetch_private_document(key)
 
 
 def reject_vendor_application(
@@ -2971,6 +3082,24 @@ def reject_vendor_application(
     )
     db.commit()
     db.refresh(application)
+
+    # After the commit: the decision is recorded whether or not the mail server
+    # is reachable, and a bounced email must not roll back a review an admin has
+    # already made. The in-app notification above carries the same reason, so
+    # the applicant is told either way.
+    if application.user.email:
+        try:
+            send_vendor_application_rejected_email(
+                to_email=application.user.email,
+                to_name=application.user.full_name,
+                store_name=application.store_name or application.business_name,
+                reason=reason,
+            )
+        except Exception:
+            logger.exception(
+                "Could not email the rejection for application %s", application.id
+            )
+
     return application
 
 
@@ -2982,6 +3111,35 @@ def reject_vendor_application(
 # it overcharged the shop delivering two streets away and underpaid the one
 # crossing Accra, while ODOS kept the whole fee for a ride it never made.
 # --------------------------------------------------------------------------
+
+
+async def upload_vendor_business_certificate(
+    db: Session,
+    user: User,
+    certificate: UploadFile,
+) -> VendorStoreRead:
+    """Put the shop in the verification queue with its certificate attached.
+
+    Does not grant the badge -- a vendor who could verify themselves would make
+    it worthless. The document goes to private storage and only its key is kept,
+    so the certificate is never reachable from a URL.
+    """
+    require_vendor_access(user)
+    store = get_vendor_store(db, user)
+    if not store:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No managed store was found for this vendor.",
+        )
+
+    key = await save_private_document_upload(certificate, "vendors/certificates")
+    submit_certificate(store, key)
+    db.commit()
+    db.refresh(store)
+    # Deliberately not logged with the key: it is the handle to a document
+    # carrying a registered business name and number.
+    logger.info("Business certificate received for store %s", store.id)
+    return serialize_vendor_store(store)
 
 
 def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
