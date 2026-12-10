@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
+from app.core.error_reporting import init_error_reporting
 from app.core.redis_client import close_redis, get_redis
 from app.middleware.event_logging import EventLoggingMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
@@ -54,7 +55,6 @@ from app.routes import (
     vouchers,
     wishlist,
 )
-from app.core.error_reporting import init_error_reporting
 from app.services.delivery_auto_release_service import process_delivery_auto_release
 from app.services.delivery_ops_monitor_service import process_delivery_sla_alerts
 from app.services.financial_integrity_service import run_financial_integrity_check
