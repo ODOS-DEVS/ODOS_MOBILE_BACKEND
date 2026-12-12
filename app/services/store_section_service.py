@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Product, StoreSection, StoreSectionProduct
+from app.services.inventory_service import customer_visible_product_filters
 
 # Offered to a vendor staring at an empty screen, keyed loosely on the store's
 # own category. Suggestions, not a taxonomy: they are editable before saving and
@@ -129,9 +130,5 @@ def products_in_section(
         # alone would put products still awaiting admin approval, and ones the
         # vendor deactivated, onto the store page through a section — a way
         # around moderation that exists nowhere else in the catalog.
-        query = query.where(
-            Product.is_active.is_(True),
-            Product.status == "active",
-            Product.stock > 0,
-        )
+        query = query.where(customer_visible_product_filters())
     return list(db.scalars(query).all())
