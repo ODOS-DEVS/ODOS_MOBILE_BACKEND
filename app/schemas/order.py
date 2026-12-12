@@ -94,6 +94,18 @@ class OrderItemRead(BaseModel):
     selected_color: str | None
     selected_size: str | None
     created_at: datetime
+    #: Whether a shopper could still buy this product today.
+    #:
+    #: The line already carries its own snapshot -- title, image, unit price,
+    #: variant -- so an order renders correctly whatever happened to the
+    #: product afterwards. What the snapshot cannot say is whether the product
+    #: is still *reachable*, which is what decides whether its title should be
+    #: a link or read "no longer available".
+    #:
+    #: `None` means this response did not check, and must be read as "link it"
+    #: rather than "it is gone". Only `False` is a claim that the product has
+    #: become unreachable.
+    product_available: bool | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
