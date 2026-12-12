@@ -4,7 +4,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import NotificationEvent, NotificationRead, Order, User
+from app.models.vendor import VendorStatus
 from app.schemas.notification import NotificationEventRead, NotificationPageRead
+from app.services.notification_audience import VENDOR_KINDS
 from app.services.realtime_service import realtime_manager
 
 DEFAULT_NOTIFICATION_PAGE_SIZE = 25
@@ -67,11 +69,35 @@ def create_notification_event(
 
 
 def _notification_events_query(user: User):
-    return (
+    """A person's own feed.
+
+    Vendor events are filtered out unless the account is an approved vendor
+    right now. A shopper whose application is pending, rejected or suspended was
+    being shown orders to fulfil and money landing in a vendor wallet they
+    cannot reach -- and the Seller Center was simultaneously telling them their
+    vendor role was suspended.
+
+    Derived from the kind at read time rather than stored, so this is correct
+    for every event already in the table without a backfill, and stays correct
+    the moment a vendor is approved or suspended.
+    """
+    query = (
         select(NotificationEvent)
         .where(NotificationEvent.user_id == user.id)
         .order_by(NotificationEvent.created_at.desc())
     )
+
+    if not _is_approved_vendor(user):
+        query = query.where(
+            NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
+            NotificationEvent.kind.not_like("vendor_%"),
+        )
+    return query
+
+
+def _is_approved_vendor(user: User) -> bool:
+    """Approved, not merely once-approved. Suspension takes the feed away too."""
+    return getattr(user, "vendor_status", None) == VendorStatus.APPROVED
 
 
 def _count_notification_events(db: Session, user: User) -> int:
