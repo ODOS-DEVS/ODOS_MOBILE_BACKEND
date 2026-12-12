@@ -3173,6 +3173,58 @@ def fetch_vendor_delivery_settings(db: Session, user: User) -> VendorDeliverySet
     return _delivery_settings_read(store, get_delivery_config(db))
 
 
+#: Delivery tiers from slowest to fastest. A shopper paying more must get it sooner.
+_DELIVERY_TIERS = (
+    ("economy_fee", "delivery_fee_economy", "Economy"),
+    ("express_fee", "delivery_fee_express", "Express"),
+    ("same_day_fee", "delivery_fee_same_day", "Same-day"),
+)
+
+
+def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> None:
+    """Refuse rates where a faster delivery costs less than a slower one.
+
+    Priced the wrong way round, the slower tier is not a choice -- it is a worse
+    deal in both dimensions, so every shopper picks same-day and the shop has
+    quietly promised today's delivery at the economy price. The tiers are only
+    meaningful as a ladder.
+
+    The check runs against the *merged* result rather than the payload, because
+    a partial save sends one fee and means "leave the rest alone": validating
+    the payload alone would wave through a lone express_fee of 5 sitting under
+    a stored economy_fee of 19. An effective rate is the value being saved, or
+    the shop's stored override, or the platform default -- in that order, which
+    is exactly the precedence the shopper will be charged under.
+
+    Only fee edits are policed. A shop whose stored rates already violate this
+    -- saved before the rule existed -- can still toggle a tier off or change
+    its free-delivery threshold; it is only on touching a fee that the result
+    has to come out coherent.
+    """
+    if not any(field in provided for field, _column, _label in _DELIVERY_TIERS):
+        return
+
+    effective: list[tuple[str, float]] = []
+    for field, column, label in _DELIVERY_TIERS:
+        if field in provided and provided[field] is not None:
+            value = float(provided[field])
+        else:
+            stored = getattr(store, column, None)
+            value = float(stored) if stored is not None else float(getattr(config, field))
+        effective.append((label, value))
+
+    for (slower, slower_fee), (faster, faster_fee) in zip(effective, effective[1:], strict=False):
+        if faster_fee < slower_fee:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{faster} delivery can't cost less than {slower}. "
+                    f"You've priced {faster} at GH₵{faster_fee:.2f} and {slower} at "
+                    f"GH₵{slower_fee:.2f} — raise {faster} or lower {slower}."
+                ),
+            )
+
+
 def update_vendor_delivery_settings(
     db: Session,
     user: User,
@@ -3210,6 +3262,8 @@ def update_vendor_delivery_settings(
                     f"GH₵{MAX_FREE_DELIVERY_THRESHOLD:.0f} isn't an offer anyone can use."
                 ),
             )
+
+    _reject_inverted_delivery_tiers(provided, store, get_delivery_config(db))
 
     field_map = {
         "economy_fee": "delivery_fee_economy",

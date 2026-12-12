@@ -16,6 +16,7 @@ from app.services.enhanced_recommendation_service import (
     get_recommendations,
     get_trending_products,
 )
+from app.services.inventory_service import customer_visible_product_filters
 from app.services.recommendation_service import _cold_start_products
 
 
@@ -50,8 +51,7 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
                 UserBehaviorEvent.product_id == Product.id,
             )
             .where(
-                Product.status == "active",
-                Product.stock > 0,
+                customer_visible_product_filters(),
                 UserBehaviorEvent.event_type.in_(["product_view", "purchase"]),
                 UserBehaviorEvent.created_at >= datetime.now(UTC) - timedelta(days=30),
             )
@@ -151,8 +151,7 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
         )
         .join(UserBehaviorEvent, UserBehaviorEvent.product_id == Product.id)
         .where(
-            Product.status == "active",
-            Product.stock > 0,
+            customer_visible_product_filters(),
             UserBehaviorEvent.event_type.in_(["product_view", "purchase", "add_to_cart"]),
             UserBehaviorEvent.created_at >= datetime.now(UTC) - timedelta(days=7),
         )
@@ -168,8 +167,7 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
                 select(Product.id)
                 .where(
                     Product.category == category,
-                    Product.status == "active",
-                    Product.stock > 0,
+                    customer_visible_product_filters(),
                 )
                 .order_by(func.random())
                 .limit(6)
@@ -201,8 +199,12 @@ async def get_feed_section_products(
         select(Product)
         .where(
             Product.id.in_(product_ids[:limit]),
-            Product.status == "active",
-            Product.stock > 0,
+            # The shared rule, not a local copy of two thirds of it. This asked
+            # for status and stock and never whether the shop could sell, so a
+            # suspended vendor's products stayed in the home feed after leaving
+            # every other surface -- and tapping one reached a page the catalog
+            # refuses to serve.
+            customer_visible_product_filters(),
         )
     ).all()
 

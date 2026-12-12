@@ -168,9 +168,29 @@ class TestRouteGuards:
                 assert self._features(route) == {"vendors"}, route.path
 
     def test_category_management_sits_behind_the_catalog_band(self):
+        """Product categories are catalog work; service categories are not.
+
+        The rule was written when `/categories` meant one thing. Service
+        categories are managed by whoever runs the services side of the
+        business, so they sit behind the services band -- a staff member
+        granted catalog has no business renaming service categories, and the
+        reverse holds too. Both halves are asserted so neither can drift.
+        """
         for route in self._admin_routes():
+            if "/services/" in route.path:
+                continue
             if "/categories" in route.path or "/listings" in route.path:
                 assert self._features(route) == {"catalog"}, route.path
+
+    def test_service_category_management_sits_behind_the_services_band(self):
+        checked = [
+            route
+            for route in self._admin_routes()
+            if "/services/categories" in route.path
+        ]
+        assert checked, "no service-category routes found -- has the prefix moved?"
+        for route in checked:
+            assert self._features(route) == {"services"}, route.path
 
     def test_the_dispute_route_is_registered(self):
         paths = {r.path for r in app.routes}
