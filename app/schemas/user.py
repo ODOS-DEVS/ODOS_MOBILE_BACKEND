@@ -342,6 +342,10 @@ class UserRead(BaseModel):
     vendor_status: VendorStatus
     vendor_id: str | None
     vendor_rejection_reason: str | None
+    #: Why selling was stopped, when an admin left a note. Null means no
+    #: reason was recorded, not that there was none -- the copy has to say
+    #: so rather than imply an explanation is waiting.
+    vendor_suspension_reason: str | None = None
     is_active: bool
     is_verified: bool
     phone_verified: bool

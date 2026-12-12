@@ -147,6 +147,8 @@ from app.core.rate_limit import limit_login
 from app.models import User
 from app.routes.admin_list_params import AdminListParams
 from app.schemas.admin import (
+    AdminBelowFloorProductRead,
+    AdminBelowFloorReportRead,
     AdminBootstrapStatusRead,
     AdminCategoryRead,
     AdminCategoryUpsert,
@@ -233,6 +235,7 @@ from app.schemas.vendor import (
     VendorApplicationRead,
     VendorApplicationReviewPayload,
 )
+from app.services.inventory_service import products_below_their_category_floor
 from app.services.promo_analytics_service import (
     ENTITY_TYPES as PROMO_ENTITY_TYPES,
 )
@@ -1290,6 +1293,35 @@ def get_categories(
 ):
     limit, offset = list_params
     return list_admin_categories(db, current_user, limit=limit, offset=offset)
+
+
+@router.get("/categories/below-floor", response_model=AdminBelowFloorReportRead)
+def get_products_below_category_floor(
+    current_user: RequireCategoriesAdmin,
+    db: Session = Depends(get_db),
+):
+    """Which live products the configured minimum prices are hiding.
+
+    Setting a floor delists products immediately. This is what makes that
+    reversible: see the cost, then keep the number or change it. Declared
+    before `/categories/{category_id}` so the literal path is not swallowed by
+    the parameterised one.
+    """
+    rows = products_below_their_category_floor(db)
+    return AdminBelowFloorReportRead(
+        total=len(rows),
+        items=[
+            AdminBelowFloorProductRead(
+                id=product.id,
+                title=product.title,
+                price=product.price,
+                store_id=product.store_id,
+                category=category_title,
+                min_price=floor,
+            )
+            for product, category_title, floor in rows
+        ],
+    )
 
 
 @router.post("/categories", response_model=AdminCategoryRead, status_code=status.HTTP_201_CREATED)
