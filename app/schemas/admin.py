@@ -400,6 +400,8 @@ class AdminCategoryRead(BaseModel):
     image_url: str | None = None
     subcategories: list[str] | None = None
     status: str
+    #: Cheapest a product here may be and still be shown. Null means no floor.
+    min_price: int | None = None
     created_at: datetime
 
 
@@ -410,6 +412,15 @@ class AdminCategoryUpsert(BaseModel):
     image: str | None = Field(default=None, max_length=200)
     subcategories: list[str] | None = None
     status: str = Field(default="active", min_length=1, max_length=30)
+    #: Cheapest a product here may be and still reach shoppers.
+    #:
+    #: Null means no floor, and that is where every category starts. Nobody
+    #: should inherit a number somebody else guessed -- a GH₵1 sachet is a real
+    #: price in groceries and an obvious placeholder in furniture.
+    #:
+    #: Capped well below any plausible floor so a typo cannot delist a whole
+    #: category: setting 10000 instead of 100 would empty it silently.
+    min_price: int | None = Field(default=None, ge=0, le=1000)
 
     @field_validator("name", "slug", "description", "image", "status", mode="before")
     @classmethod
@@ -1294,3 +1305,25 @@ class AdminMerchandisingCampaignOptInRead(BaseModel):
     units_sold_since_approval: int | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AdminBelowFloorProductRead(BaseModel):
+    """A live product its category's minimum price is currently hiding."""
+
+    id: str
+    title: str
+    price: int
+    store_id: str | None = None
+    category: str
+    min_price: int
+
+
+class AdminBelowFloorReportRead(BaseModel):
+    """What the configured price floors are costing, in listings.
+
+    An admin who sets a floor has just hidden live listings. Without this, the
+    only way to find out which is for a vendor to notice their product gone.
+    """
+
+    total: int
+    items: list[AdminBelowFloorProductRead]

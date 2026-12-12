@@ -73,6 +73,38 @@ def customer_visible_product_filters():
         Product.store_id.in_(
             select(Store.id).where(Store.status.in_(SELLABLE_STORE_STATUSES))
         ),
+        ~_priced_below_its_category_floor(),
+    )
+
+
+def _priced_below_its_category_floor():
+    """True for a product cheaper than its category allows.
+
+    Placeholder listings at GH₵1 were reaching shoppers, dragging store cards
+    down to "From GH₵1" and producing -99% badges on products nobody ever
+    finished pricing. Hiding them is the only honest option: the price is not a
+    deal, it is an unfinished form.
+
+    Put here rather than in each surface because this is the one place that
+    decides what a shopper may see. Adding it anywhere else would start the
+    same drift ODOS-01 just finished undoing.
+
+    A category with no floor set excludes nothing, which is every category until
+    somebody chooses a number. `EXISTS` rather than a join so a product in
+    several categories is hidden if *any* of them says it is too cheap -- the
+    strictest floor wins, because the alternative is a furniture listing
+    sneaking in under the groceries floor.
+    """
+    from app.models.catalog import Category
+
+    return (
+        select(Category.id)
+        .where(
+            Category.min_price.isnot(None),
+            Category.slug == func.any(Product.category_slugs),
+            Product.price < Category.min_price,
+        )
+        .exists()
     )
 
 
@@ -301,3 +333,28 @@ def available_product_ids(db, product_ids: Iterable[str]) -> set[str]:
             )
         ).all()
     )
+
+def products_below_their_category_floor(db) -> list[tuple[Product, str, int]]:
+    """Every product a category floor is currently hiding, and which floor.
+
+    An admin who sets a floor has just hidden some number of live listings. If
+    the only way to discover which is for a vendor to notice their product has
+    vanished, the feature is a trap. This is the report that makes the decision
+    reversible: see what it costs, then keep the number or change it.
+
+    Returns the product, the category that excluded it, and that floor.
+    """
+    from app.models.catalog import Category
+
+    rows = db.execute(
+        select(Product, Category.title, Category.min_price)
+        .join(Category, Category.slug == func.any(Product.category_slugs))
+        .where(
+            Category.min_price.isnot(None),
+            Product.price < Category.min_price,
+            Product.is_active.is_(True),
+            Product.status == "active",
+        )
+        .order_by(Product.price.asc())
+    ).all()
+    return [(product, title, floor) for product, title, floor in rows]

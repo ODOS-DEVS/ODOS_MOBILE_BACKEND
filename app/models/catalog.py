@@ -28,6 +28,14 @@ class Category(Base):
     image_key: Mapped[str] = mapped_column(String(100), nullable=False)
     image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     subcategories: Mapped[list[str] | None] = mapped_column(ARRAY(String(120)), nullable=True)
+    #: Cheapest a product in this category may be and still be shown.
+    #:
+    #: Null means no floor, which is where every category starts. A GH₵1 sachet
+    #: is a real price in groceries and an obvious placeholder in furniture, so
+    #: the number belongs to whoever runs the category, not to this file.
+    #:
+    #: Integer to match product prices, which are integer columns throughout.
+    min_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     is_active: Mapped[bool] = mapped_column(
         Boolean,
