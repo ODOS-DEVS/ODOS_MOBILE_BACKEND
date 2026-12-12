@@ -179,6 +179,7 @@ class AdminUserDetailRead(AdminUserRead):
     analytics_enabled: bool = True
     phone_verified: bool = False
     vendor_rejection_reason: str | None
+    vendor_suspension_reason: str | None = None
     is_verified: bool
     last_login_at: datetime | None
     updated_at: datetime
@@ -262,11 +263,24 @@ class AdminVendorRead(BaseModel):
 
 class AdminVendorStatusUpdate(BaseModel):
     status: str = Field(min_length=1, max_length=30)
+    #: Why, in words the vendor will read. Optional: a fraud suspension has to
+    #: be instant, so this is something an admin can give, never something that
+    #: stands between them and stopping the harm.
+    reason: str | None = Field(default=None, max_length=500)
 
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
         return value.strip().lower()
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def blank_reason_is_no_reason(cls, value: str | None) -> str | None:
+        """So a whitespace-only box does not become a note saying nothing."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class AdminStoreRead(BaseModel):
