@@ -8,6 +8,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.models import VendorStatus
 from app.schemas.order import OrderStatusEventRead
 from app.schemas.payment import AdminPaymentTransactionRead
+from app.services.image_host_policy import DisallowedImageHost, validate_image_url
 
 
 class AdminDashboardStatsRead(BaseModel):
@@ -1226,6 +1227,21 @@ class AdminMerchandisingCampaignUpsert(BaseModel):
             return value
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("banner_image_url", "thumbnail_image_url", mode="after")
+    @classmethod
+    def image_must_be_ours(cls, value: str | None) -> str | None:
+        """Refuse an image hotlinked from somewhere we do not control.
+
+        The homepage was serving a campaign banner from a Brave search-proxy URL
+        wrapping a stock photo. Nothing stopped it: the column is a string and
+        the only validator stripped whitespace. See `image_host_policy` for why
+        each part of that is a problem.
+        """
+        try:
+            return validate_image_url(value)
+        except DisallowedImageHost as error:
+            raise ValueError(str(error)) from error
 
     @field_validator(
         "product_ids",
