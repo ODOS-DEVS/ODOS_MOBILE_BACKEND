@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
+from app.core.error_reporting import init_error_reporting
 from app.core.redis_client import close_redis, get_redis
 from app.middleware.event_logging import EventLoggingMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
@@ -65,6 +66,8 @@ from app.services.return_auto_approval_service import process_return_auto_approv
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
+
+init_error_reporting("api")
 
 app = FastAPI(title="ODOS Mobile Backend")
 

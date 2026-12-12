@@ -52,3 +52,30 @@ def test_only_active_shops_are_sellable():
 
 def test_the_support_shop_is_named_once():
     assert PLATFORM_STORE_SLUG == "odos-official"
+
+
+def test_order_lines_judge_availability_by_the_same_rule():
+    """An order line calls a product gone exactly when its page would 404.
+
+    The tempting implementation is "does the product row still exist", which
+    would call a suspended shop's product available and link an order line
+    straight to a dead page. Availability has to mean reachability, and
+    reachability is what the shared filter decides.
+    """
+    from app.services.inventory_service import available_product_ids
+
+    src = inspect.getsource(available_product_ids)
+    assert "customer_visible_product_filters" in src, (
+        "available_product_ids must ask the shared rule, not restate it"
+    )
+
+
+def test_order_responses_do_not_claim_availability_they_never_checked():
+    """`None` is "not checked", and only `False` says a product is gone."""
+    from app.schemas.order import OrderItemRead
+
+    field = OrderItemRead.model_fields["product_available"]
+    assert field.default is None, (
+        "defaulting to True would mark every unchecked line as live; "
+        "defaulting to False would tell shoppers their orders are full of dead products"
+    )

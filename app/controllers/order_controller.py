@@ -50,7 +50,7 @@ from app.services.email_service import (
     send_admin_delivery_problem_email,
     send_admin_return_request_email,
 )
-from app.services.inventory_service import SELLABLE_STORE_STATUSES
+from app.services.inventory_service import SELLABLE_STORE_STATUSES, available_product_ids
 from app.services.order_package_service import (
     build_packages_for_order,
     ensure_packages,
@@ -909,8 +909,25 @@ def create_order(db: Session, user: User, payload: OrderCreate) -> Order:
 
 
 
+def _mark_product_availability(db: Session, orders: list[Order]) -> None:
+    """Tell each order line whether its product is still reachable.
+
+    Set on the instance rather than stored, because it is a fact about now and
+    not about the order: a product can be delisted and relisted, and an order
+    from last month should report whichever is true when somebody opens it.
+
+    One query covers every line across every order passed in.
+    """
+    items = [item for order in orders for item in order.items]
+    if not items:
+        return
+    live = available_product_ids(db, (item.product_id for item in items))
+    for item in items:
+        item.product_available = item.product_id in live
+
+
 def list_orders(db: Session, user: User) -> list[Order]:
-    return list(
+    orders = list(
         db.scalars(
             select(Order)
             .options(
@@ -923,6 +940,8 @@ def list_orders(db: Session, user: User) -> list[Order]:
             .order_by(Order.placed_at.desc(), Order.created_at.desc())
         ).all()
     )
+    _mark_product_availability(db, orders)
+    return orders
 
 
 def get_order(db: Session, user: User, order_id: str) -> Order:
@@ -942,6 +961,7 @@ def get_order(db: Session, user: User, order_id: str) -> Order:
             detail="That order was not found.",
         )
 
+    _mark_product_availability(db, [order])
     return order
 
 
