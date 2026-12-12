@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from sqlalchemy import and_, func, select
@@ -275,3 +276,28 @@ def compute_reserved_stock_map(
 
 def available_stock(on_hand: int, reserved: int) -> int:
     return max(0, int(on_hand or 0) - int(reserved or 0))
+
+def available_product_ids(db, product_ids: Iterable[str]) -> set[str]:
+    """Which of these products a shopper could still buy right now.
+
+    Deliberately the same rule the storefront filters on rather than a looser
+    "does the row exist" check: an order line should call a product gone exactly
+    when clicking it would land on a dead page, and that is decided by
+    `customer_visible_product_filters()`. A product whose shop was suspended is
+    unreachable even though its row is perfectly intact, so existence is the
+    wrong question.
+
+    One query for the whole set, so rendering an order does not cost a query
+    per line.
+    """
+    wanted = {pid for pid in product_ids if pid}
+    if not wanted:
+        return set()
+    return set(
+        db.scalars(
+            select(Product.id).where(
+                Product.id.in_(wanted),
+                customer_visible_product_filters(),
+            )
+        ).all()
+    )
