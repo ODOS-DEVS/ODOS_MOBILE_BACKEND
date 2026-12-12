@@ -203,6 +203,18 @@ class User(Base):
         String(255),
         nullable=True,
     )
+    #: Why selling was stopped, when an admin chose to say.
+    #:
+    #: Separate from `vendor_rejection_reason`, which is cleared the moment an
+    #: application is resubmitted -- a suspension is not an application, and
+    #: reusing that column would have the note vanish on an unrelated event.
+    #:
+    #: Nullable on purpose: a fraud suspension has to be instant, so a reason is
+    #: something an admin can give, never something that stands in their way.
+    vendor_suspension_reason: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
     courier_status: Mapped[CourierStatus] = mapped_column(
         Enum(
             CourierStatus,

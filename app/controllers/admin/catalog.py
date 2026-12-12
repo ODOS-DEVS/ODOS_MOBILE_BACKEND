@@ -189,6 +189,7 @@ def _serialize_category(category: Category) -> AdminCategoryRead:
         image_url=category.image_url,
         subcategories=category.subcategories,
         status="active" if category.is_active else "disabled",
+        min_price=category.min_price,
         created_at=category.created_at,
     )
 
@@ -517,6 +518,7 @@ async def create_admin_category(
         image_key=payload.image or (taxonomy_entry["image_key"] if taxonomy_entry else _infer_image_key(payload.name)),
         image_url=await save_image_upload(image_file, folder="categories") if image_file else None,
         subcategories=_normalize_list(payload.subcategories),
+        min_price=payload.min_price,
         sort_order=(db.scalar(select(func.coalesce(func.max(Category.sort_order), 0))) or 0) + 1,
         is_active=payload.status != "disabled",
     )
@@ -559,6 +561,7 @@ async def update_admin_category(
             remove_media_file(category.image_url)
         category.image_url = await save_image_upload(image_file, folder="categories")
     category.is_active = payload.status != "disabled"
+    category.min_price = payload.min_price
     try:
         db.commit()
     except IntegrityError as exc:
