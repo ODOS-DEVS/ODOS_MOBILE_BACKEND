@@ -91,3 +91,41 @@ class TestTheReport:
         )
         if param is not None:
             assert below < param, "the literal path must be declared first"
+
+
+class TestTheControlIsActuallyReachable:
+    """A setting an admin cannot set is not a setting.
+
+    `min_price` was added to the schema and written by the controller, and the
+    routes take individual form fields rather than that schema -- so the field
+    existed everywhere except the one place an admin could reach. The read side
+    reported it faithfully and the write side had no way to change it.
+    """
+
+    def test_both_category_routes_accept_a_floor(self):
+        from fastapi.openapi.utils import get_openapi
+
+        from app.main import app
+
+        spec = get_openapi(title="t", version="1", routes=app.routes)
+        for path, method in [
+            ("/api/admin/categories", "post"),
+            ("/api/admin/categories/{category_id}", "patch"),
+        ]:
+            operation = spec["paths"][path][method]
+            body = operation["requestBody"]["content"]
+            fields: list[str] = []
+            for media in body.values():
+                ref = media.get("schema", {}).get("$ref", "")
+                if ref:
+                    name = ref.rsplit("/", 1)[-1]
+                    fields = list(spec["components"]["schemas"][name].get("properties", {}))
+                else:
+                    fields = list(media.get("schema", {}).get("properties", {}))
+            assert "min_price" in fields, f"{method.upper()} {path} cannot set a floor"
+
+    def test_the_read_side_reports_it_too(self):
+        """Otherwise an admin sets a number and the form forgets it on reload."""
+        from app.schemas.admin import AdminCategoryRead
+
+        assert "min_price" in AdminCategoryRead.model_fields
