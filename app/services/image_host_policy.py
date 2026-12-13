@@ -71,8 +71,8 @@ def validate_image_url(value: str | None) -> str | None:
         return url
 
     raise DisallowedImageHost(
-        f"Images have to be hosted on ODOS, not on {host}. "
-        "Upload the image instead of pasting a link to one -- a link to "
-        "somebody else's copy can stop working at any time, and if it came "
-        "from a stock photo site we have no licence to use it."
+        f"This image is hosted on {host}, not on ODOS. Clear the image link "
+        "box and upload the picture instead. A link to somebody else's copy "
+        "can stop working at any time, and if it came from a stock photo site "
+        "we have no licence to use it."
     )
