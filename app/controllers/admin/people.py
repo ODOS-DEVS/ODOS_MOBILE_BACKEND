@@ -516,10 +516,17 @@ def update_admin_vendor_status(
     before_status = vendor.vendor_status.value
     if payload.status == "suspended":
         vendor.vendor_status = VendorStatus.SUSPENDED
+        # Kept only when one was given. Overwriting a previous note with None on
+        # a re-suspension would silently erase the explanation the vendor can
+        # see, which is the opposite of the point.
+        if payload.reason:
+            vendor.vendor_suspension_reason = payload.reason
         for store in db.scalars(select(Store).where(Store.vendor_user_id == vendor.id)).all():
             store.status = "suspended"
             store.is_active = False
     else:
+        # Reinstated, so the old reason no longer describes anything true.
+        vendor.vendor_suspension_reason = None
         vendor.vendor_status = VendorStatus.APPROVED
         if vendor.role != UserRole.ADMIN:
             vendor.role = UserRole.VENDOR
