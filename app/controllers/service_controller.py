@@ -41,6 +41,7 @@ from app.services.service_booking_service import (
     BookingError,
     BookingRequest,
     SlotTakenError,
+    commit_or_slot_taken,
     create_booking_safely,
     record_status_change,
 )
@@ -360,7 +361,16 @@ def transition_booking(
     if booking.status == "completed" and booking.work_completed_at is None:
         start_hold(booking)
 
-    db.commit()
+    # Accepting a request for a time already confirmed collides with
+    # `ix_bookings_no_overlap`, exactly as a second insert would. The
+    # constraint is doing its job -- the slot is never double-booked -- but
+    # without this the provider was shown "Something went wrong on our end"
+    # and had no way to learn that the time had simply gone.
+    try:
+        commit_or_slot_taken(db)
+    except SlotTakenError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     db.refresh(booking)
 
     # Announced after the commit, for the same reason as above: the state
