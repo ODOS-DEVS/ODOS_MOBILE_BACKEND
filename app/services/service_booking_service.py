@@ -261,6 +261,40 @@ def create_booking(
     return booking
 
 
+#: The exclusion constraint that holds a slot once a booking is real.
+#:
+#: It covers `pending_payment`, `confirmed` and `in_progress` only -- an
+#: unaccepted request deliberately does not reserve anything, so two customers
+#: may both ask for the same time and the provider chooses between them.
+SLOT_OVERLAP_CONSTRAINT = "ix_bookings_no_overlap"
+
+SLOT_TAKEN_MESSAGE = "That time is already booked. Please choose another slot."
+
+
+def _is_slot_collision(exc: IntegrityError) -> bool:
+    return SLOT_OVERLAP_CONSTRAINT in str(exc.orig)
+
+
+def commit_or_slot_taken(db: Session) -> None:
+    """Commit, turning a lost-slot collision into something a client can say.
+
+    Any write that can move a booking into a slot-holding status needs this,
+    not just the insert. Accepting a second request for a time already
+    confirmed collides on exactly the same constraint, and without this the
+    provider is shown "Something went wrong on our end" for a situation the
+    system understands perfectly well -- so they retry, and are told the same
+    thing again.
+    """
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_slot_collision(exc):
+            raise SlotTakenError(SLOT_TAKEN_MESSAGE) from exc
+        raise
+
+
 def create_booking_safely(
     db: Session,
     service: Service,
@@ -280,10 +314,8 @@ def create_booking_safely(
         return create_booking(db, service, request, now=now)
     except IntegrityError as exc:
         db.rollback()
-        if "ix_bookings_no_overlap" in str(exc.orig):
-            raise SlotTakenError(
-                "Someone just booked that time. Please choose another slot."
-            ) from exc
+        if _is_slot_collision(exc):
+            raise SlotTakenError(SLOT_TAKEN_MESSAGE) from exc
         raise
 
 
