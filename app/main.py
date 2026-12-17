@@ -17,6 +17,7 @@ from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
 from app.routes import (
     account,
     admin,
+    admin_homepage,
     admin_invitations_public,
     admin_rbac,
     admin_services,
@@ -361,6 +362,7 @@ app.include_router(services.bookings_router, prefix="/api")
 app.include_router(services.vendor_router, prefix="/api")
 app.include_router(services.quotations_router, prefix="/api")
 app.include_router(admin_services.router, prefix="/api")
+app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")
 # Unauthenticated, token-gated: the account does not exist yet.
 app.include_router(admin_invitations_public.router, prefix="/api")

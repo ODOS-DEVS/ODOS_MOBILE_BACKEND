@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 CACHE_PREFIX = "odos:cache:"
 
 TTL_CATEGORIES = 900
+# Shorter than the catalogue it orders, on purpose. A layout changes rarely,
+# so holding it costs nothing -- but an administrator publishes one and
+# immediately goes to look, and fifteen minutes of a stale arrangement at a
+# CDN reads as "publishing is broken" and gets published again. Redis is
+# dropped on publish; this is the ceiling for everything downstream of it.
+TTL_HOMEPAGE_LAYOUT = 60
 TTL_MARKETS = 900
 TTL_STORES_LIST = 120
 TTL_PRODUCTS_LIST = 60
