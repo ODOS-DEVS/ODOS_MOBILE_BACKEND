@@ -138,7 +138,10 @@ class TestTheContractWithTheStorefront:
 
         from app.routes import catalog
 
-        src = inspect.getsource(catalog.get_homepage_layout)
+        # The fallback lives in the loader the cached route calls, so that is
+        # where it is asserted -- the behaviour is what matters, not which
+        # function holds it.
+        src = inspect.getsource(catalog._effective_layout)
         assert "if layout is None" in src
         assert "is_default=True" in src
         assert "default_sections()" in src
@@ -229,3 +232,22 @@ class TestThePermissionBand:
 
         assert "publish_draft" in inspect.getsource(admin_homepage.post_layout_publish)
         assert "publish_draft" not in inspect.getsource(admin_homepage.put_layout_draft)
+
+
+class TestTheLayoutIsCachedLikeTheRestOfTheCatalogue:
+    def test_the_public_read_goes_through_the_cache(self):
+        """Without this, `invalidate_homepage_layout` clears nothing and the
+        publish path carries a call that does nothing."""
+        import inspect
+
+        from app.routes import catalog
+
+        src = inspect.getsource(catalog.get_homepage_layout)
+        assert "cached_item" in src
+        assert "HOMEPAGE_LAYOUT_CACHE_KEY" in src
+
+    def test_the_cache_key_is_the_one_publishing_drops(self):
+        from app.routes import catalog
+        from app.services import homepage_layout_service as service
+
+        assert catalog.HOMEPAGE_LAYOUT_CACHE_KEY == service.CACHE_KEY
