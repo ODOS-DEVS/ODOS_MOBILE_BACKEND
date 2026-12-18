@@ -9,7 +9,7 @@ import uuid
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.booking_payment_controller import (
@@ -19,6 +19,7 @@ from app.controllers.booking_payment_controller import (
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
+    add_service_images,
     assign_booking_member,
     confirm_booking_work,
     create_customer_booking,
@@ -30,6 +31,7 @@ from app.controllers.service_controller import (
     create_team_member,
     decline_customer_quotation,
     delete_service_addon,
+    delete_service_image,
     delete_service_package,
     enable_provider_services,
     get_booking,
@@ -47,6 +49,7 @@ from app.controllers.service_controller import (
     list_provider_team,
     list_public_team,
     list_service_addons,
+    list_service_images,
     list_service_packages,
     provider_services_state,
     quote_service,
@@ -86,6 +89,7 @@ from app.schemas.service import (
     ServiceAddonWrite,
     ServiceCategoryRead,
     ServiceDetailRead,
+    ServiceImageRead,
     ServicePackageRead,
     ServicePackageWrite,
     ServiceReviewRead,
@@ -412,6 +416,54 @@ def get_availability(
 ):
     """The service's current weekly pattern, so an editor can load before it replaces."""
     return list_availability_rules(db, service_id, current_user)
+
+
+# --- Photographs of the work ---------------------------------------------
+#
+# The storefront card has had a 4:3 image slot since the marketplace was
+# built, and nothing could fill it. For a trade, seeing the work is the
+# decision -- a description is a poor substitute, and far harder to write
+# than a photograph is to take.
+
+@vendor_router.get("/{service_id}/images", response_model=list[ServiceImageRead])
+def get_service_images(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_service_images(db, service_id, current_user)
+
+
+@vendor_router.post(
+    "/{service_id}/images",
+    response_model=list[ServiceImageRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_service_images(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    images: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+):
+    """Add photographs to a listing.
+
+    Appends, so adding one photo of this week's job does not drop the rest.
+    Uploads run concurrently -- phone originals are large, and doing them in
+    series is what put the product form over a proxy's idle timeout.
+    """
+    return await add_service_images(db, service_id, images, current_user)
+
+
+@vendor_router.delete(
+    "/{service_id}/images/{image_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_image(
+    service_id: str,
+    image_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    delete_service_image(db, service_id, image_id, current_user)
 
 
 # --- Packages and add-ons -------------------------------------------------

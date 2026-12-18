@@ -35,10 +35,12 @@ from app.models.service import (
     ServiceAvailabilityException,
     ServiceAvailabilityRule,
     ServiceCategory,
+    ServiceImage,
     ServicePackage,
     ServiceQuotation,
     ServiceReview,
 )
+from app.services.media_service import remove_media_file, save_image_uploads
 from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
@@ -826,6 +828,83 @@ def delete_service_addon(db: Session, service_id: str, addon_id: str, user: User
         return
 
     db.delete(addon)
+    db.commit()
+
+
+# --------------------------------------------------------------------------
+# Photographs of the work
+# --------------------------------------------------------------------------
+#
+# `ServiceImage` has existed, with a read schema and a `4:3` slot on the
+# storefront card waiting for it, since the services marketplace was built.
+# Nothing ever created one -- there was no upload route and no service
+# function -- so every listing in the catalogue rendered as a coloured
+# initials block. For a trade, seeing the work *is* the decision.
+
+#: Enough for a portfolio, few enough to keep one request inside a proxy's
+#: idle timeout. The uploads run concurrently; see `save_image_uploads`.
+MAX_SERVICE_IMAGES = 10
+
+
+async def add_service_images(
+    db: Session, service_id: str, uploads, user: User
+) -> list[ServiceImage]:
+    """Append photographs to a listing.
+
+    Appends rather than replaces: a provider adding one photo of this week's
+    job should not lose the other nine. Replacing is what the delete route is
+    for.
+    """
+    service = _owned_service(db, service_id, user)
+
+    existing = len(service.images or [])
+    room = MAX_SERVICE_IMAGES - existing
+    if room <= 0:
+        raise _bad_request(
+            f"A listing can show {MAX_SERVICE_IMAGES} photos. Remove one to add another."
+        )
+
+    urls = await save_image_uploads(list(uploads)[:room], folder="services/listings")
+    if not urls:
+        raise _bad_request("No photo was received.")
+
+    start = max((image.sort_order for image in service.images or []), default=-1) + 1
+    created: list[ServiceImage] = []
+    for offset, url in enumerate(urls):
+        image = ServiceImage(
+            service_id=service.id,
+            image_url=url,
+            sort_order=start + offset,
+        )
+        db.add(image)
+        created.append(image)
+
+    db.commit()
+    for image in created:
+        db.refresh(image)
+    return created
+
+
+def list_service_images(db: Session, service_id: str, user: User) -> list[ServiceImage]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.images or [], key=lambda i: (i.sort_order, str(i.id)))
+
+
+def delete_service_image(db: Session, service_id: str, image_id: str, user: User) -> None:
+    """Remove a photo, and the file behind it.
+
+    Unlike a package, an image is not referenced by any booking, so there is
+    nothing to keep readable -- and leaving the file on the host after the row
+    is gone is how storage bills grow without anyone noticing.
+    """
+    service = _owned_service(db, service_id, user)
+    image = next((i for i in (service.images or []) if str(i.id) == str(image_id)), None)
+    if image is None:
+        raise _not_found("Photo not found.")
+
+    if image.image_url:
+        remove_media_file(image.image_url)
+    db.delete(image)
     db.commit()
 
 
