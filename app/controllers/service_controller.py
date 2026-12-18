@@ -28,11 +28,14 @@ from app.models import User
 from app.models.catalog import Store
 from app.models.service import (
     Booking,
+    BookingAddon,
     ProviderTeamMember,
     Service,
+    ServiceAddon,
     ServiceAvailabilityException,
     ServiceAvailabilityRule,
     ServiceCategory,
+    ServicePackage,
     ServiceQuotation,
     ServiceReview,
 )
@@ -639,6 +642,177 @@ def set_service_status(
     db.commit()
     db.refresh(service)
     return service
+
+
+# --------------------------------------------------------------------------
+# Packages and add-ons
+# --------------------------------------------------------------------------
+#
+# The pricing engine has always understood both -- `_package_for` and
+# `_price_addons` in service_pricing.py price them, and `ServicePackageRead`
+# has always returned them. Nothing could create one. A provider whose trade
+# is sold as a menu, which in this market is most of them, had a single
+# `base_price` and no way to say what it bought.
+
+
+def _unique_child_slug(existing: list, title: str) -> str:
+    """A slug unique within one service, not globally.
+
+    Two different providers may both offer "Wash and blow-dry", and should:
+    these rows are scoped to a service, so only collisions inside it matter.
+    """
+    base = _slugify(title)
+    taken = {row.slug for row in existing}
+    if base not in taken:
+        return base
+    for n in range(2, 100):
+        candidate = f"{base}-{n}"
+        if candidate not in taken:
+            return candidate
+    return f"{base}-{secrets.token_hex(3)}"
+
+
+def list_service_packages(db: Session, service_id: str, user: User) -> list[ServicePackage]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.packages, key=lambda p: (p.sort_order, p.title))
+
+
+def create_service_package(
+    db: Session, service_id: str, payload, user: User
+) -> ServicePackage:
+    service = _owned_service(db, service_id, user)
+    package = ServicePackage(
+        service_id=service.id,
+        slug=_unique_child_slug(service.packages, payload.title),
+        title=payload.title.strip(),
+        description=(payload.description or "").strip() or None,
+        price=payload.price,
+        duration_minutes=payload.duration_minutes,
+        inclusions=payload.inclusions or [],
+        min_quantity=payload.min_quantity,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    db.add(package)
+    db.commit()
+    db.refresh(package)
+    return package
+
+
+def update_service_package(
+    db: Session, service_id: str, package_id: str, payload, user: User
+) -> ServicePackage:
+    service = _owned_service(db, service_id, user)
+    package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
+    if package is None:
+        raise _not_found("Package not found.")
+
+    package.title = payload.title.strip()
+    package.description = (payload.description or "").strip() or None
+    package.price = payload.price
+    package.duration_minutes = payload.duration_minutes
+    package.inclusions = payload.inclusions or []
+    package.min_quantity = payload.min_quantity
+    package.is_active = payload.is_active
+    package.sort_order = payload.sort_order
+    db.commit()
+    db.refresh(package)
+    return package
+
+
+def delete_service_package(
+    db: Session, service_id: str, package_id: str, user: User
+) -> None:
+    """Remove a package, unless a booking already refers to it.
+
+    A package named on a past booking is part of that record. Deleting it
+    would leave the booking describing work nobody can look up, so a package
+    in use is deactivated instead -- it stops being offered and stays
+    readable.
+    """
+    service = _owned_service(db, service_id, user)
+    package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
+    if package is None:
+        raise _not_found("Package not found.")
+
+    in_use = db.scalar(
+        select(func.count())
+        .select_from(Booking)
+        .where(Booking.package_id == package.id)
+    )
+    if in_use:
+        package.is_active = False
+        db.commit()
+        return
+
+    db.delete(package)
+    db.commit()
+
+
+def list_service_addons(db: Session, service_id: str, user: User) -> list[ServiceAddon]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.addons, key=lambda a: (a.sort_order, a.title))
+
+
+def create_service_addon(db: Session, service_id: str, payload, user: User) -> ServiceAddon:
+    service = _owned_service(db, service_id, user)
+    addon = ServiceAddon(
+        service_id=service.id,
+        slug=_unique_child_slug(service.addons, payload.title),
+        title=payload.title.strip(),
+        description=(payload.description or "").strip() or None,
+        price=payload.price,
+        duration_minutes=payload.duration_minutes,
+        max_quantity=payload.max_quantity,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    db.add(addon)
+    db.commit()
+    db.refresh(addon)
+    return addon
+
+
+def update_service_addon(
+    db: Session, service_id: str, addon_id: str, payload, user: User
+) -> ServiceAddon:
+    service = _owned_service(db, service_id, user)
+    addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
+    if addon is None:
+        raise _not_found("Extra not found.")
+
+    addon.title = payload.title.strip()
+    addon.description = (payload.description or "").strip() or None
+    addon.price = payload.price
+    addon.duration_minutes = payload.duration_minutes
+    addon.max_quantity = payload.max_quantity
+    addon.is_active = payload.is_active
+    addon.sort_order = addon.sort_order if payload.sort_order is None else payload.sort_order
+    db.commit()
+    db.refresh(addon)
+    return addon
+
+
+def delete_service_addon(db: Session, service_id: str, addon_id: str, user: User) -> None:
+    """Deactivated rather than deleted when a booking names it, for the same
+    reason as a package: the booking's own record must stay readable."""
+    service = _owned_service(db, service_id, user)
+    addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
+    if addon is None:
+        raise _not_found("Extra not found.")
+
+    in_use = db.scalar(
+        select(func.count())
+        .select_from(BookingAddon)
+        .where(BookingAddon.addon_id == addon.id)
+    )
+    if in_use:
+        addon.is_active = False
+        db.commit()
+        return
+
+    db.delete(addon)
+    db.commit()
 
 
 def list_provider_bookings(

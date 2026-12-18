@@ -73,6 +73,7 @@ class ServicePackageRead(BaseModel):
     price: float
     duration_minutes: int | None = None
     inclusions: list[str] | None = None
+    min_quantity: int = 1
     sort_order: int = 0
 
 
@@ -87,6 +88,45 @@ class ServiceAddonRead(BaseModel):
     duration_minutes: int = 0
     max_quantity: int = 1
     sort_order: int = 0
+
+
+class ServicePackageWrite(BaseModel):
+    """One line on a provider's menu.
+
+    For most Ghanaian trades the packages *are* the pricing: a braider has a
+    menu, not a rate. `inclusions` is what the customer actually reads --
+    "hair included", "wash before braiding" -- and is the difference between
+    a price and an offer.
+    """
+
+    title: str = Field(min_length=2, max_length=140)
+    description: str | None = Field(default=None, max_length=1000)
+    price: float = Field(ge=0)
+    #: Stored in minutes, written by the UI as "half a day". Optional: plenty
+    #: of work has no predictable length.
+    duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 14)
+    #: What the customer gets, one line each.
+    inclusions: list[str] = Field(default_factory=list, max_length=20)
+    #: Smallest order: fifty plates, ten shirts.
+    min_quantity: int = Field(default=1, ge=1, le=10_000)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=999)
+
+
+class ServiceAddonWrite(BaseModel):
+    """An extra a customer can add to a booking.
+
+    Separate from a package because it is chosen *alongside* one, may be
+    taken more than once, and adds its own time to the job.
+    """
+
+    title: str = Field(min_length=2, max_length=140)
+    description: str | None = Field(default=None, max_length=1000)
+    price: float = Field(ge=0)
+    duration_minutes: int = Field(default=0, ge=0, le=60 * 24)
+    max_quantity: int = Field(default=1, ge=1, le=100)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=999)
 
 
 class ServiceImageRead(BaseModel):
