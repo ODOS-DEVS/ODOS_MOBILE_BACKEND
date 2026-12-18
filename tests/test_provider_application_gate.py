@@ -289,7 +289,7 @@ def test_approving_verifies_and_clears_any_old_reason():
         provider_rejection_reason="Portfolio photos were unclear.",
         provider_applied_at=datetime.now(UTC),
     )
-    decide_provider_application(FakeDb(store), store.id, approved=True, reason=None)
+    decide_provider_application(FakeDb(store), store.id, decision="approve", reason=None)
 
     assert store.provider_verification == "verified"
     assert store.provider_rejection_reason is None
@@ -300,7 +300,7 @@ def test_refusing_returns_them_to_unverified_with_the_reason():
     apply again, and a dead end would make that look like an appeal."""
     store = make_store(provider_verification="pending", provider_applied_at=datetime.now(UTC))
     decide_provider_application(
-        FakeDb(store), store.id, approved=False, reason="  Portfolio photos were unclear.  "
+        FakeDb(store), store.id, decision="reject", reason="  Portfolio photos were unclear.  "
     )
 
     assert store.provider_verification == "unverified"
@@ -309,7 +309,7 @@ def test_refusing_returns_them_to_unverified_with_the_reason():
 
 def test_a_refused_provider_can_apply_again_and_is_pending_once_more():
     store = make_store(offerings=["products", "services"], provider_verification="pending")
-    decide_provider_application(FakeDb(store), store.id, approved=False, reason="Unclear photos.")
+    decide_provider_application(FakeDb(store), store.id, decision="reject", reason="Unclear photos.")
     submit_provider_application(FakeDb(store), application(), user_for(store))
 
     assert store.provider_verification == "pending"
@@ -318,7 +318,7 @@ def test_a_refused_provider_can_apply_again_and_is_pending_once_more():
 
 def test_deciding_on_a_store_that_is_not_there():
     with pytest.raises(HTTPException) as caught:
-        decide_provider_application(FakeDb(None), "store_missing", approved=True, reason=None)
+        decide_provider_application(FakeDb(None), "store_missing", decision="approve", reason=None)
     assert caught.value.status_code == 404
 
 
@@ -349,6 +349,16 @@ def test_state_for_someone_without_a_store():
         "applied_at": None,
         "can_submit_listings": False,
         "rejection_reason": None,
+        "changes_requested": None,
+        "reviewed_at": None,
+        "headline": None,
+        "bio": None,
+        "years_experience": None,
+        "category_ids": [],
+        "service_areas": [],
+        "location_modes": [],
+        "credentials": [],
+        "portfolio_urls": [],
     }
 
 

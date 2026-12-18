@@ -24,16 +24,20 @@ from app.models import User
 from app.models.catalog import Store
 from app.models.service import (
     Booking,
+    BookingDispute,
     Service,
     ServiceCategory,
     ServiceQuotation,
     ServiceReview,
 )
+from app.schemas.service import PROVIDER_VERIFICATIONS
 from app.services.service_booking_service import record_status_change
 from app.services.service_booking_state import BookingTransitionError
+from app.services.service_disputes import open_dispute_for, settle
 from app.services.service_escrow import RELEASE_ADMIN, confirm_and_release
 from app.services.service_notifications import (
     notify_booking_cancelled,
+    notify_dispute_resolved,
     notify_funds_released,
 )
 
@@ -187,14 +191,20 @@ def set_service_admin_status(
 def set_provider_verification(
     db: Session, store_id: str, verification: str
 ) -> Store:
-    allowed = {"unverified", "pending", "verified"}
-    if verification not in allowed:
-        raise _bad_request(f"Verification must be one of {', '.join(sorted(allowed))}.")
+    if verification not in PROVIDER_VERIFICATIONS:
+        raise _bad_request(
+            f"Verification must be one of {', '.join(sorted(PROVIDER_VERIFICATIONS))}."
+        )
 
     store = db.get(Store, store_id)
     if store is None:
         raise _not_found("Store not found.")
     store.provider_verification = verification
+    # This endpoint sets the flag without a message, so clear any stale one
+    # rather than leaving a vendor reading a refusal they have been moved past.
+    if verification in {"verified", "pending"}:
+        store.provider_rejection_reason = None
+        store.provider_changes_requested = None
     db.commit()
     db.refresh(store)
     return store
@@ -222,27 +232,52 @@ def list_provider_applications(
 
 
 def decide_provider_application(
-    db: Session, store_id: str, *, approved: bool, reason: str | None
+    db: Session, store_id: str, *, decision: str, reason: str | None
 ) -> Store:
-    """Approve a provider, or turn them down with something they can act on.
+    """Approve a provider, refuse them, or ask for one more thing.
 
-    A refusal sets `unverified`, not a separate rejected state: the vendor's
-    next move is to fix what was wrong and apply again, and a terminal status
-    would make that look like an appeal. The reason is kept so the services
-    page can show it, and is cleared on approval so a verified provider is
-    never carrying an old complaint.
+    Three outcomes, because two were not enough. Most applications that are
+    not ready are not bad -- the certificate is a photograph of a photograph,
+    the portfolio is three stock images -- and refusing those is both wrong
+    and expensive: the vendor reads a verdict, loses their standing while they
+    retake one picture, and either argues or gives up.
+
+    - `approve` sets `verified` and clears both messages, so a verified
+      provider is never carrying an old complaint.
+    - `reject` sets `unverified` rather than a terminal rejected state: the
+      vendor's next move is to fix what was wrong and apply again, and a
+      terminal status would make that look like an appeal.
+    - `request_changes` leaves the application open at `changes_requested`
+      and says what is missing. Resubmitting returns it to `pending`.
+
+    Each path writes exactly one of the two message columns and clears the
+    other, so a vendor is never shown a refusal and a request at once.
     """
 
     store = db.get(Store, store_id)
     if store is None:
         raise _not_found("Store not found.")
 
-    if approved:
+    note = (reason or "").strip() or None
+
+    if decision == "approve":
         store.provider_verification = "verified"
         store.provider_rejection_reason = None
-    else:
+        store.provider_changes_requested = None
+    elif decision == "reject":
         store.provider_verification = "unverified"
-        store.provider_rejection_reason = (reason or "").strip() or None
+        store.provider_rejection_reason = note
+        store.provider_changes_requested = None
+    elif decision == "request_changes":
+        # Deliberately not a refusal: the application stays open and the
+        # vendor keeps whatever standing they had while they answer.
+        store.provider_verification = "changes_requested"
+        store.provider_changes_requested = note
+        store.provider_rejection_reason = None
+    else:
+        raise _bad_request(f"Unknown decision “{decision}”.")
+
+    store.provider_reviewed_at = datetime.now(UTC)
 
     db.commit()
     db.refresh(store)
@@ -292,6 +327,140 @@ def list_bookings_for_admin(
     if store_id:
         stmt = stmt.where(Booking.store_id == store_id)
     return list(db.scalars(stmt))
+
+
+# --------------------------------------------------------------------------
+# The dispute desk
+#
+# An administrator settling a dispute is deciding where real money goes. These
+# two functions exist so they can do that from one screen: the argument, the
+# evidence, and the booking it is about, rather than four tabs and a guess.
+# --------------------------------------------------------------------------
+
+def _dispute_workspace_row(dispute: BookingDispute) -> dict:
+    """Flatten a case and its booking into what the desk renders.
+
+    Assembled here rather than in the schema because the amount still held is
+    the figure a resolution actually moves, and it is derived from the escrow
+    state rather than stored -- the client must not be left to work it out.
+    """
+
+    booking = dispute.booking
+    service = booking.service if booking is not None else None
+    store = booking.store if booking is not None else None
+    customer = booking.customer if booking is not None else None
+
+    held = 0.0
+    if booking is not None and booking.earnings_released_at is None:
+        held = round(booking.amount_paid or 0.0, 2)
+
+    return {
+        "id": dispute.id,
+        "reference": dispute.reference,
+        "booking_id": dispute.booking_id,
+        "raised_by_role": dispute.raised_by_role,
+        "reason_code": dispute.reason_code,
+        "description": dispute.description,
+        "desired_outcome": dispute.desired_outcome,
+        "respondent_statement": dispute.respondent_statement,
+        "respondent_responded_at": dispute.respondent_responded_at,
+        "status": dispute.status,
+        "resolution": dispute.resolution,
+        "resolution_note": dispute.resolution_note,
+        "resolved_at": dispute.resolved_at,
+        "created_at": dispute.created_at,
+        "evidence": list(dispute.evidence or []),
+        "booking_number": booking.booking_number if booking else None,
+        "booking_status": booking.status if booking else None,
+        "service_title": service.title if service else None,
+        "store_id": store.id if store else None,
+        "store_name": store.title if store else None,
+        "customer_name": getattr(customer, "full_name", None) if customer else None,
+        "provider_name": store.title if store else None,
+        "currency": booking.currency if booking else "GHS",
+        "total_amount": round(booking.total_amount or 0.0, 2) if booking else 0.0,
+        "amount_paid": round(booking.amount_paid or 0.0, 2) if booking else 0.0,
+        "amount_held": held,
+        "scheduled_start_at": booking.scheduled_start_at if booking else None,
+        "work_completed_at": booking.work_completed_at if booking else None,
+        "earnings_released_at": booking.earnings_released_at if booking else None,
+    }
+
+
+_DISPUTE_DESK_LOAD = (
+    selectinload(BookingDispute.evidence),
+    selectinload(BookingDispute.booking).selectinload(Booking.service),
+    selectinload(BookingDispute.booking).selectinload(Booking.store),
+    selectinload(BookingDispute.booking).selectinload(Booking.customer),
+)
+
+
+def list_disputes_for_admin(
+    db: Session,
+    *,
+    status_filter: str | None = "open",
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict]:
+    """The dispute queue.
+
+    Open cases first and oldest first within that, because a queue people are
+    waiting in should be worked in the order they joined it -- and because
+    every day an open dispute sits is a day a provider's money is held and a
+    customer has no answer.
+    """
+
+    stmt = (
+        select(BookingDispute)
+        .options(*_DISPUTE_DESK_LOAD)
+        .order_by(BookingDispute.created_at.asc())
+        .limit(min(limit, 200))
+        .offset(max(offset, 0))
+    )
+    if status_filter:
+        stmt = stmt.where(BookingDispute.status == status_filter)
+
+    return [_dispute_workspace_row(dispute) for dispute in db.scalars(stmt)]
+
+
+def get_dispute_for_admin(db: Session, dispute_id: uuid.UUID) -> dict:
+    """One case, with everything needed to decide it."""
+
+    dispute = db.scalar(
+        select(BookingDispute)
+        .where(BookingDispute.id == dispute_id)
+        .options(*_DISPUTE_DESK_LOAD)
+    )
+    if dispute is None:
+        raise _not_found("Dispute not found.")
+    return _dispute_workspace_row(dispute)
+
+
+def add_admin_dispute_note(
+    db: Session, dispute_id: uuid.UUID, *, note: str, admin_user: User
+) -> dict:
+    """Record something support learned off-platform — a call, an email.
+
+    Appended to the resolution note rather than given its own table: these are
+    read as one running account of what the desk did, and a second timeline to
+    cross-reference is how the useful detail gets missed.
+    """
+
+    body = (note or "").strip()
+    if not body:
+        raise _bad_request("Write the note before saving it.")
+
+    dispute = db.get(BookingDispute, dispute_id)
+    if dispute is None:
+        raise _not_found("Dispute not found.")
+
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
+    entry = f"[{stamp}] {body}"
+    dispute.resolution_note = (
+        f"{dispute.resolution_note}\n{entry}" if dispute.resolution_note else entry
+    )
+    db.commit()
+    return get_dispute_for_admin(db, dispute_id)
 
 
 def resolve_dispute(
@@ -346,6 +515,20 @@ def resolve_dispute(
     if outcome == "completed":
         released = confirm_and_release(db, booking, reason=RELEASE_ADMIN)
 
+    # Record the outcome on the case itself, so the dispute desk shows how it
+    # was settled and why rather than only that the booking moved. Bookings
+    # disputed before the case record existed have nothing to settle here,
+    # which is why this is conditional rather than required.
+    dispute = open_dispute_for(db, booking.id)
+    if dispute is not None:
+        settle(
+            db,
+            dispute,
+            resolution=outcome,
+            note=note.strip(),
+            resolved_by_user_id=admin_user.id,
+        )
+
     db.commit()
     db.refresh(booking)
 
@@ -354,6 +537,12 @@ def resolve_dispute(
         db.commit()
     elif outcome == "cancelled":
         notify_booking_cancelled(db, booking, by_role="admin")
+        db.commit()
+
+    if dispute is not None:
+        notify_dispute_resolved(
+            db, booking, reference=dispute.reference, resolution=outcome
+        )
         db.commit()
 
     return booking

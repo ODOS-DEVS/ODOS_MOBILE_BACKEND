@@ -29,6 +29,8 @@ from app.models.catalog import Store
 from app.models.service import (
     Booking,
     BookingAddon,
+    BookingDispute,
+    BookingDisputeEvidence,
     ProviderTeamMember,
     Service,
     ServiceAddon,
@@ -38,9 +40,14 @@ from app.models.service import (
     ServiceImage,
     ServicePackage,
     ServiceQuotation,
+    ServiceQuotationAttachment,
     ServiceReview,
 )
-from app.services.media_service import remove_media_file, save_image_uploads
+from app.services.media_service import (
+    remove_media_file,
+    save_chat_attachment_upload,
+    save_image_uploads,
+)
 from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
@@ -51,6 +58,14 @@ from app.services.service_booking_service import (
     record_status_change,
 )
 from app.services.service_booking_state import BookingTransitionError
+from app.services.service_disputes import (
+    DisputeError,
+    attach_evidence,
+    open_dispute_for,
+    raise_dispute,
+    respond,
+    withdraw,
+)
 from app.services.service_escrow import (
     EscrowError,
     confirm_and_release,
@@ -62,6 +77,8 @@ from app.services.service_notifications import (
     notify_booking_cancelled,
     notify_booking_declined,
     notify_booking_requested,
+    notify_dispute_raised,
+    notify_dispute_response,
     notify_funds_released,
     notify_work_completed,
 )
@@ -459,6 +476,16 @@ def _provider_state(store: Store | None) -> dict:
             "applied_at": None,
             "can_submit_listings": False,
             "rejection_reason": None,
+            "changes_requested": None,
+            "reviewed_at": None,
+            "headline": None,
+            "bio": None,
+            "years_experience": None,
+            "category_ids": [],
+            "service_areas": [],
+            "location_modes": [],
+            "credentials": [],
+            "portfolio_urls": [],
         }
 
     verification = store.provider_verification or "unverified"
@@ -472,6 +499,21 @@ def _provider_state(store: Store | None) -> dict:
         # the public is not, until a person has checked who this is.
         "can_submit_listings": verification == "verified",
         "rejection_reason": store.provider_rejection_reason,
+        # What a reviewer asked for, when the application is open but waiting
+        # on the vendor. Kept apart from a refusal so the services page can
+        # say "one more thing" without it reading as "no".
+        "changes_requested": store.provider_changes_requested,
+        "reviewed_at": store.provider_reviewed_at,
+        # The answers already on file, so the application form can pre-fill
+        # rather than asking a vendor to retype what they already sent.
+        "headline": store.provider_headline,
+        "bio": store.provider_bio,
+        "years_experience": store.provider_years_experience,
+        "category_ids": list(store.provider_category_ids or []),
+        "service_areas": list(store.provider_service_areas or []),
+        "location_modes": list(store.provider_location_modes or []),
+        "credentials": list(store.provider_credentials or []),
+        "portfolio_urls": list(store.provider_portfolio_urls or []),
     }
 
 
@@ -553,6 +595,9 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
 
     store.provider_applied_at = datetime.now(UTC)
     store.provider_rejection_reason = None
+    # A resubmission answers whatever was asked for, so the request goes with
+    # it. Leaving it would show the vendor a demand they have already met.
+    store.provider_changes_requested = None
     if (store.provider_verification or "unverified") != "verified":
         store.provider_verification = "pending"
 
@@ -1094,6 +1139,231 @@ def get_booking_hold(db: Session, booking_id: uuid.UUID, current_user: User) -> 
 
 
 # --------------------------------------------------------------------------
+# Disputes
+#
+# The case record around a `disputed` booking. The status transition still
+# goes through the state machine and the money still goes through the escrow;
+# these functions own only the argument itself.
+# --------------------------------------------------------------------------
+
+def _dispute_party(db: Session, booking_id: uuid.UUID, user: User) -> tuple[Booking, str]:
+    """The booking plus the caller's side, for dispute endpoints.
+
+    Administrators are refused here rather than treated as a party: they read
+    cases through the admin workspace, and letting support file a statement
+    *as* the customer would put words in a claimant's mouth.
+    """
+
+    booking, actor_role = _load_booking_for(db, booking_id, user)
+    if actor_role not in ("customer", "provider"):
+        raise _forbidden("Only the customer or the provider can do that.")
+    return booking, actor_role
+
+
+def _require_dispute(db: Session, booking: Booking) -> BookingDispute:
+    dispute = open_dispute_for(db, booking.id)
+    if dispute is None:
+        raise _not_found("There is no open dispute on this booking.")
+    return dispute
+
+
+def raise_booking_dispute(
+    db: Session, booking_id: uuid.UUID, payload, current_user: User
+) -> BookingDispute:
+    """Open a dispute, and move the booking to `disputed`.
+
+    The transition is asked of the state machine rather than written here, so
+    whether a customer may dispute at all -- and from which statuses -- stays
+    one answer in one place. Today that is the customer, from `confirmed`,
+    `in_progress` or `completed`.
+
+    Both writes share a transaction. A dispute row whose booking never moved
+    would hold up a payout nothing explains, and a booking stuck at `disputed`
+    with no case behind it is the exact gap this feature exists to close.
+    """
+
+    booking, actor_role = _dispute_party(db, booking_id, current_user)
+
+    if booking.earnings_released_at is not None:
+        # Once the provider has been paid there is nothing left to hold, and
+        # a dispute that cannot affect the money would be a false promise.
+        # Refunds after release are the support process, not this one.
+        raise _bad_request(
+            "This payment has already been released. Contact Odos support."
+        )
+
+    try:
+        dispute = raise_dispute(
+            db,
+            booking,
+            raised_by_user_id=current_user.id,
+            raised_by_role=actor_role,
+            reason_code=payload.reason_code,
+            description=payload.description,
+            desired_outcome=payload.desired_outcome,
+        )
+    except DisputeError as exc:
+        raise _bad_request(str(exc)) from exc
+
+    try:
+        record_status_change(
+            db,
+            booking,
+            to_status="disputed",
+            actor_role=actor_role,
+            actor_user_id=current_user.id,
+            note=f"Dispute {dispute.reference}: {payload.reason_code}",
+            metadata_json={"dispute_reference": dispute.reference},
+        )
+    except BookingTransitionError as exc:
+        db.rollback()
+        raise _bad_request(str(exc)) from exc
+
+    db.commit()
+    db.refresh(dispute)
+
+    notify_dispute_raised(db, booking, reference=dispute.reference)
+    db.commit()
+    return dispute
+
+
+def respond_to_booking_dispute(
+    db: Session, booking_id: uuid.UUID, payload, current_user: User
+) -> BookingDispute:
+    """The provider's answer to a complaint against their work."""
+
+    booking, actor_role = _dispute_party(db, booking_id, current_user)
+    dispute = _require_dispute(db, booking)
+
+    if actor_role == dispute.raised_by_role:
+        raise _forbidden("You raised this dispute; you cannot also answer it.")
+
+    try:
+        respond(db, dispute, statement=payload.statement)
+    except DisputeError as exc:
+        raise _bad_request(str(exc)) from exc
+
+    db.commit()
+    db.refresh(dispute)
+
+    notify_dispute_response(db, booking, reference=dispute.reference)
+    db.commit()
+    return dispute
+
+
+async def add_booking_dispute_evidence(
+    db: Session,
+    booking_id: uuid.UUID,
+    uploads,
+    current_user: User,
+    *,
+    caption: str | None = None,
+) -> list[BookingDisputeEvidence]:
+    """File photographs or documents supporting your account of the work.
+
+    Either side, and `actor_role` comes from who is asking -- a provider must
+    not be able to file a photograph attributed to the customer.
+    """
+
+    booking, actor_role = _dispute_party(db, booking_id, current_user)
+    dispute = _require_dispute(db, booking)
+
+    incoming = [upload for upload in (uploads or []) if upload is not None]
+    if not incoming:
+        raise _bad_request("No file was received.")
+
+    created: list[BookingDisputeEvidence] = []
+    for upload in incoming:
+        file_url, file_kind, file_name = await save_chat_attachment_upload(
+            upload, folder="services/disputes"
+        )
+        if file_kind == "audio":
+            raise _bad_request("Voice notes cannot be filed as evidence.")
+        try:
+            created.append(
+                attach_evidence(
+                    db,
+                    dispute,
+                    uploaded_by_user_id=current_user.id,
+                    actor_role=actor_role,
+                    file_url=file_url,
+                    file_kind=file_kind,
+                    file_name=file_name,
+                    caption=caption,
+                )
+            )
+        except DisputeError as exc:
+            db.rollback()
+            raise _bad_request(str(exc)) from exc
+
+    db.commit()
+    for evidence in created:
+        db.refresh(evidence)
+    return created
+
+
+def get_booking_dispute(
+    db: Session, booking_id: uuid.UUID, current_user: User
+) -> BookingDispute:
+    """The dispute on a booking, as either party reads it.
+
+    Returns the most recent one rather than only an open one: a settled case
+    is what both sides want to look at afterwards, and hiding it once resolved
+    makes a resolution feel like it never happened.
+    """
+
+    booking, _ = _dispute_party(db, booking_id, current_user)
+
+    dispute = db.scalar(
+        select(BookingDispute)
+        .where(BookingDispute.booking_id == booking.id)
+        .options(selectinload(BookingDispute.evidence))
+        .order_by(BookingDispute.created_at.desc())
+        .limit(1)
+    )
+    if dispute is None:
+        raise _not_found("There is no dispute on this booking.")
+    return dispute
+
+
+def withdraw_booking_dispute(
+    db: Session, booking_id: uuid.UUID, current_user: User
+) -> BookingDispute:
+    """The claimant drops it.
+
+    The booking is deliberately *not* moved back. Where it should return to
+    depends on what it was before, and guessing wrong either releases money
+    early or strands it; an administrator closes the loop. The withdrawal is
+    recorded so support can see the claimant no longer wants to pursue it.
+    """
+
+    booking, actor_role = _dispute_party(db, booking_id, current_user)
+    dispute = _require_dispute(db, booking)
+
+    if actor_role != dispute.raised_by_role:
+        raise _forbidden("Only the person who raised a dispute can withdraw it.")
+
+    try:
+        withdraw(db, dispute)
+    except DisputeError as exc:
+        raise _bad_request(str(exc)) from exc
+
+    record_status_change(
+        db,
+        booking,
+        to_status=booking.status,
+        actor_role=actor_role,
+        actor_user_id=current_user.id,
+        note=f"Dispute {dispute.reference} withdrawn by {actor_role}.",
+        metadata_json={"dispute_reference": dispute.reference, "withdrawn": True},
+    )
+
+    db.commit()
+    db.refresh(dispute)
+    return dispute
+
+
+# --------------------------------------------------------------------------
 # Quotations
 # --------------------------------------------------------------------------
 
@@ -1120,6 +1390,115 @@ def _load_quotation_for(
     raise _not_found("Quotation not found.")
 
 
+#: How many files one quotation thread may carry, across both sides. Generous
+#: enough for a room-by-room set of photographs, bounded so a thread cannot
+#: become a file dump.
+MAX_QUOTATION_ATTACHMENTS = 12
+
+#: Statuses where the price is still being worked out. Once a quotation is
+#: accepted, declined or expired, the thread is a record of what was agreed
+#: and nothing more should be added to it.
+_OPEN_QUOTATION_STATUSES = frozenset({"requested", "sent"})
+
+
+async def add_quotation_attachments(
+    db: Session,
+    quotation_id: uuid.UUID,
+    uploads,
+    current_user: User,
+    *,
+    caption: str | None = None,
+) -> list[ServiceQuotationAttachment]:
+    """Attach photographs or documents to a quotation thread.
+
+    Either side may attach, and `actor_role` comes from who is asking rather
+    than from the request body -- a customer must not be able to file a
+    document as the provider.
+
+    Closed threads are refused. An accepted quotation is the record of what
+    was agreed, and letting a photograph land on it afterwards would change
+    the apparent basis of a settled price.
+    """
+
+    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
+
+    if actor_role == "admin":
+        # Admins read these threads to settle arguments; they are not a party
+        # to the negotiation and filing evidence as one would misattribute it.
+        raise _forbidden("Administrators cannot post to a quotation thread.")
+
+    if quotation.status not in _OPEN_QUOTATION_STATUSES:
+        raise _bad_request(
+            "This quotation is closed, so files can no longer be added to it."
+        )
+
+    existing = len(quotation.attachments or [])
+    room = MAX_QUOTATION_ATTACHMENTS - existing
+    if room <= 0:
+        raise _bad_request(
+            f"A quotation can carry {MAX_QUOTATION_ATTACHMENTS} files. "
+            "Remove one to add another."
+        )
+
+    incoming = [upload for upload in (uploads or []) if upload is not None][:room]
+    if not incoming:
+        raise _bad_request("No file was received.")
+
+    created: list[ServiceQuotationAttachment] = []
+    for upload in incoming:
+        file_url, file_kind, file_name = await save_chat_attachment_upload(
+            upload, folder="services/quotations"
+        )
+        if file_kind == "audio":
+            # The pipeline accepts voice notes because chat wants them. A
+            # quotation thread is a written record two parties and possibly an
+            # administrator read later, so audio is declined here rather than
+            # stored as something nothing renders.
+            raise _bad_request("Voice notes cannot be attached to a quotation.")
+
+        attachment = ServiceQuotationAttachment(
+            quotation_id=quotation.id,
+            uploaded_by_user_id=current_user.id,
+            actor_role=actor_role,
+            file_url=file_url,
+            file_kind=file_kind,
+            file_name=file_name,
+            caption=(caption or "").strip() or None,
+        )
+        db.add(attachment)
+        created.append(attachment)
+
+    db.commit()
+    for attachment in created:
+        db.refresh(attachment)
+    return created
+
+
+def delete_quotation_attachment(
+    db: Session, quotation_id: uuid.UUID, attachment_id: uuid.UUID, current_user: User
+) -> None:
+    """Remove a file you attached.
+
+    Only your own, and only while the thread is open: a provider deleting the
+    customer's photograph of the job -- or either side quietly removing
+    evidence after a price is agreed -- is exactly what this prevents.
+    """
+
+    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
+
+    attachment = db.get(ServiceQuotationAttachment, attachment_id)
+    if attachment is None or attachment.quotation_id != quotation.id:
+        raise _not_found("Attachment not found.")
+
+    if attachment.uploaded_by_user_id != current_user.id:
+        raise _forbidden("You can only remove a file you attached.")
+    if quotation.status not in _OPEN_QUOTATION_STATUSES:
+        raise _bad_request("This quotation is closed.")
+
+    db.delete(attachment)
+    db.commit()
+
+
 def create_quotation_request(
     db: Session, service_id: str, payload, current_user: User
 ) -> ServiceQuotation:
@@ -1142,11 +1521,21 @@ def create_quotation_request(
     return quotation
 
 
+#: `QuotationRead` serialises both collections on every row, so a list page
+#: without these is one query per quotation for the offers and another for the
+#: attachments.
+_QUOTATION_THREAD_LOAD = (
+    selectinload(ServiceQuotation.offers),
+    selectinload(ServiceQuotation.attachments),
+)
+
+
 def list_my_quotations(db: Session, current_user: User) -> list[ServiceQuotation]:
     return list(
         db.scalars(
             select(ServiceQuotation)
             .where(ServiceQuotation.customer_user_id == current_user.id)
+            .options(*_QUOTATION_THREAD_LOAD)
             .order_by(ServiceQuotation.created_at.desc())
             .limit(100)
         )
@@ -1160,6 +1549,7 @@ def list_provider_quotations(
     stmt = (
         select(ServiceQuotation)
         .where(ServiceQuotation.store_id == store.id)
+        .options(*_QUOTATION_THREAD_LOAD)
         .order_by(ServiceQuotation.created_at.desc())
         .limit(200)
     )

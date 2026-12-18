@@ -233,7 +233,13 @@ class Store(Base):
         server_default="{products}",
     )
     #: Separate from `status`: a shop can be trading while its service-provider
-    #: credentials are still being checked. unverified | pending | verified.
+    #: credentials are still being checked.
+    #: unverified | pending | changes_requested | verified.
+    #:
+    #: `changes_requested` is a reviewer asking for something before they can
+    #: decide. It is deliberately not a refusal: the application stays open,
+    #: `provider_changes_requested` says what is wanted, and resubmitting
+    #: returns the store to `pending` rather than starting again.
     provider_verification: Mapped[str] = mapped_column(
         String(20),
         default="unverified",
@@ -300,10 +306,27 @@ class Store(Base):
     provider_rejection_reason: Mapped[str | None] = mapped_column(
         String(500), nullable=True
     )
+    #: What a reviewer still needs before they can decide, shown to the
+    #: vendor alongside `changes_requested`.
+    #:
+    #: Separate from `provider_rejection_reason` because the two ask for
+    #: different things. A refusal says the application failed; this says it
+    #: is still open and names what is missing — a readable certificate, a
+    #: portfolio that is not three stock photographs. Collapsing them into one
+    #: column would make "we need one more thing" read as "no".
+    provider_changes_requested: Mapped[str | None] = mapped_column(
+        String(1000), nullable=True
+    )
     #: When they applied. Absent on a store switched on before applications
     #: existed, which is how "pending with nothing to read" is told apart
     #: from a real submission waiting in the queue.
     provider_applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: When a reviewer last decided anything — approved, refused, or asked for
+    #: more. Lets the queue show how long a vendor has been waiting on *us*
+    #: rather than only how long since they asked.
+    provider_reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 

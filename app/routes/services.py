@@ -9,17 +9,18 @@ import uuid
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.booking_payment_controller import (
     create_booking_checkout,
     verify_booking_payment_for_user,
 )
-from app.services.service_quotation_service import can_accept
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
+    add_booking_dispute_evidence,
+    add_quotation_attachments,
     add_service_images,
     assign_booking_member,
     confirm_booking_work,
@@ -32,11 +33,13 @@ from app.controllers.service_controller import (
     create_service_review,
     create_team_member,
     decline_customer_quotation,
+    delete_quotation_attachment,
     delete_service_addon,
     delete_service_image,
     delete_service_package,
     enable_provider_services,
     get_booking,
+    get_booking_dispute,
     get_booking_hold,
     get_owned_service,
     get_public_service,
@@ -56,8 +59,10 @@ from app.controllers.service_controller import (
     provider_services_state,
     quotation_for_reader,
     quote_service,
+    raise_booking_dispute,
     remove_team_member,
     replace_availability_rules,
+    respond_to_booking_dispute,
     search_services,
     send_provider_quotation,
     set_service_status,
@@ -67,6 +72,7 @@ from app.controllers.service_controller import (
     update_service_addon,
     update_service_package,
     update_team_member,
+    withdraw_booking_dispute,
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
@@ -81,10 +87,15 @@ from app.schemas.service import (
     BookingQuoteRequest,
     BookingRead,
     BookingTransitionRequest,
+    DisputeEvidenceRead,
+    DisputeOpenWrite,
+    DisputeRead,
+    DisputeRespondWrite,
     ProviderApplicationWrite,
     ProviderServicesState,
     PublicTeamMemberRead,
     QuotationAcceptWrite,
+    QuotationAttachmentRead,
     QuotationOfferWrite,
     QuotationRead,
     QuotationRequestWrite,
@@ -104,6 +115,7 @@ from app.schemas.service import (
     TeamMemberRead,
     TeamMemberWrite,
 )
+from app.services.service_quotation_service import can_accept
 
 router = APIRouter(prefix="/services", tags=["services"])
 bookings_router = APIRouter(prefix="/bookings", tags=["bookings"])
@@ -307,6 +319,91 @@ def post_review(
     db: Session = Depends(get_db),
 ):
     return create_service_review(db, booking_id, payload, current_user)
+
+
+# --- Disputes -------------------------------------------------------------
+#
+# The case around a disputed booking. Both parties use these: the server reads
+# which side is asking off the booking, so there is no body field a client
+# could use to act as the other party.
+
+@bookings_router.post(
+    "/{booking_id}/dispute",
+    response_model=DisputeRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_raise_dispute(
+    booking_id: uuid.UUID,
+    payload: DisputeOpenWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Open a dispute against work on this booking.
+
+    Moves the booking to `disputed`, which stops the escrow sweeper paying
+    the provider while the case is open. Who may do this, and from which
+    statuses, is the state machine's answer rather than this route's.
+    """
+    return raise_booking_dispute(db, booking_id, payload, current_user)
+
+
+@bookings_router.get("/{booking_id}/dispute", response_model=DisputeRead)
+def get_dispute(
+    booking_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The dispute on this booking, as either party reads it.
+
+    Both sides see the same record, including the resolution and its
+    reasoning -- a settled case that cannot be read back still feels
+    arbitrary to whoever lost it.
+    """
+    return get_booking_dispute(db, booking_id, current_user)
+
+
+@bookings_router.post("/{booking_id}/dispute/respond", response_model=DisputeRead)
+def post_dispute_response(
+    booking_id: uuid.UUID,
+    payload: DisputeRespondWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Answer a complaint raised against your work."""
+    return respond_to_booking_dispute(db, booking_id, payload, current_user)
+
+
+@bookings_router.post(
+    "/{booking_id}/dispute/evidence",
+    response_model=list[DisputeEvidenceRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_dispute_evidence(
+    booking_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    files: list[UploadFile] = File(...),
+    caption: Annotated[str | None, Form()] = None,
+    db: Session = Depends(get_db),
+):
+    """File photographs or documents supporting your account of the work."""
+    return await add_booking_dispute_evidence(
+        db, booking_id, files, current_user, caption=caption
+    )
+
+
+@bookings_router.post("/{booking_id}/dispute/withdraw", response_model=DisputeRead)
+def post_withdraw_dispute(
+    booking_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Drop a dispute you raised.
+
+    The booking stays `disputed` until an administrator closes it: where it
+    should return to depends on where it came from, and guessing wrong either
+    releases money early or strands it.
+    """
+    return withdraw_booking_dispute(db, booking_id, current_user)
 
 
 # --- Provider catalogue ---------------------------------------------------
@@ -694,6 +791,47 @@ def post_quotation_offer(
     body = QuotationRead.model_validate(quotation)
     body.can_accept = acceptable
     return body
+
+
+@quotations_router.post(
+    "/{quotation_id}/attachments",
+    response_model=list[QuotationAttachmentRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_quotation_attachments(
+    quotation_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    files: list[UploadFile] = File(...),
+    caption: Annotated[str | None, Form()] = None,
+    db: Session = Depends(get_db),
+):
+    """Attach photographs or documents to a quotation thread.
+
+    One endpoint for both sides, like the offers route: the server reads which
+    side is asking off the quotation, so there is no body field a client could
+    use to file a document as the other party.
+
+    A brief is words about work, and a provider pricing words is guessing.
+    This is how the picture of the job gets to them without the conversation
+    leaving Odos for WhatsApp.
+    """
+    return await add_quotation_attachments(
+        db, quotation_id, files, current_user, caption=caption
+    )
+
+
+@quotations_router.delete(
+    "/{quotation_id}/attachments/{attachment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_quotation_attachment_route(
+    quotation_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Remove a file you attached, while the thread is still open."""
+    delete_quotation_attachment(db, quotation_id, attachment_id, current_user)
 
 
 @quotations_router.post("/{quotation_id}/accept", response_model=BookingRead)

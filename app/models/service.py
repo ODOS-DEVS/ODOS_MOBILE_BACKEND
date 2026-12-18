@@ -32,6 +32,7 @@ from sqlalchemy import (
     Time,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -692,6 +693,14 @@ class Booking(Base):
         cascade="all, delete-orphan",
         order_by="BookingStatusEvent.created_at",
     )
+    #: Complaints raised against this booking, oldest first. Usually empty,
+    #: and usually at most one -- see `uq_booking_disputes_one_open` for why
+    #: it is a list rather than a single row.
+    disputes: Mapped[list["BookingDispute"]] = relationship(
+        back_populates="booking",
+        cascade="all, delete-orphan",
+        order_by="BookingDispute.created_at",
+    )
     #: At most one, enforced by uq_service_reviews_booking. Eagerly loaded
     #: because every booking list renders whether a review is still owed, and
     #: a lazy load here is one query per row.
@@ -826,6 +835,12 @@ class ServiceQuotation(Base):
         cascade="all, delete-orphan",
         order_by="ServiceQuotationOffer.created_at",
     )
+    #: Photographs and documents from either side, oldest first.
+    attachments: Mapped[list["ServiceQuotationAttachment"]] = relationship(
+        back_populates="quotation",
+        cascade="all, delete-orphan",
+        order_by="ServiceQuotationAttachment.created_at",
+    )
 
 
 class ServiceQuotationOffer(Base):
@@ -878,6 +893,215 @@ class ServiceQuotationOffer(Base):
     )
 
     quotation: Mapped["ServiceQuotation"] = relationship(back_populates="offers")
+
+
+class ServiceQuotationAttachment(Base):
+    """A file hung off a quotation thread — usually a photograph of the job.
+
+    A written brief does not describe work. "Paint my living room" and a
+    picture of the living room are not the same request, and a provider
+    pricing the first is guessing. The same is true in the other direction:
+    a sketch or a materials list answers a question that paragraphs cannot.
+
+    Either side may attach, which is what `actor_role` records. Files go
+    through the chat attachment pipeline rather than the listing-image one,
+    because a brief carries receipts and measurements as often as photographs
+    and that path already validates documents by magic bytes.
+    """
+
+    __tablename__ = "service_quotation_attachments"
+    __table_args__ = (
+        CheckConstraint(
+            "actor_role IN ('customer','provider')",
+            name="ck_quotation_attachments_actor_role",
+        ),
+        CheckConstraint(
+            "file_kind IN ('image','file')",
+            name="ck_quotation_attachments_file_kind",
+        ),
+        Index("ix_quotation_attachments_quotation", "quotation_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    quotation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("service_quotations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    #: Null once an account is deleted; `actor_role` still says which side
+    #: sent it, so a thread read during a dispute stays attributable.
+    uploaded_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: customer | provider
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_url: Mapped[str] = mapped_column(String(600), nullable=False)
+    #: image | file — what the client should render versus offer to download.
+    file_kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="image", server_default="image"
+    )
+    #: The sanitised upload name, kept only for documents: an image is shown,
+    #: but a file needs something to label the download link with.
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    caption: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    quotation: Mapped["ServiceQuotation"] = relationship(back_populates="attachments")
+
+
+class BookingDispute(Base):
+    """A customer's open complaint about work they paid for.
+
+    The booking already had a `disputed` status and an admin endpoint to
+    settle it, but nothing in between: no statement of what went wrong, no
+    answer from the provider, and no evidence. An administrator was asked to
+    decide where someone's money goes from a status and a free-text note.
+
+    Raised by the customer only, matching the state machine. A provider does
+    not need this route — their protection against a customer who simply
+    stops replying is `auto_release_at`, which pays them without anyone's
+    agreement. What a provider needs is the right of reply, which is
+    `respondent_statement` below.
+
+    Resolution mirrors the escrow vocabulary rather than inventing a second
+    one: settling `completed` releases the hold to the provider, `cancelled`
+    returns it to the customer.
+    """
+
+    __tablename__ = "booking_disputes"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open','resolved','withdrawn')", name="ck_booking_disputes_status"
+        ),
+        CheckConstraint(
+            "resolution IS NULL OR resolution IN ('completed','cancelled')",
+            name="ck_booking_disputes_resolution",
+        ),
+        CheckConstraint(
+            "raised_by_role IN ('customer','provider')",
+            name="ck_booking_disputes_raised_by_role",
+        ),
+        #: One live dispute per booking. Partial rather than a plain unique
+        #: constraint because a booking settled once and disputed again later
+        #: is a real sequence, and the history of the first must survive it.
+        Index(
+            "uq_booking_disputes_one_open",
+            "booking_id",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
+        Index("ix_booking_disputes_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    #: Human reference for support to quote back, same idea as
+    #: `Booking.booking_number`.
+    reference: Mapped[str] = mapped_column(
+        String(30), unique=True, index=True, nullable=False
+    )
+    booking_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bookings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    raised_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: customer | provider
+    raised_by_role: Mapped[str] = mapped_column(String(20), nullable=False)
+
+    #: A short vocabulary so the queue can be grouped and the common cases
+    #: counted. Free text alone cannot answer "how often is work unfinished".
+    reason_code: Mapped[str] = mapped_column(String(40), nullable=False)
+    #: What the customer says happened, in their words.
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    #: What the customer wants: a refund, the work finished, a partial.
+    #: Recorded rather than inferred, because a complaint about a late job
+    #: and a demand for a full refund are different asks.
+    desired_outcome: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+    #: The provider's answer. Null until they reply, which the workspace
+    #: shows as "awaiting response" rather than as agreement.
+    respondent_statement: Mapped[str | None] = mapped_column(Text, nullable=True)
+    respondent_responded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    #: open | resolved | withdrawn
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="open", server_default="open", index=True
+    )
+    #: completed | cancelled — which way an admin settled it.
+    resolution: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    booking: Mapped["Booking"] = relationship(back_populates="disputes")
+    evidence: Mapped[list["BookingDisputeEvidence"]] = relationship(
+        back_populates="dispute",
+        cascade="all, delete-orphan",
+        order_by="BookingDisputeEvidence.created_at",
+    )
+
+
+class BookingDisputeEvidence(Base):
+    """A file either side filed to support their account of the work."""
+
+    __tablename__ = "booking_dispute_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "actor_role IN ('customer','provider','admin')",
+            name="ck_dispute_evidence_actor_role",
+        ),
+        CheckConstraint(
+            "file_kind IN ('image','file')", name="ck_dispute_evidence_file_kind"
+        ),
+        Index("ix_dispute_evidence_dispute", "dispute_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    dispute_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("booking_disputes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    uploaded_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: customer | provider | admin — whose evidence this is. Admin appears
+    #: when support files something gathered off-platform, e.g. a call note.
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_url: Mapped[str] = mapped_column(String(600), nullable=False)
+    file_kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="image", server_default="image"
+    )
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: What this file is meant to show. A photograph without it is an
+    #: argument the reader has to reconstruct.
+    caption: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    dispute: Mapped["BookingDispute"] = relationship(back_populates="evidence")
 
 
 class ServiceReview(Base):

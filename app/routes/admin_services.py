@@ -9,15 +9,18 @@ to release funds.
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.controllers.admin.services import (
+    add_admin_dispute_note,
     create_category,
     deactivate_category,
     decide_provider_application,
+    get_dispute_for_admin,
     list_all_categories,
     list_bookings_for_admin,
+    list_disputes_for_admin,
     list_provider_applications,
     list_services_for_admin,
     resolve_dispute,
@@ -31,6 +34,8 @@ from app.core.admin_permissions import require_admin_feature
 from app.core.database import get_db
 from app.models import User
 from app.schemas.service import (
+    PROVIDER_VERIFICATIONS,
+    AdminDisputeRead,
     BookingRead,
     ProviderApplicationDecision,
     ProviderApplicationRead,
@@ -38,6 +43,7 @@ from app.schemas.service import (
     ServiceCategoryWrite,
     ServiceDetailRead,
 )
+from app.services.service_notifications import notify_provider_application_decided
 
 router = APIRouter(prefix="/admin/services", tags=["admin-services"])
 
@@ -139,9 +145,15 @@ def get_provider_applications(
 ):
     """The provider review queue, oldest ask first.
 
-    Defaults to `pending` because that is the work. Pass `verified` or
-    `unverified` to audit decisions already made.
+    Defaults to `pending` because that is the work. Pass `changes_requested`
+    to see applications waiting on the vendor, or `verified`/`unverified` to
+    audit decisions already made.
     """
+    if verification not in PROVIDER_VERIFICATIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown verification state “{verification}”.",
+        )
     return list_provider_applications(db, verification=verification)
 
 
@@ -152,15 +164,19 @@ def post_provider_decision(
     payload: ProviderApplicationDecision,
     db: Session = Depends(get_db),
 ):
-    """Approve a provider, or turn them down with a reason they can act on.
+    """Approve a provider, refuse them, or ask for one more thing.
 
     Distinct from the older `/verification` endpoint, which sets the flag
     directly and carries no explanation. That one stays for corrections; this
     is the one the queue uses.
     """
-    return decide_provider_application(
-        db, store_id, approved=payload.approved, reason=payload.reason
+    store = decide_provider_application(
+        db, store_id, decision=payload.resolved_decision, reason=payload.reason
     )
+    notify_provider_application_decided(
+        db, store, decision=payload.resolved_decision, reason=payload.reason
+    )
+    return store
 
 
 @router.post("/providers/{store_id}/verification")
@@ -215,3 +231,47 @@ def post_resolve_dispute(
     return resolve_dispute(
         db, booking_id, outcome=outcome, note=note, admin_user=current_user
     )
+
+
+# --- The dispute desk -----------------------------------------------------
+#
+# Behind `finance`, like resolution itself: a dispute record carries both
+# sides' accounts and the amount held, which is not general admin reading.
+
+@router.get("/disputes", response_model=list[AdminDisputeRead])
+def get_disputes(
+    _: RequireFinanceAdmin,
+    status_filter: Annotated[str | None, Query(alias="status")] = "open",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+):
+    """The dispute queue, oldest first.
+
+    Defaults to open cases because that is the work. Every day one sits is a
+    day a provider's money is held and a customer has no answer.
+    """
+    return list_disputes_for_admin(
+        db, status_filter=status_filter, limit=limit, offset=offset
+    )
+
+
+@router.get("/disputes/{dispute_id}", response_model=AdminDisputeRead)
+def get_dispute_detail(
+    dispute_id: uuid.UUID,
+    _: RequireFinanceAdmin,
+    db: Session = Depends(get_db),
+):
+    """One case: both accounts, all evidence, and the booking it concerns."""
+    return get_dispute_for_admin(db, dispute_id)
+
+
+@router.post("/disputes/{dispute_id}/notes", response_model=AdminDisputeRead)
+def post_dispute_note(
+    dispute_id: uuid.UUID,
+    admin_user: RequireFinanceAdmin,
+    note: Annotated[str, Body(embed=True)],
+    db: Session = Depends(get_db),
+):
+    """Record something learned off-platform — a phone call, an email."""
+    return add_admin_dispute_note(db, dispute_id, note=note, admin_user=admin_user)

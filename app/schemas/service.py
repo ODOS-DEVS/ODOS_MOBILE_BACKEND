@@ -17,6 +17,10 @@ from app.models.service import (
     PAYMENT_TIMINGS,
     PRICING_MODELS,
 )
+from app.services.service_disputes import (
+    DISPUTE_OUTCOMES_SOUGHT,
+    DISPUTE_REASONS,
+)
 
 # --------------------------------------------------------------------------
 # Categories
@@ -506,10 +510,28 @@ class ProviderServicesState(BaseModel):
     #: to be invited to apply rather than told to wait.
     applied: bool = False
     applied_at: datetime | None = None
+    #: unverified | pending | changes_requested | verified.
     #: The gate, stated rather than inferred. Drafting is always allowed.
     can_submit_listings: bool = False
     #: Why an application was turned down, so a refusal is actionable.
     rejection_reason: str | None = None
+    #: What a reviewer still needs. Separate from `rejection_reason` so a
+    #: client never has to guess whether a message is a refusal or a question.
+    changes_requested: str | None = None
+    reviewed_at: datetime | None = None
+
+    # --- The answers already on file ------------------------------------
+    # Carried so a vendor asked for one more thing is correcting an answer
+    # rather than retyping all of them. The application form claimed to
+    # pre-fill from these long before anything sent them.
+    headline: str | None = None
+    bio: str | None = None
+    years_experience: int | None = None
+    category_ids: list[str] = []
+    service_areas: list[str] = []
+    location_modes: list[str] = []
+    credentials: list[str] = []
+    portfolio_urls: list[str] = []
 
 
 class ProviderApplicationWrite(BaseModel):
@@ -585,6 +607,15 @@ class ProviderApplicationRead(BaseModel):
     rejection_reason: str | None = Field(
         default=None, validation_alias="provider_rejection_reason"
     )
+    #: What a reviewer asked for, when `verification` is `changes_requested`.
+    #: Carried separately from `rejection_reason` so a client never has to
+    #: guess whether a message is a refusal or a question.
+    changes_requested: str | None = Field(
+        default=None, validation_alias="provider_changes_requested"
+    )
+    reviewed_at: datetime | None = Field(
+        default=None, validation_alias="provider_reviewed_at"
+    )
 
     @field_validator(
         "category_ids", "service_areas", "location_modes", "credentials", "portfolio_urls",
@@ -596,19 +627,172 @@ class ProviderApplicationRead(BaseModel):
         return value or []
 
 
-class ProviderApplicationDecision(BaseModel):
-    """An administrator's answer to one application."""
+#: What a reviewer can do with an application.
+APPLICATION_DECISIONS = ("approve", "reject", "request_changes")
 
-    approved: bool
-    #: Required when turning one down. A refusal a vendor cannot act on
-    #: just produces a re-application identical to the first.
-    reason: str | None = Field(default=None, max_length=500)
+#: Where a provider application can stand. `changes_requested` is open and
+#: waiting on the vendor; `pending` is open and waiting on us.
+PROVIDER_VERIFICATIONS = ("unverified", "pending", "changes_requested", "verified")
+
+
+class ProviderApplicationDecision(BaseModel):
+    """An administrator's answer to one application.
+
+    Three outcomes, not two. Most incomplete applications are not bad ones --
+    an unreadable certificate or a three-image portfolio is a question, and
+    refusing it both reads as a verdict and costs the vendor their standing
+    while they fix a photograph.
+
+    `approved` is still accepted so existing clients keep working; it maps
+    onto `approve`/`reject`. New callers should send `decision`.
+    """
+
+    #: Preferred. Omitted only by clients written before `request_changes`
+    #: existed, which still send `approved`.
+    decision: str | None = None
+    approved: bool | None = None
+    #: Required for anything but an approval. A refusal or a request a vendor
+    #: cannot act on just produces an identical re-application.
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def known_decision(cls, value: str | None) -> str | None:
+        if value is not None and value not in APPLICATION_DECISIONS:
+            raise ValueError(
+                f"Decision must be one of: {', '.join(APPLICATION_DECISIONS)}."
+            )
+        return value
 
     @model_validator(mode="after")
-    def reason_required_when_refusing(self):
-        if not self.approved and not (self.reason or "").strip():
-            raise ValueError("Say why the application was turned down.")
+    def one_clear_decision(self):
+        if self.decision is None:
+            if self.approved is None:
+                raise ValueError("Say what the decision is.")
+            # Legacy shape: a boolean is still an unambiguous answer.
+            self.decision = "approve" if self.approved else "reject"
+        elif self.approved is not None:
+            expected = self.decision == "approve"
+            if self.approved != expected:
+                raise ValueError(
+                    "`decision` and `approved` disagree; send only `decision`."
+                )
+
+        if self.decision != "approve" and not (self.reason or "").strip():
+            if self.decision == "reject":
+                raise ValueError("Say why the application was turned down.")
+            raise ValueError("Say what the vendor still needs to provide.")
         return self
+
+    @property
+    def resolved_decision(self) -> str:
+        """The decision to act on, after the legacy shape is folded in."""
+        return self.decision or ("approve" if self.approved else "reject")
+
+
+class DisputeEvidenceRead(BaseModel):
+    """One file filed in support of a side's account of the work."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    file_url: str
+    file_kind: str
+    file_name: str | None = None
+    caption: str | None = None
+    created_at: datetime
+
+
+class DisputeOpenWrite(BaseModel):
+    """A customer opening a case against work they paid for."""
+
+    reason_code: str
+    #: Long enough to be investigable. A one-word complaint only produces a
+    #: support thread that asks these questions anyway.
+    description: str = Field(min_length=20, max_length=4000)
+    desired_outcome: str | None = None
+
+    @field_validator("reason_code")
+    @classmethod
+    def known_reason(cls, value: str) -> str:
+        if value not in DISPUTE_REASONS:
+            raise ValueError("Choose a reason for the dispute.")
+        return value
+
+    @field_validator("desired_outcome")
+    @classmethod
+    def known_outcome(cls, value: str | None) -> str | None:
+        if value is not None and value not in DISPUTE_OUTCOMES_SOUGHT:
+            raise ValueError("Choose what you would like done about it.")
+        return value
+
+
+class DisputeRespondWrite(BaseModel):
+    """The provider's account of the same work."""
+
+    statement: str = Field(min_length=20, max_length=4000)
+
+
+class DisputeRead(BaseModel):
+    """A dispute as either party reads it back.
+
+    Both sides see the same record -- the complaint, the reply, and every
+    file. Showing a provider an accusation without its evidence, or a customer
+    a resolution without its reasoning, is how a settled case still feels
+    arbitrary.
+
+    `resolution_note` is included deliberately: the parties are entitled to
+    know why it went the way it did.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    reference: str
+    booking_id: uuid.UUID
+    raised_by_role: str
+    reason_code: str
+    description: str
+    desired_outcome: str | None = None
+    respondent_statement: str | None = None
+    respondent_responded_at: datetime | None = None
+    status: str
+    resolution: str | None = None
+    resolution_note: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+    evidence: list[DisputeEvidenceRead] = []
+
+    @property
+    def awaiting_response(self) -> bool:
+        return self.status == "open" and self.respondent_statement is None
+
+
+class AdminDisputeRead(DisputeRead):
+    """The dispute desk's view: the case plus who and what it is about.
+
+    An administrator settling this needs the booking beside the argument.
+    Opening four screens to find out how much is held and who the provider is
+    is how the wrong number gets refunded.
+    """
+
+    booking_number: str | None = None
+    booking_status: str | None = None
+    service_title: str | None = None
+    store_id: str | None = None
+    store_name: str | None = None
+    customer_name: str | None = None
+    provider_name: str | None = None
+    currency: str = "GHS"
+    total_amount: float = 0.0
+    amount_paid: float = 0.0
+    #: What is still held against this booking. The figure the resolution
+    #: actually moves, so it is shown rather than recomputed by the client.
+    amount_held: float = 0.0
+    scheduled_start_at: datetime | None = None
+    work_completed_at: datetime | None = None
+    earnings_released_at: datetime | None = None
 
 
 class ServiceReviewWrite(BaseModel):
@@ -689,6 +873,21 @@ class QuotationOfferWrite(BaseModel):
     estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
 
 
+class QuotationAttachmentRead(BaseModel):
+    """One file on a quotation thread, as either side reads it back."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    file_url: str
+    #: image | file — what to render versus what to offer as a download.
+    file_kind: str
+    file_name: str | None = None
+    caption: str | None = None
+    created_at: datetime
+
+
 class QuotationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -710,6 +909,9 @@ class QuotationRead(BaseModel):
     created_at: datetime
     #: The whole back-and-forth, oldest first, superseded offers included.
     offers: list[QuotationOfferRead] = []
+    #: Photographs and documents from either side, oldest first. Usually the
+    #: pictures of the job the price is being argued over.
+    attachments: list[QuotationAttachmentRead] = []
     #: Whether *this* reader may accept what is currently on the table.
     #: Computed per-request because it depends on which side is asking --
     #: nobody accepts their own offer.

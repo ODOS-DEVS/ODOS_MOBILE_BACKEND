@@ -13,6 +13,7 @@ out would be far worse.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,9 @@ from app.controllers.notification_controller import create_notification_event
 from app.models import User
 from app.models.service import Booking
 from app.services.push_service import build_push_data, send_expo_push_notification
+
+if TYPE_CHECKING:
+    from app.models.catalog import Store
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,65 @@ def _notify(
         )
     except Exception:
         logger.exception("Failed sending booking push for %s", booking.id)
+
+
+def _notify_about(
+    db: Session,
+    user: User | None,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    icon: str,
+    accent: str,
+    route_type: str,
+    route_target_id: str,
+    push_type: str,
+    extra: dict | None = None,
+    action_label: str | None = None,
+) -> None:
+    """`_notify` for things that are not a booking.
+
+    A provider application and a dispute both need telling about, and neither
+    routes to a booking screen. Same guarantee as `_notify`: a failed
+    notification can never roll back the thing it was announcing.
+    """
+
+    if user is None:
+        return
+
+    event = None
+    try:
+        event = create_notification_event(
+            db,
+            user,
+            kind=kind,
+            title=title,
+            body=body,
+            icon=icon,
+            accent=accent,
+            action_label=action_label,
+            route_type=route_type,
+            route_target_id=route_target_id,
+        )
+    except Exception:
+        logger.exception("Failed recording %s notification for %s", kind, route_target_id)
+
+    try:
+        send_expo_push_notification(
+            user=user,
+            title=title,
+            body=body,
+            data=build_push_data(
+                push_type=push_type,
+                route_type=route_type,
+                route_target_id=route_target_id,
+                notification_event=event,
+                extra=extra or {},
+            ),
+        )
+    except Exception:
+        logger.exception("Failed sending %s push for %s", kind, route_target_id)
 
 
 def _provider(db: Session, booking: Booking) -> User | None:
@@ -207,3 +270,159 @@ def notify_booking_cancelled(db: Session, booking: Booking, *, by_role: str) -> 
         accent="danger",
         booking=booking,
     )
+
+
+# --------------------------------------------------------------------------
+# Provider applications
+# --------------------------------------------------------------------------
+
+def notify_provider_application_decided(
+    db: Session, store: Store, *, decision: str, reason: str | None
+) -> None:
+    """Tell a vendor what a reviewer decided about their application.
+
+    All three outcomes are worth a notification, including `request_changes`
+    -- especially that one. An application sitting at `changes_requested`
+    with nobody told is indistinguishable from one still in the queue, and
+    the vendor is the only person who can move it.
+    """
+
+    owner = db.get(User, store.vendor_user_id) if store.vendor_user_id else None
+    if owner is None:
+        return
+
+    if decision == "approve":
+        title = "You are approved to offer services"
+        body = "Your service listings can now be published for customers to book."
+        icon, accent, action = "checkmark-circle-outline", "success", "Add a service"
+    elif decision == "request_changes":
+        title = "One more thing on your services application"
+        body = (reason or "").strip() or "A reviewer has asked for more information."
+        icon, accent, action = "information-circle-outline", "info", "Update application"
+    else:
+        title = "Services application not approved"
+        body = (reason or "").strip() or "Your services application was not approved."
+        icon, accent, action = "close-circle-outline", "danger", "Review and reapply"
+
+    _notify_about(
+        db,
+        owner,
+        kind=f"provider_application_{decision}",
+        title=title,
+        body=body,
+        icon=icon,
+        accent=accent,
+        route_type="provider_application",
+        route_target_id=str(store.id),
+        push_type="provider_application",
+        extra={"storeId": str(store.id), "decision": decision},
+        action_label=action,
+    )
+
+
+# --------------------------------------------------------------------------
+# Disputes
+# --------------------------------------------------------------------------
+
+def notify_dispute_raised(db: Session, booking: Booking, *, reference: str) -> None:
+    """A customer has disputed completed work. The provider must answer.
+
+    Deliberately addressed to the provider and not only to support: the
+    quickest resolution to most disputes is the provider replying, and a
+    complaint they never hear about reaches an administrator with one side
+    of the story.
+    """
+
+    _notify_about(
+        db,
+        _provider(db, booking),
+        kind="booking_disputed",
+        title="A booking has been disputed",
+        body=(
+            f"{booking.booking_number} is disputed and your payment is on hold. "
+            "Reply with your account of the work."
+        ),
+        icon="alert-circle-outline",
+        accent="danger",
+        route_type="booking",
+        route_target_id=str(booking.id),
+        push_type="booking_dispute",
+        extra={
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+            "disputeReference": reference,
+        },
+        action_label="Respond",
+    )
+
+
+def notify_dispute_response(db: Session, booking: Booking, *, reference: str) -> None:
+    """The provider has answered. The customer should see it."""
+
+    _notify_about(
+        db,
+        _customer(db, booking),
+        kind="booking_dispute_response",
+        title="Your provider has responded",
+        body=f"There is a reply on your dispute for {booking.booking_number}.",
+        icon="chatbubble-ellipses-outline",
+        accent="info",
+        route_type="booking",
+        route_target_id=str(booking.id),
+        push_type="booking_dispute",
+        extra={
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+            "disputeReference": reference,
+        },
+        action_label="View dispute",
+    )
+
+
+def notify_dispute_resolved(
+    db: Session, booking: Booking, *, reference: str, resolution: str
+) -> None:
+    """Support has settled it. Both sides are told, and told the same thing."""
+
+    if resolution == "completed":
+        customer_body = (
+            f"Your dispute on {booking.booking_number} was settled in the provider's "
+            "favour and the payment has been released."
+        )
+        provider_body = (
+            f"The dispute on {booking.booking_number} was settled in your favour. "
+            "Your payment has been released."
+        )
+    else:
+        customer_body = (
+            f"Your dispute on {booking.booking_number} was upheld and your payment "
+            "is being returned."
+        )
+        provider_body = (
+            f"The dispute on {booking.booking_number} was upheld and the payment has "
+            "been returned to the customer."
+        )
+
+    for user, body in (
+        (_customer(db, booking), customer_body),
+        (_provider(db, booking), provider_body),
+    ):
+        _notify_about(
+            db,
+            user,
+            kind="booking_dispute_resolved",
+            title="Dispute resolved",
+            body=body,
+            icon="shield-checkmark-outline",
+            accent="info",
+            route_type="booking",
+            route_target_id=str(booking.id),
+            push_type="booking_dispute",
+            extra={
+                "bookingId": str(booking.id),
+                "bookingNumber": booking.booking_number,
+                "disputeReference": reference,
+                "resolution": resolution,
+            },
+            action_label="View booking",
+        )

@@ -703,16 +703,23 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
     return response.content, content_type.split(";")[0].strip()
 
 
-async def save_chat_attachment_upload(upload: UploadFile) -> tuple[str, str, str | None]:
+async def save_chat_attachment_upload(
+    upload: UploadFile, *, folder: str = "chat/attachments"
+) -> tuple[str, str, str | None]:
     """Upload a chat attachment (image, voice note, or document) and
     classify it. Returns (secure_url, attachment_type, original_filename).
 
     Images are routed through the already-audited image path (magic-byte
     verified against the declared type). Audio and documents get a
     declared-content-type allowlist, a size cap, and — for documents where a
-    signature is well known (PDF) — a magic-byte check too."""
+    signature is well known (PDF) — a magic-byte check too.
+
+    `folder` is the storage destination. It defaults to the chat folder this
+    was written for, so existing callers are unchanged; quotation threads and
+    dispute evidence pass their own. The validation is the reason to share
+    this rather than copy it -- a second implementation of "is this really a
+    PDF" is a second place to get it wrong."""
     content_type = (upload.content_type or "").lower()
-    folder = "chat/attachments"
 
     if content_type in ALLOWED_IMAGE_CONTENT_TYPES:
         url = await save_image_upload(upload, folder=folder)
