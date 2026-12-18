@@ -287,6 +287,25 @@ class Store(Base):
     provider_portfolio_urls: Mapped[list[str] | None] = mapped_column(
         ARRAY(String(500)), nullable=True
     )
+    #: The trades this provider says they work in, as service category ids.
+    #:
+    #: `vendor_applications.service_category_ids` has always asked this at
+    #: intake and had nowhere to put the answer, so a shop that applied for
+    #: services arrived with its coverage and credentials but not its trades.
+    provider_category_ids: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(100)), nullable=True
+    )
+    #: Why a service-provider application was turned down, shown to the
+    #: vendor so a refusal is something they can act on rather than a status.
+    provider_rejection_reason: Mapped[str | None] = mapped_column(
+        String(500), nullable=True
+    )
+    #: When they applied. Absent on a store switched on before applications
+    #: existed, which is how "pending with nothing to read" is told apart
+    #: from a real submission waiting in the queue.
+    provider_applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # --- What this shop charges to deliver ------------------------------
     # Null means "use whatever the platform default is", which is how every

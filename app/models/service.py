@@ -406,6 +406,12 @@ class ServicePackage(Base):
     #: differently, and a fixed column set would fit photography and fail
     #: plumbing.
     inclusions: Mapped[list[str] | None] = mapped_column(ARRAY(String(200)), nullable=True)
+    #: Smallest order this package is sold in: fifty plates, ten shirts.
+    #: 1 means "one of this", which is what every package meant before
+    #: caterers and printers needed a floor.
+    min_quantity: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="true", nullable=False
     )

@@ -9,7 +9,7 @@ import uuid
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.booking_payment_controller import (
@@ -19,17 +19,24 @@ from app.controllers.booking_payment_controller import (
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
+    add_service_images,
     assign_booking_member,
     confirm_booking_work,
     create_customer_booking,
     create_provider_service,
     create_quotation_request,
+    create_service_addon,
+    create_service_package,
     create_service_review,
     create_team_member,
     decline_customer_quotation,
+    delete_service_addon,
+    delete_service_image,
+    delete_service_package,
     enable_provider_services,
     get_booking,
     get_booking_hold,
+    get_owned_service,
     get_public_service,
     get_service_slots,
     list_availability_rules,
@@ -41,6 +48,9 @@ from app.controllers.service_controller import (
     list_provider_services,
     list_provider_team,
     list_public_team,
+    list_service_addons,
+    list_service_images,
+    list_service_packages,
     provider_services_state,
     quote_service,
     remove_team_member,
@@ -48,8 +58,11 @@ from app.controllers.service_controller import (
     search_services,
     send_provider_quotation,
     set_service_status,
+    submit_provider_application,
     transition_booking,
     update_provider_service,
+    update_service_addon,
+    update_service_package,
     update_team_member,
 )
 from app.core.auth import get_current_user
@@ -65,14 +78,20 @@ from app.schemas.service import (
     BookingQuoteRequest,
     BookingRead,
     BookingTransitionRequest,
+    ProviderApplicationWrite,
     ProviderServicesState,
     PublicTeamMemberRead,
     QuotationAcceptWrite,
     QuotationRead,
     QuotationRequestWrite,
     QuotationSendWrite,
+    ServiceAddonRead,
+    ServiceAddonWrite,
     ServiceCategoryRead,
     ServiceDetailRead,
+    ServiceImageRead,
+    ServicePackageRead,
+    ServicePackageWrite,
     ServiceReviewRead,
     ServiceReviewWrite,
     ServiceSummaryRead,
@@ -316,6 +335,23 @@ def post_enable_services(
     return enable_provider_services(db, current_user)
 
 
+@vendor_router.post("/apply", response_model=ProviderServicesState)
+def post_provider_application(
+    payload: ProviderApplicationWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Ask to be listed as a service provider.
+
+    Switching services on gives a vendor a workspace; this asks for standing.
+    Until it is approved they may draft listings but not submit them, which
+    `set_service_status` enforces rather than trusting the client.
+
+    Re-applying after a refusal is the expected path, not an error.
+    """
+    return submit_provider_application(db, payload, current_user)
+
+
 @vendor_router.get("", response_model=list[ServiceSummaryRead])
 def get_my_services(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -331,6 +367,23 @@ def post_service(
     db: Session = Depends(get_db),
 ):
     return create_provider_service(db, payload, current_user)
+
+
+@vendor_router.get("/{service_id}", response_model=ServiceDetailRead)
+def get_my_service(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """One of this provider's own listings, in full.
+
+    The public detail route refuses anything not already live, so a provider
+    had no way to read back their own draft. The list route answers with
+    summaries, which omit description, payment timing and coverage -- so the
+    edit form opened those blank and saved them blank, quietly wiping a
+    description because someone corrected a title.
+    """
+    return get_owned_service(db, service_id, current_user)
 
 
 @vendor_router.patch("/{service_id}", response_model=ServiceDetailRead)
@@ -363,6 +416,163 @@ def get_availability(
 ):
     """The service's current weekly pattern, so an editor can load before it replaces."""
     return list_availability_rules(db, service_id, current_user)
+
+
+# --- Photographs of the work ---------------------------------------------
+#
+# The storefront card has had a 4:3 image slot since the marketplace was
+# built, and nothing could fill it. For a trade, seeing the work is the
+# decision -- a description is a poor substitute, and far harder to write
+# than a photograph is to take.
+
+@vendor_router.get("/{service_id}/images", response_model=list[ServiceImageRead])
+def get_service_images(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_service_images(db, service_id, current_user)
+
+
+@vendor_router.post(
+    "/{service_id}/images",
+    response_model=list[ServiceImageRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_service_images(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    images: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+):
+    """Add photographs to a listing.
+
+    Appends, so adding one photo of this week's job does not drop the rest.
+    Uploads run concurrently -- phone originals are large, and doing them in
+    series is what put the product form over a proxy's idle timeout.
+    """
+    return await add_service_images(db, service_id, images, current_user)
+
+
+@vendor_router.delete(
+    "/{service_id}/images/{image_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_image(
+    service_id: str,
+    image_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    delete_service_image(db, service_id, image_id, current_user)
+
+
+# --- Packages and add-ons -------------------------------------------------
+#
+# The pricing engine has priced both since it was written. Until now nothing
+# could create one, so a trade sold as a menu -- which here is most of them --
+# had one base price and no way to say what it bought.
+
+@vendor_router.get(
+    "/{service_id}/packages", response_model=list[ServicePackageRead]
+)
+def get_service_packages(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_service_packages(db, service_id, current_user)
+
+
+@vendor_router.post(
+    "/{service_id}/packages",
+    response_model=ServicePackageRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_service_package(
+    service_id: str,
+    payload: ServicePackageWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return create_service_package(db, service_id, payload, current_user)
+
+
+@vendor_router.put(
+    "/{service_id}/packages/{package_id}", response_model=ServicePackageRead
+)
+def put_service_package(
+    service_id: str,
+    package_id: str,
+    payload: ServicePackageWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return update_service_package(db, service_id, package_id, payload, current_user)
+
+
+@vendor_router.delete(
+    "/{service_id}/packages/{package_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_package(
+    service_id: str,
+    package_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Removed, or deactivated if a booking already names it.
+
+    A package on a past booking is part of that record; deleting it would
+    leave the booking describing work nobody can look up.
+    """
+    delete_service_package(db, service_id, package_id, current_user)
+
+
+@vendor_router.get("/{service_id}/addons", response_model=list[ServiceAddonRead])
+def get_service_addons(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_service_addons(db, service_id, current_user)
+
+
+@vendor_router.post(
+    "/{service_id}/addons",
+    response_model=ServiceAddonRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_service_addon(
+    service_id: str,
+    payload: ServiceAddonWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return create_service_addon(db, service_id, payload, current_user)
+
+
+@vendor_router.put(
+    "/{service_id}/addons/{addon_id}", response_model=ServiceAddonRead
+)
+def put_service_addon(
+    service_id: str,
+    addon_id: str,
+    payload: ServiceAddonWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return update_service_addon(db, service_id, addon_id, payload, current_user)
+
+
+@vendor_router.delete(
+    "/{service_id}/addons/{addon_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_addon(
+    service_id: str,
+    addon_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    delete_service_addon(db, service_id, addon_id, current_user)
 
 
 @vendor_router.put(

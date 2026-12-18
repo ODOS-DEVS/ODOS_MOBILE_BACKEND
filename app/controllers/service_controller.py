@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -28,19 +28,25 @@ from app.models import User
 from app.models.catalog import Store
 from app.models.service import (
     Booking,
+    BookingAddon,
     ProviderTeamMember,
     Service,
+    ServiceAddon,
     ServiceAvailabilityException,
     ServiceAvailabilityRule,
     ServiceCategory,
+    ServiceImage,
+    ServicePackage,
     ServiceQuotation,
     ServiceReview,
 )
+from app.services.media_service import remove_media_file, save_image_uploads
 from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
     BookingRequest,
     SlotTakenError,
+    commit_or_slot_taken,
     create_booking_safely,
     record_status_change,
 )
@@ -360,7 +366,16 @@ def transition_booking(
     if booking.status == "completed" and booking.work_completed_at is None:
         start_hold(booking)
 
-    db.commit()
+    # Accepting a request for a time already confirmed collides with
+    # `ix_bookings_no_overlap`, exactly as a second insert would. The
+    # constraint is doing its job -- the slot is never double-booked -- but
+    # without this the provider was shown "Something went wrong on our end"
+    # and had no way to learn that the time had simply gone.
+    try:
+        commit_or_slot_taken(db)
+    except SlotTakenError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     db.refresh(booking)
 
     # Announced after the commit, for the same reason as above: the state
@@ -423,6 +438,41 @@ def _owned_service(db: Session, service_id: str, user: User) -> Service:
     return service
 
 
+def _provider_state(store: Store | None) -> dict:
+    """One answer to "where does this vendor stand", used by every caller.
+
+    `applied` is deliberately not the same question as `verification ==
+    "pending"`. A store switched on before applications existed is pending
+    with nothing behind it; telling those two apart is what stops an
+    administrator staring at an empty queue row and a vendor waiting on a
+    review that was never going to come.
+    """
+
+    if store is None:
+        return {
+            "has_store": False,
+            "services_enabled": False,
+            "verification": "unverified",
+            "applied": False,
+            "applied_at": None,
+            "can_submit_listings": False,
+            "rejection_reason": None,
+        }
+
+    verification = store.provider_verification or "unverified"
+    return {
+        "has_store": True,
+        "services_enabled": "services" in (store.offerings or []),
+        "verification": verification,
+        "applied": store.provider_applied_at is not None,
+        "applied_at": store.provider_applied_at,
+        # The gate. Drafting is always allowed; putting a listing in front of
+        # the public is not, until a person has checked who this is.
+        "can_submit_listings": verification == "verified",
+        "rejection_reason": store.provider_rejection_reason,
+    }
+
+
 def provider_services_state(db: Session, current_user: User) -> dict:
     """Whether this vendor can list services yet, and why not.
 
@@ -434,13 +484,7 @@ def provider_services_state(db: Session, current_user: User) -> dict:
     """
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
-    if store is None:
-        return {"has_store": False, "services_enabled": False, "verification": "unverified"}
-    return {
-        "has_store": True,
-        "services_enabled": "services" in (store.offerings or []),
-        "verification": store.provider_verification or "unverified",
-    }
+    return _provider_state(store)
 
 
 def enable_provider_services(db: Session, current_user: User) -> dict:
@@ -450,13 +494,13 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
     so a product-only shop had no route to offering work at all and the
     services page was a dead end for them.
 
-    Safe to self-serve because approval happens per listing, not per store --
-    `set_service_status` refuses "active" from a provider, so every listing
-    still needs an admin before the public can see it. Turning this on only
-    grants the ability to draft one and submit it.
+    Switching on grants a workspace, not standing. It no longer marks the
+    store `pending`: that used to put a row in the review queue with no
+    application behind it, so an administrator was asked to approve a
+    provider who had answered no questions. Applying is now its own act --
+    see `submit_provider_application` -- and only that sets `pending`.
 
-    Also marks the store's provider verification `pending`, which is what puts
-    it in the admin review queue that already counts exactly this.
+    Idempotent, and never moves anyone backwards.
     """
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
@@ -466,17 +510,53 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
     offerings = list(store.offerings or [])
     if "services" not in offerings:
         store.offerings = [*offerings, "services"]
-    # Only ever moves someone forward: a store an admin has already verified
-    # must not be knocked back to pending by toggling this.
-    if (store.provider_verification or "unverified") == "unverified":
-        store.provider_verification = "pending"
     db.commit()
     db.refresh(store)
-    return {
-        "has_store": True,
-        "services_enabled": "services" in (store.offerings or []),
-        "verification": store.provider_verification or "unverified",
-    }
+    return _provider_state(store)
+
+
+def submit_provider_application(db: Session, payload, current_user: User) -> dict:
+    """The vendor asks to be listed as a service provider.
+
+    Deliberately short, because this shop is already a vetted ODOS vendor:
+    their Ghana Card and business certificate were checked at intake and
+    nothing here asks for them again. What it collects is only what is new --
+    which trades, how long, where they work, and evidence of the work itself.
+
+    Re-applying after a refusal is allowed and expected: the reason is
+    cleared as the new answers go in, so a vendor who fixes what was wrong
+    is not arguing with a stale message.
+
+    An already-verified provider editing their details stays verified. Being
+    checked once should not have to be earned again for a corrected phone
+    number, and the alternative -- dropping them to pending on every edit --
+    would quietly take their listings off the public catalogue.
+    """
+
+    store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
+    if store is None:
+        raise _forbidden("You do not manage a store.")
+
+    if "services" not in (store.offerings or []):
+        raise _bad_request("Switch services on for your shop before applying.")
+
+    store.provider_headline = payload.headline
+    store.provider_bio = payload.bio
+    store.provider_years_experience = payload.years_experience
+    store.provider_category_ids = payload.category_ids
+    store.provider_service_areas = payload.service_areas
+    store.provider_location_modes = payload.location_modes
+    store.provider_credentials = payload.credentials
+    store.provider_portfolio_urls = payload.portfolio_urls
+
+    store.provider_applied_at = datetime.now(UTC)
+    store.provider_rejection_reason = None
+    if (store.provider_verification or "unverified") != "verified":
+        store.provider_verification = "pending"
+
+    db.commit()
+    db.refresh(store)
+    return _provider_state(store)
 
 
 def list_provider_services(db: Session, current_user: User) -> list[Service]:
@@ -537,6 +617,24 @@ def set_service_status(
 
     service = _owned_service(db, service_id, current_user)
 
+    # The provider gate. Drafting and editing are always open -- a vendor
+    # waiting on review should be building, not blocked -- but asking for a
+    # listing to be published requires that a person has checked who this is.
+    #
+    # Covers un-pausing too, deliberately: that path skips review entirely,
+    # so without it a provider whose verification was withdrawn could put a
+    # listing back in front of customers by pausing and un-pausing it.
+    if new_status == "pending_review":
+        store = db.get(Store, service.store_id)
+        verification = (store.provider_verification or "unverified") if store else "unverified"
+        if verification != "verified":
+            raise _bad_request(
+                "ODOS needs to approve you as a service provider before your "
+                "listings can go live. You can keep working on this as a draft."
+                if verification == "pending"
+                else "Apply to offer services before putting a listing in front of customers."
+            )
+
     # Paused listings go straight back to active: they were approved once and
     # pausing is a provider's own business, not a re-review trigger.
     if new_status == "pending_review" and service.status == "paused":
@@ -546,6 +644,268 @@ def set_service_status(
     db.commit()
     db.refresh(service)
     return service
+
+
+def get_owned_service(db: Session, service_id: str, user: User) -> Service:
+    """A provider reading back their own listing, whatever its status.
+
+    Thin wrapper over `_owned_service` so the route layer does not reach for
+    a private helper, and so the eager loads the detail schema needs are
+    declared in one place.
+    """
+    service = _owned_service(db, service_id, user)
+    # Touch the collections the response model serialises, while the session
+    # is still open.
+    _ = service.packages, service.addons, service.images
+    return service
+
+
+# --------------------------------------------------------------------------
+# Packages and add-ons
+# --------------------------------------------------------------------------
+#
+# The pricing engine has always understood both -- `_package_for` and
+# `_price_addons` in service_pricing.py price them, and `ServicePackageRead`
+# has always returned them. Nothing could create one. A provider whose trade
+# is sold as a menu, which in this market is most of them, had a single
+# `base_price` and no way to say what it bought.
+
+
+def _unique_child_slug(existing: list, title: str) -> str:
+    """A slug unique within one service, not globally.
+
+    Two different providers may both offer "Wash and blow-dry", and should:
+    these rows are scoped to a service, so only collisions inside it matter.
+    """
+    base = _slugify(title)
+    taken = {row.slug for row in existing}
+    if base not in taken:
+        return base
+    for n in range(2, 100):
+        candidate = f"{base}-{n}"
+        if candidate not in taken:
+            return candidate
+    return f"{base}-{secrets.token_hex(3)}"
+
+
+def list_service_packages(db: Session, service_id: str, user: User) -> list[ServicePackage]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.packages, key=lambda p: (p.sort_order, p.title))
+
+
+def create_service_package(
+    db: Session, service_id: str, payload, user: User
+) -> ServicePackage:
+    service = _owned_service(db, service_id, user)
+    package = ServicePackage(
+        service_id=service.id,
+        slug=_unique_child_slug(service.packages, payload.title),
+        title=payload.title.strip(),
+        description=(payload.description or "").strip() or None,
+        price=payload.price,
+        duration_minutes=payload.duration_minutes,
+        inclusions=payload.inclusions or [],
+        min_quantity=payload.min_quantity,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    db.add(package)
+    db.commit()
+    db.refresh(package)
+    return package
+
+
+def update_service_package(
+    db: Session, service_id: str, package_id: str, payload, user: User
+) -> ServicePackage:
+    service = _owned_service(db, service_id, user)
+    package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
+    if package is None:
+        raise _not_found("Package not found.")
+
+    package.title = payload.title.strip()
+    package.description = (payload.description or "").strip() or None
+    package.price = payload.price
+    package.duration_minutes = payload.duration_minutes
+    package.inclusions = payload.inclusions or []
+    package.min_quantity = payload.min_quantity
+    package.is_active = payload.is_active
+    package.sort_order = payload.sort_order
+    db.commit()
+    db.refresh(package)
+    return package
+
+
+def delete_service_package(
+    db: Session, service_id: str, package_id: str, user: User
+) -> None:
+    """Remove a package, unless a booking already refers to it.
+
+    A package named on a past booking is part of that record. Deleting it
+    would leave the booking describing work nobody can look up, so a package
+    in use is deactivated instead -- it stops being offered and stays
+    readable.
+    """
+    service = _owned_service(db, service_id, user)
+    package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
+    if package is None:
+        raise _not_found("Package not found.")
+
+    in_use = db.scalar(
+        select(func.count())
+        .select_from(Booking)
+        .where(Booking.package_id == package.id)
+    )
+    if in_use:
+        package.is_active = False
+        db.commit()
+        return
+
+    db.delete(package)
+    db.commit()
+
+
+def list_service_addons(db: Session, service_id: str, user: User) -> list[ServiceAddon]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.addons, key=lambda a: (a.sort_order, a.title))
+
+
+def create_service_addon(db: Session, service_id: str, payload, user: User) -> ServiceAddon:
+    service = _owned_service(db, service_id, user)
+    addon = ServiceAddon(
+        service_id=service.id,
+        slug=_unique_child_slug(service.addons, payload.title),
+        title=payload.title.strip(),
+        description=(payload.description or "").strip() or None,
+        price=payload.price,
+        duration_minutes=payload.duration_minutes,
+        max_quantity=payload.max_quantity,
+        is_active=payload.is_active,
+        sort_order=payload.sort_order,
+    )
+    db.add(addon)
+    db.commit()
+    db.refresh(addon)
+    return addon
+
+
+def update_service_addon(
+    db: Session, service_id: str, addon_id: str, payload, user: User
+) -> ServiceAddon:
+    service = _owned_service(db, service_id, user)
+    addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
+    if addon is None:
+        raise _not_found("Extra not found.")
+
+    addon.title = payload.title.strip()
+    addon.description = (payload.description or "").strip() or None
+    addon.price = payload.price
+    addon.duration_minutes = payload.duration_minutes
+    addon.max_quantity = payload.max_quantity
+    addon.is_active = payload.is_active
+    addon.sort_order = addon.sort_order if payload.sort_order is None else payload.sort_order
+    db.commit()
+    db.refresh(addon)
+    return addon
+
+
+def delete_service_addon(db: Session, service_id: str, addon_id: str, user: User) -> None:
+    """Deactivated rather than deleted when a booking names it, for the same
+    reason as a package: the booking's own record must stay readable."""
+    service = _owned_service(db, service_id, user)
+    addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
+    if addon is None:
+        raise _not_found("Extra not found.")
+
+    in_use = db.scalar(
+        select(func.count())
+        .select_from(BookingAddon)
+        .where(BookingAddon.addon_id == addon.id)
+    )
+    if in_use:
+        addon.is_active = False
+        db.commit()
+        return
+
+    db.delete(addon)
+    db.commit()
+
+
+# --------------------------------------------------------------------------
+# Photographs of the work
+# --------------------------------------------------------------------------
+#
+# `ServiceImage` has existed, with a read schema and a `4:3` slot on the
+# storefront card waiting for it, since the services marketplace was built.
+# Nothing ever created one -- there was no upload route and no service
+# function -- so every listing in the catalogue rendered as a coloured
+# initials block. For a trade, seeing the work *is* the decision.
+
+#: Enough for a portfolio, few enough to keep one request inside a proxy's
+#: idle timeout. The uploads run concurrently; see `save_image_uploads`.
+MAX_SERVICE_IMAGES = 10
+
+
+async def add_service_images(
+    db: Session, service_id: str, uploads, user: User
+) -> list[ServiceImage]:
+    """Append photographs to a listing.
+
+    Appends rather than replaces: a provider adding one photo of this week's
+    job should not lose the other nine. Replacing is what the delete route is
+    for.
+    """
+    service = _owned_service(db, service_id, user)
+
+    existing = len(service.images or [])
+    room = MAX_SERVICE_IMAGES - existing
+    if room <= 0:
+        raise _bad_request(
+            f"A listing can show {MAX_SERVICE_IMAGES} photos. Remove one to add another."
+        )
+
+    urls = await save_image_uploads(list(uploads)[:room], folder="services/listings")
+    if not urls:
+        raise _bad_request("No photo was received.")
+
+    start = max((image.sort_order for image in service.images or []), default=-1) + 1
+    created: list[ServiceImage] = []
+    for offset, url in enumerate(urls):
+        image = ServiceImage(
+            service_id=service.id,
+            image_url=url,
+            sort_order=start + offset,
+        )
+        db.add(image)
+        created.append(image)
+
+    db.commit()
+    for image in created:
+        db.refresh(image)
+    return created
+
+
+def list_service_images(db: Session, service_id: str, user: User) -> list[ServiceImage]:
+    service = _owned_service(db, service_id, user)
+    return sorted(service.images or [], key=lambda i: (i.sort_order, str(i.id)))
+
+
+def delete_service_image(db: Session, service_id: str, image_id: str, user: User) -> None:
+    """Remove a photo, and the file behind it.
+
+    Unlike a package, an image is not referenced by any booking, so there is
+    nothing to keep readable -- and leaving the file on the host after the row
+    is gone is how storage bills grow without anyone noticing.
+    """
+    service = _owned_service(db, service_id, user)
+    image = next((i for i in (service.images or []) if str(i.id) == str(image_id)), None)
+    if image is None:
+        raise _not_found("Photo not found.")
+
+    if image.image_url:
+        remove_media_file(image.image_url)
+    db.delete(image)
+    db.commit()
 
 
 def list_provider_bookings(

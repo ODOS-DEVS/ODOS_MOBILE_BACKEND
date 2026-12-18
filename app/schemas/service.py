@@ -9,7 +9,7 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 import uuid
 from datetime import date, datetime, time
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.service import (
     BOOKING_TYPES,
@@ -73,6 +73,7 @@ class ServicePackageRead(BaseModel):
     price: float
     duration_minutes: int | None = None
     inclusions: list[str] | None = None
+    min_quantity: int = 1
     sort_order: int = 0
 
 
@@ -87,6 +88,45 @@ class ServiceAddonRead(BaseModel):
     duration_minutes: int = 0
     max_quantity: int = 1
     sort_order: int = 0
+
+
+class ServicePackageWrite(BaseModel):
+    """One line on a provider's menu.
+
+    For most Ghanaian trades the packages *are* the pricing: a braider has a
+    menu, not a rate. `inclusions` is what the customer actually reads --
+    "hair included", "wash before braiding" -- and is the difference between
+    a price and an offer.
+    """
+
+    title: str = Field(min_length=2, max_length=140)
+    description: str | None = Field(default=None, max_length=1000)
+    price: float = Field(ge=0)
+    #: Stored in minutes, written by the UI as "half a day". Optional: plenty
+    #: of work has no predictable length.
+    duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 14)
+    #: What the customer gets, one line each.
+    inclusions: list[str] = Field(default_factory=list, max_length=20)
+    #: Smallest order: fifty plates, ten shirts.
+    min_quantity: int = Field(default=1, ge=1, le=10_000)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=999)
+
+
+class ServiceAddonWrite(BaseModel):
+    """An extra a customer can add to a booking.
+
+    Separate from a package because it is chosen *alongside* one, may be
+    taken more than once, and adds its own time to the job.
+    """
+
+    title: str = Field(min_length=2, max_length=140)
+    description: str | None = Field(default=None, max_length=1000)
+    price: float = Field(ge=0)
+    duration_minutes: int = Field(default=0, ge=0, le=60 * 24)
+    max_quantity: int = Field(default=1, ge=1, le=100)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=999)
 
 
 class ServiceImageRead(BaseModel):
@@ -460,6 +500,115 @@ class ProviderServicesState(BaseModel):
     #: unverified | pending | verified. Services can be drafted as soon as
     #: they are enabled; this tracks the separate store-level review.
     verification: str
+    #: Whether an application has actually been submitted. Not the same as
+    #: `verification == "pending"`: stores switched on before applications
+    #: existed sit pending with nothing behind them, and those vendors need
+    #: to be invited to apply rather than told to wait.
+    applied: bool = False
+    applied_at: datetime | None = None
+    #: The gate, stated rather than inferred. Drafting is always allowed.
+    can_submit_listings: bool = False
+    #: Why an application was turned down, so a refusal is actionable.
+    rejection_reason: str | None = None
+
+
+class ProviderApplicationWrite(BaseModel):
+    """What a vendor answers to be listed as a service provider.
+
+    Short on purpose. This shop is already a vetted ODOS vendor -- identity
+    and business registration were checked at intake -- so nothing here asks
+    for a Ghana Card or a certificate of incorporation again. It collects
+    only what is new: the trades, the coverage, and evidence of the work.
+
+    Everything is optional except the trades and a headline, because a
+    half-finished application that can be saved and improved beats a
+    complete one that is never started.
+    """
+
+    headline: str = Field(min_length=3, max_length=160)
+    bio: str | None = Field(default=None, max_length=2000)
+    years_experience: int | None = Field(default=None, ge=0, le=80)
+    #: Service category ids. At least one: an administrator reviewing this
+    #: needs to know what trade they are being asked to vouch for.
+    category_ids: list[str] = Field(min_length=1, max_length=12)
+    service_areas: list[str] = Field(default_factory=list, max_length=40)
+    location_modes: list[str] = Field(default_factory=list, max_length=3)
+    #: Free text, one per line in the UI: "Certified by GhIE", "NVTI Grade 1".
+    credentials: list[str] = Field(default_factory=list, max_length=12)
+    #: Photographs of finished work. For most trades this is the application.
+    portfolio_urls: list[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("location_modes")
+    @classmethod
+    def known_location_modes(cls, value: list[str]) -> list[str]:
+        unknown = sorted(set(value) - set(LOCATION_MODES))
+        if unknown:
+            raise ValueError(f"Unknown location option: {', '.join(unknown)}.")
+        return value
+
+
+class ProviderApplicationRead(BaseModel):
+    """One provider application, as an administrator reviews it.
+
+    Flattened off `stores` rather than given its own table: the answers are
+    the provider's current profile, and keeping a separate copy would let the
+    two drift so that what was approved is not what the public then sees.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    store_id: str = Field(validation_alias="id")
+    store_name: str = Field(validation_alias="title")
+    slug: str
+    verification: str = Field(validation_alias="provider_verification")
+    applied_at: datetime | None = Field(default=None, validation_alias="provider_applied_at")
+    headline: str | None = Field(default=None, validation_alias="provider_headline")
+    bio: str | None = Field(default=None, validation_alias="provider_bio")
+    years_experience: int | None = Field(
+        default=None, validation_alias="provider_years_experience"
+    )
+    category_ids: list[str] = Field(
+        default_factory=list, validation_alias="provider_category_ids"
+    )
+    service_areas: list[str] = Field(
+        default_factory=list, validation_alias="provider_service_areas"
+    )
+    location_modes: list[str] = Field(
+        default_factory=list, validation_alias="provider_location_modes"
+    )
+    credentials: list[str] = Field(
+        default_factory=list, validation_alias="provider_credentials"
+    )
+    portfolio_urls: list[str] = Field(
+        default_factory=list, validation_alias="provider_portfolio_urls"
+    )
+    rejection_reason: str | None = Field(
+        default=None, validation_alias="provider_rejection_reason"
+    )
+
+    @field_validator(
+        "category_ids", "service_areas", "location_modes", "credentials", "portfolio_urls",
+        mode="before",
+    )
+    @classmethod
+    def none_is_empty(cls, value):
+        """These columns are nullable; a list is what every caller wants."""
+        return value or []
+
+
+class ProviderApplicationDecision(BaseModel):
+    """An administrator's answer to one application."""
+
+    approved: bool
+    #: Required when turning one down. A refusal a vendor cannot act on
+    #: just produces a re-application identical to the first.
+    reason: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def reason_required_when_refusing(self):
+        if not self.approved and not (self.reason or "").strip():
+            raise ValueError("Say why the application was turned down.")
+        return self
 
 
 class ServiceReviewWrite(BaseModel):
