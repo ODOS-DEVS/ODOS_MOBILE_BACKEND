@@ -66,20 +66,36 @@ class PriceQuote:
 
 
 def _package_for(service: Service, package_id: str | None) -> ServicePackage | None:
-    if service.pricing_model != "package":
-        if package_id:
+    """The package this booking is for, if the service is sold that way.
+
+    A menu is authoritative wherever one exists. `pricing_model` used to be
+    the only thing consulted, which meant a provider who listed packages on a
+    service still marked `starting_at` produced a listing that showed prices
+    it would not honour: the customer chose "Basic, GH₵1,500", the quote was
+    refused for naming a package, the client fell back to `base_price`, and
+    the page quoted GH₵1,000 for the thing it had just been told cost more.
+
+    Each refusal says the true reason. A retired package is retired whatever
+    the model is, and conflating that with "this service has no menu" sends
+    the customer to look for an option that is simply no longer offered.
+    """
+
+    if package_id:
+        for package in service.packages:
+            if str(package.id) == str(package_id):
+                if not package.is_active:
+                    raise PricingError("That package is no longer offered.")
+                return package
+        if not service.packages:
             raise PricingError("This service is not sold as packages.")
-        return None
+        raise PricingError("That package does not belong to this service.")
 
-    if not package_id:
+    # Nothing named. Only a service sold *as* packages insists on one; a
+    # provider advertising "from GH₵1,000" alongside bundles may still be
+    # booked at the plain rate.
+    if service.pricing_model == "package" and any(p.is_active for p in service.packages):
         raise PricingError("Choose a package to continue.")
-
-    for package in service.packages:
-        if str(package.id) == str(package_id):
-            if not package.is_active:
-                raise PricingError("That package is no longer offered.")
-            return package
-    raise PricingError("That package does not belong to this service.")
+    return None
 
 
 def _base_amount(
@@ -91,9 +107,13 @@ def _base_amount(
 
     model = service.pricing_model
 
-    if model == "package":
-        assert package is not None  # guaranteed by _package_for
+    # A chosen package is what was chosen, whatever the model says. The
+    # model only decides what happens when none was named.
+    if package is not None:
         return round_money(package.price), package.duration_minutes
+
+    if model == "package":
+        raise PricingError("Choose a package to continue.")
 
     if model == "hourly":
         if hours is None or hours <= 0:
