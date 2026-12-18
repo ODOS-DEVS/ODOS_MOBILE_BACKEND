@@ -819,6 +819,67 @@ class ServiceQuotation(Base):
     )
 
 
+    #: Every bid, oldest first. Superseded ones included -- see the offer
+    #: model for why the losing numbers are kept.
+    offers: Mapped[list["ServiceQuotationOffer"]] = relationship(
+        back_populates="quotation",
+        cascade="all, delete-orphan",
+        order_by="ServiceQuotationOffer.created_at",
+    )
+
+
+class ServiceQuotationOffer(Base):
+    """One bid in a quotation's back-and-forth.
+
+    Services used to hold a single price: the provider named it, the customer
+    took it or left it. Work is not bought that way here -- "three bedrooms
+    needs two coats and I supply the paint" gets answered with "I'll buy the
+    paint myself", and the price that ends the conversation is rarely the one
+    that opened it.
+
+    Same shape and vocabulary as `negotiation_offers` on the product side, so
+    a customer haggling over a sofa and over a paint job meets one idea of
+    what an offer is.
+
+    Superseded rows are kept rather than deleted. The movement between numbers
+    is what makes a final price feel settled instead of imposed, and a thread
+    that shows only the last offer reads as a demand.
+    """
+
+    __tablename__ = "service_quotation_offers"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    quotation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("service_quotations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    #: Null once an account is deleted; `actor_role` still says which side
+    #: this came from, so the history stays readable.
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: customer | provider
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="GHS", nullable=False)
+    #: Why this number. Scope is what the argument is actually about.
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    estimated_duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: pending | accepted | rejected | withdrawn | superseded
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    responded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    quotation: Mapped["ServiceQuotation"] = relationship(back_populates="offers")
+
+
 class ServiceReview(Base):
     """A review tied to one completed booking.
 
