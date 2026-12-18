@@ -31,7 +31,10 @@ from app.services.service_availability import (
     AvailabilityError,
     assert_slot_bookable,
 )
-from app.services.service_booking_state import assert_transition
+from app.services.service_booking_state import (
+    BookingTransitionError,
+    assert_transition,
+)
 from app.services.service_pricing import (
     AddonSelection,
     PriceQuote,
@@ -120,6 +123,23 @@ def _validate_location(service: Service, request: BookingRequest) -> None:
         raise BookingError("Add the address the provider should come to.")
 
 
+def _requires_payment_before_confirming(booking: Booking) -> bool:
+    """Whether confirming this booking would hold a slot against no money.
+
+    True only when the service is sold upfront and nothing has been collected.
+    A free consultation has nothing to pay and must stay confirmable, and a
+    booking that is already part-paid has a real payment behind it.
+    """
+
+    service = booking.service
+    timing = getattr(service, "payment_timing", "upfront") if service else "upfront"
+    if timing != "upfront":
+        return False
+    if (booking.total_amount or 0) <= 0:
+        return False
+    return (booking.amount_paid or 0) <= 0
+
+
 def record_status_change(
     db: Session,
     booking: Booking,
@@ -133,6 +153,29 @@ def record_status_change(
     """Move a booking, enforcing the state machine, and log who did it."""
 
     assert_transition(booking.status, to_status, actor_role=actor_role)
+
+    # A booking paid for upfront may not reach `confirmed` with nothing held.
+    #
+    # The state machine allows `pending_provider -> confirmed` because some
+    # services are settled after the work, and for those acceptance alone is
+    # enough to hold the slot. On a service that takes payment upfront that
+    # same move skips the payment entirely: the vendor's "Accept booking"
+    # confirmed a GH₵0 booking, the customer was never asked to pay, and the
+    # provider later marked work complete against an empty escrow.
+    #
+    # Enforced here rather than by hiding a button, because the button is not
+    # the authority and a second client would reintroduce it. `system` is
+    # exempt: that is payment verification itself, which is the one path that
+    # legitimately confirms a booking, and it has just taken the money.
+    if (
+        to_status == "confirmed"
+        and actor_role not in ("system", "admin")
+        and _requires_payment_before_confirming(booking)
+    ):
+        raise BookingTransitionError(
+            "This booking has not been paid for. Accept it and ask the customer "
+            "to pay, and it confirms itself once the payment lands."
+        )
 
     event = BookingStatusEvent(
         booking_id=booking.id,

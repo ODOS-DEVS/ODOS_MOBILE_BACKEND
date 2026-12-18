@@ -487,6 +487,11 @@ class BookingRead(BaseModel):
     package_id: uuid.UUID | None = None
     package_title: str | None = None
     service_title: str | None = None
+    #: upfront | free. Decides whether the provider may accept a booking
+    #: straight to confirmed, or must ask for payment first.
+    payment_timing: str = "upfront"
+    #: Who the job is for. No contact details: those stay behind the chat.
+    customer_name: str | None = None
     #: Whether the customer has already left their one review. Defaulted so an
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
@@ -936,6 +941,10 @@ class QuotationRead(BaseModel):
     quoted_amount: float | None = None
     budget_amount: float | None = None
     package_id: uuid.UUID | None = None
+    #: Who is asking, and which tier they started from. The provider's queue
+    #: showed a brief with neither, so three enquiries were indistinguishable.
+    customer_name: str | None = None
+    package_title: str | None = None
     currency: str
     provider_message: str | None = None
     estimated_duration_minutes: int | None = None

@@ -717,7 +717,11 @@ class Booking(Base):
 
     service: Mapped["Service"] = relationship()
     store: Mapped["Store"] = relationship()
-    customer: Mapped["User"] = relationship(foreign_keys=[customer_user_id])
+    #: selectin: the name is serialised on every row of the provider's queue,
+    #: and a lazy load here is one query per booking.
+    customer: Mapped["User"] = relationship(
+        foreign_keys=[customer_user_id], lazy="selectin"
+    )
     addons: Mapped[list["BookingAddon"]] = relationship(
         back_populates="booking", cascade="all, delete-orphan"
     )
@@ -776,6 +780,28 @@ class Booking(Base):
     @property
     def service_title(self) -> str | None:
         return self.service.title if self.service is not None else None
+
+    @property
+    def customer_name(self) -> str | None:
+        """Who the job is for.
+
+        The provider's queue listed "Booking BKG-123456" and nothing else, so
+        six bookings were indistinguishable without opening each. Shown to the
+        provider doing the work and to the customer themselves; it carries no
+        contact details, which stay behind the chat thread.
+        """
+        return getattr(self.customer, "full_name", None)
+
+    @property
+    def payment_timing(self) -> str:
+        """How this service is paid for, carried onto the booking.
+
+        The vendor's queue needs it to know whether accepting outright would
+        hold a slot against no money -- the move the server now refuses. Read
+        from the listing rather than frozen on the row: it only decides which
+        button to offer, and the server has the final say either way.
+        """
+        return getattr(self.service, "payment_timing", "upfront") or "upfront"
 
     @property
     def has_review(self) -> bool:
@@ -914,6 +940,28 @@ class ServiceQuotation(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
+
+    #: Eagerly loaded: the provider's enquiry queue shows who is asking and
+    #: which tier they started from on every row, and a lazy load here is two
+    #: queries per enquiry on a page that lists two hundred.
+    customer: Mapped["User"] = relationship(lazy="selectin", viewonly=True)
+    package: Mapped["ServicePackage | None"] = relationship(
+        lazy="selectin", viewonly=True
+    )
+
+    @property
+    def customer_name(self) -> str | None:
+        """Who is asking.
+
+        The queue showed a brief with no name attached, so a provider
+        answering three enquiries could not tell which conversation was
+        which.
+        """
+        return getattr(self.customer, "full_name", None)
+
+    @property
+    def package_title(self) -> str | None:
+        return self.package.title if self.package is not None else None
 
     #: Every bid, oldest first. Superseded ones included -- see the offer
     #: model for why the losing numbers are kept.

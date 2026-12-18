@@ -16,7 +16,7 @@ fake session does not have at all.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -90,11 +90,11 @@ def package_service(db, make_user, make_vendor_wallet):
 def _request(service, customer, **overrides):
     from app.services.service_booking_service import BookingRequest
 
-    fields = dict(
-        service_id=service.id,
-        customer_user_id=customer.id,
-        package_id=None,
-    )
+    fields = {
+        "service_id": service.id,
+        "customer_user_id": customer.id,
+        "package_id": None,
+    }
     fields.update(overrides)
     return BookingRequest(**fields)
 
@@ -360,3 +360,98 @@ def test_a_service_with_no_duration_offers_no_slots(db, package_service):
         db, service.id, day=date.today() + timedelta(days=1), package_id=str(basic.id)
     )
     assert slots == []
+
+# --- a booking must never be confirmed with nothing held -------------------
+
+
+class TestPaymentCannotBeSkipped:
+    """The vendor's "Accept booking" confirmed an unpaid booking outright.
+
+    The state machine permits `pending_provider -> confirmed` because some
+    services are settled after the work. On a service sold upfront that same
+    move skips payment entirely: the slot is held, the customer is never asked
+    to pay, and the provider later marks work complete against an empty
+    escrow. BKG-217642 on staging is one of these.
+    """
+
+    def test_a_provider_cannot_confirm_an_unpaid_upfront_booking(
+        self, db, package_service
+    ):
+        from app.services.service_booking_service import record_status_change
+        from app.services.service_booking_state import BookingTransitionError
+
+        service, customer, basic, _ = package_service
+        booking = _booking_awaiting_provider(db, service, customer, basic)
+
+        with pytest.raises(BookingTransitionError, match="not been paid"):
+            record_status_change(
+                db,
+                booking,
+                to_status="confirmed",
+                actor_role="provider",
+                actor_user_id=service.vendor_user_id,
+            )
+        assert booking.status == "pending_provider"
+
+    def test_the_provider_may_still_accept_and_ask_for_payment(
+        self, db, package_service
+    ):
+        from app.services.service_booking_service import record_status_change
+
+        service, customer, basic, _ = package_service
+        booking = _booking_awaiting_provider(db, service, customer, basic)
+
+        record_status_change(
+            db,
+            booking,
+            to_status="pending_payment",
+            actor_role="provider",
+            actor_user_id=service.vendor_user_id,
+        )
+        assert booking.status == "pending_payment"
+
+    def test_payment_verification_may_confirm(self, db, package_service):
+        """`system` is the one actor that legitimately confirms, because it
+        has just taken the money."""
+        from app.services.service_booking_service import record_status_change
+
+        service, customer, basic, _ = package_service
+        booking = _booking_awaiting_provider(db, service, customer, basic)
+        booking.status = "pending_payment"
+        booking.amount_paid = 1500.0
+        db.flush()
+
+        record_status_change(
+            db, booking, to_status="confirmed", actor_role="system"
+        )
+        assert booking.status == "confirmed"
+
+    def test_a_free_booking_is_still_confirmable(self, db, package_service):
+        """A consultation has nothing to pay; the guard must not block it."""
+        from app.services.service_booking_service import record_status_change
+
+        service, customer, basic, _ = package_service
+        booking = _booking_awaiting_provider(db, service, customer, basic)
+        booking.total_amount = 0.0
+        db.flush()
+
+        record_status_change(
+            db,
+            booking,
+            to_status="confirmed",
+            actor_role="provider",
+            actor_user_id=service.vendor_user_id,
+        )
+        assert booking.status == "confirmed"
+
+
+def _booking_awaiting_provider(db, service, customer, package):
+    from app.services.service_booking_service import create_booking
+
+    booking = create_booking(
+        db, service, _request(service, customer, package_id=str(package.id))
+    )
+    db.flush()
+    assert booking.status == "pending_provider"
+    assert booking.amount_paid == 0
+    return booking
