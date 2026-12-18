@@ -644,6 +644,20 @@ def set_service_status(
     return service
 
 
+def get_owned_service(db: Session, service_id: str, user: User) -> Service:
+    """A provider reading back their own listing, whatever its status.
+
+    Thin wrapper over `_owned_service` so the route layer does not reach for
+    a private helper, and so the eager loads the detail schema needs are
+    declared in one place.
+    """
+    service = _owned_service(db, service_id, user)
+    # Touch the collections the response model serialises, while the session
+    # is still open.
+    _ = service.packages, service.addons, service.images
+    return service
+
+
 # --------------------------------------------------------------------------
 # Packages and add-ons
 # --------------------------------------------------------------------------

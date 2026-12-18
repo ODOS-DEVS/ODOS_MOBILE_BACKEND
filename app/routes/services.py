@@ -34,6 +34,7 @@ from app.controllers.service_controller import (
     enable_provider_services,
     get_booking,
     get_booking_hold,
+    get_owned_service,
     get_public_service,
     get_service_slots,
     list_availability_rules,
@@ -362,6 +363,23 @@ def post_service(
     db: Session = Depends(get_db),
 ):
     return create_provider_service(db, payload, current_user)
+
+
+@vendor_router.get("/{service_id}", response_model=ServiceDetailRead)
+def get_my_service(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """One of this provider's own listings, in full.
+
+    The public detail route refuses anything not already live, so a provider
+    had no way to read back their own draft. The list route answers with
+    summaries, which omit description, payment timing and coverage -- so the
+    edit form opened those blank and saved them blank, quietly wiping a
+    description because someone corrected a title.
+    """
+    return get_owned_service(db, service_id, current_user)
 
 
 @vendor_router.patch("/{service_id}", response_model=ServiceDetailRead)
