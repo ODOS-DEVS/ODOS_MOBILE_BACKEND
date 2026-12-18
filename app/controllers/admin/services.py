@@ -200,6 +200,55 @@ def set_provider_verification(
     return store
 
 
+def list_provider_applications(
+    db: Session, *, verification: str = "pending", limit: int = 100
+) -> list[Store]:
+    """Providers waiting on a decision, oldest ask first.
+
+    Ordered by when they applied rather than by name, because a queue people
+    are waiting in should be worked in the order they joined it. Stores that
+    were switched on before applications existed have no `provider_applied_at`
+    and sort last -- there is nothing to read on them, so they are not what an
+    administrator should be looking at first.
+    """
+
+    stmt = (
+        select(Store)
+        .where(Store.provider_verification == verification)
+        .order_by(Store.provider_applied_at.asc().nullslast())
+        .limit(limit)
+    )
+    return list(db.scalars(stmt))
+
+
+def decide_provider_application(
+    db: Session, store_id: str, *, approved: bool, reason: str | None
+) -> Store:
+    """Approve a provider, or turn them down with something they can act on.
+
+    A refusal sets `unverified`, not a separate rejected state: the vendor's
+    next move is to fix what was wrong and apply again, and a terminal status
+    would make that look like an appeal. The reason is kept so the services
+    page can show it, and is cleared on approval so a verified provider is
+    never carrying an old complaint.
+    """
+
+    store = db.get(Store, store_id)
+    if store is None:
+        raise _not_found("Store not found.")
+
+    if approved:
+        store.provider_verification = "verified"
+        store.provider_rejection_reason = None
+    else:
+        store.provider_verification = "unverified"
+        store.provider_rejection_reason = (reason or "").strip() or None
+
+    db.commit()
+    db.refresh(store)
+    return store
+
+
 def set_store_offerings(db: Session, store_id: str, offerings: list[str]) -> Store:
     """Switch products and/or services on for a store."""
 

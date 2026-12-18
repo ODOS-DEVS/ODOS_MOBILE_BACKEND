@@ -48,6 +48,7 @@ from app.controllers.service_controller import (
     search_services,
     send_provider_quotation,
     set_service_status,
+    submit_provider_application,
     transition_booking,
     update_provider_service,
     update_team_member,
@@ -65,6 +66,7 @@ from app.schemas.service import (
     BookingQuoteRequest,
     BookingRead,
     BookingTransitionRequest,
+    ProviderApplicationWrite,
     ProviderServicesState,
     PublicTeamMemberRead,
     QuotationAcceptWrite,
@@ -314,6 +316,23 @@ def post_enable_services(
     submit it for review.
     """
     return enable_provider_services(db, current_user)
+
+
+@vendor_router.post("/apply", response_model=ProviderServicesState)
+def post_provider_application(
+    payload: ProviderApplicationWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Ask to be listed as a service provider.
+
+    Switching services on gives a vendor a workspace; this asks for standing.
+    Until it is approved they may draft listings but not submit them, which
+    `set_service_status` enforces rather than trusting the client.
+
+    Re-applying after a refusal is the expected path, not an error.
+    """
+    return submit_provider_application(db, payload, current_user)
 
 
 @vendor_router.get("", response_model=list[ServiceSummaryRead])

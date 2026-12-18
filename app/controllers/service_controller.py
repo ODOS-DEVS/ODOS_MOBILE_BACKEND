@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -433,6 +433,41 @@ def _owned_service(db: Session, service_id: str, user: User) -> Service:
     return service
 
 
+def _provider_state(store: Store | None) -> dict:
+    """One answer to "where does this vendor stand", used by every caller.
+
+    `applied` is deliberately not the same question as `verification ==
+    "pending"`. A store switched on before applications existed is pending
+    with nothing behind it; telling those two apart is what stops an
+    administrator staring at an empty queue row and a vendor waiting on a
+    review that was never going to come.
+    """
+
+    if store is None:
+        return {
+            "has_store": False,
+            "services_enabled": False,
+            "verification": "unverified",
+            "applied": False,
+            "applied_at": None,
+            "can_submit_listings": False,
+            "rejection_reason": None,
+        }
+
+    verification = store.provider_verification or "unverified"
+    return {
+        "has_store": True,
+        "services_enabled": "services" in (store.offerings or []),
+        "verification": verification,
+        "applied": store.provider_applied_at is not None,
+        "applied_at": store.provider_applied_at,
+        # The gate. Drafting is always allowed; putting a listing in front of
+        # the public is not, until a person has checked who this is.
+        "can_submit_listings": verification == "verified",
+        "rejection_reason": store.provider_rejection_reason,
+    }
+
+
 def provider_services_state(db: Session, current_user: User) -> dict:
     """Whether this vendor can list services yet, and why not.
 
@@ -444,13 +479,7 @@ def provider_services_state(db: Session, current_user: User) -> dict:
     """
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
-    if store is None:
-        return {"has_store": False, "services_enabled": False, "verification": "unverified"}
-    return {
-        "has_store": True,
-        "services_enabled": "services" in (store.offerings or []),
-        "verification": store.provider_verification or "unverified",
-    }
+    return _provider_state(store)
 
 
 def enable_provider_services(db: Session, current_user: User) -> dict:
@@ -460,13 +489,13 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
     so a product-only shop had no route to offering work at all and the
     services page was a dead end for them.
 
-    Safe to self-serve because approval happens per listing, not per store --
-    `set_service_status` refuses "active" from a provider, so every listing
-    still needs an admin before the public can see it. Turning this on only
-    grants the ability to draft one and submit it.
+    Switching on grants a workspace, not standing. It no longer marks the
+    store `pending`: that used to put a row in the review queue with no
+    application behind it, so an administrator was asked to approve a
+    provider who had answered no questions. Applying is now its own act --
+    see `submit_provider_application` -- and only that sets `pending`.
 
-    Also marks the store's provider verification `pending`, which is what puts
-    it in the admin review queue that already counts exactly this.
+    Idempotent, and never moves anyone backwards.
     """
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
@@ -476,17 +505,53 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
     offerings = list(store.offerings or [])
     if "services" not in offerings:
         store.offerings = [*offerings, "services"]
-    # Only ever moves someone forward: a store an admin has already verified
-    # must not be knocked back to pending by toggling this.
-    if (store.provider_verification or "unverified") == "unverified":
-        store.provider_verification = "pending"
     db.commit()
     db.refresh(store)
-    return {
-        "has_store": True,
-        "services_enabled": "services" in (store.offerings or []),
-        "verification": store.provider_verification or "unverified",
-    }
+    return _provider_state(store)
+
+
+def submit_provider_application(db: Session, payload, current_user: User) -> dict:
+    """The vendor asks to be listed as a service provider.
+
+    Deliberately short, because this shop is already a vetted ODOS vendor:
+    their Ghana Card and business certificate were checked at intake and
+    nothing here asks for them again. What it collects is only what is new --
+    which trades, how long, where they work, and evidence of the work itself.
+
+    Re-applying after a refusal is allowed and expected: the reason is
+    cleared as the new answers go in, so a vendor who fixes what was wrong
+    is not arguing with a stale message.
+
+    An already-verified provider editing their details stays verified. Being
+    checked once should not have to be earned again for a corrected phone
+    number, and the alternative -- dropping them to pending on every edit --
+    would quietly take their listings off the public catalogue.
+    """
+
+    store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
+    if store is None:
+        raise _forbidden("You do not manage a store.")
+
+    if "services" not in (store.offerings or []):
+        raise _bad_request("Switch services on for your shop before applying.")
+
+    store.provider_headline = payload.headline
+    store.provider_bio = payload.bio
+    store.provider_years_experience = payload.years_experience
+    store.provider_category_ids = payload.category_ids
+    store.provider_service_areas = payload.service_areas
+    store.provider_location_modes = payload.location_modes
+    store.provider_credentials = payload.credentials
+    store.provider_portfolio_urls = payload.portfolio_urls
+
+    store.provider_applied_at = datetime.now(UTC)
+    store.provider_rejection_reason = None
+    if (store.provider_verification or "unverified") != "verified":
+        store.provider_verification = "pending"
+
+    db.commit()
+    db.refresh(store)
+    return _provider_state(store)
 
 
 def list_provider_services(db: Session, current_user: User) -> list[Service]:
@@ -546,6 +611,24 @@ def set_service_status(
         raise _bad_request("You cannot set that status.")
 
     service = _owned_service(db, service_id, current_user)
+
+    # The provider gate. Drafting and editing are always open -- a vendor
+    # waiting on review should be building, not blocked -- but asking for a
+    # listing to be published requires that a person has checked who this is.
+    #
+    # Covers un-pausing too, deliberately: that path skips review entirely,
+    # so without it a provider whose verification was withdrawn could put a
+    # listing back in front of customers by pausing and un-pausing it.
+    if new_status == "pending_review":
+        store = db.get(Store, service.store_id)
+        verification = (store.provider_verification or "unverified") if store else "unverified"
+        if verification != "verified":
+            raise _bad_request(
+                "ODOS needs to approve you as a service provider before your "
+                "listings can go live. You can keep working on this as a draft."
+                if verification == "pending"
+                else "Apply to offer services before putting a listing in front of customers."
+            )
 
     # Paused listings go straight back to active: they were approved once and
     # pausing is a provider's own business, not a re-review trigger.

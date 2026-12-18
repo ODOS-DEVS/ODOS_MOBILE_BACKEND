@@ -15,8 +15,10 @@ from sqlalchemy.orm import Session
 from app.controllers.admin.services import (
     create_category,
     deactivate_category,
+    decide_provider_application,
     list_all_categories,
     list_bookings_for_admin,
+    list_provider_applications,
     list_services_for_admin,
     resolve_dispute,
     services_marketplace_overview,
@@ -30,6 +32,8 @@ from app.core.database import get_db
 from app.models import User
 from app.schemas.service import (
     BookingRead,
+    ProviderApplicationDecision,
+    ProviderApplicationRead,
     ServiceCategoryRead,
     ServiceCategoryWrite,
     ServiceDetailRead,
@@ -126,6 +130,38 @@ def post_listing_status(
 
 
 # --- Providers ------------------------------------------------------------
+
+@router.get("/providers/applications", response_model=list[ProviderApplicationRead])
+def get_provider_applications(
+    _: RequireVendorsAdmin,
+    verification: Annotated[str, Query()] = "pending",
+    db: Session = Depends(get_db),
+):
+    """The provider review queue, oldest ask first.
+
+    Defaults to `pending` because that is the work. Pass `verified` or
+    `unverified` to audit decisions already made.
+    """
+    return list_provider_applications(db, verification=verification)
+
+
+@router.post("/providers/{store_id}/decision", response_model=ProviderApplicationRead)
+def post_provider_decision(
+    store_id: str,
+    _: RequireVendorsAdmin,
+    payload: ProviderApplicationDecision,
+    db: Session = Depends(get_db),
+):
+    """Approve a provider, or turn them down with a reason they can act on.
+
+    Distinct from the older `/verification` endpoint, which sets the flag
+    directly and carries no explanation. That one stays for corrections; this
+    is the one the queue uses.
+    """
+    return decide_provider_application(
+        db, store_id, approved=payload.approved, reason=payload.reason
+    )
+
 
 @router.post("/providers/{store_id}/verification")
 def post_provider_verification(
