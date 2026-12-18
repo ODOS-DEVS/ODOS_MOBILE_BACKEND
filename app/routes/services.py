@@ -16,6 +16,7 @@ from app.controllers.booking_payment_controller import (
     create_booking_checkout,
     verify_booking_payment_for_user,
 )
+from app.services.service_quotation_service import can_accept
 from app.controllers.service_controller import (
     accept_customer_quotation,
     add_availability_exception,
@@ -631,12 +632,29 @@ def post_quotation_request(
     return create_quotation_request(db, service_id, payload, current_user)
 
 
+def _with_acceptability(quotation, actor_role: str) -> QuotationRead:
+    """Attach "can you accept this" to a row in a list.
+
+    The rule -- nobody accepts their own offer -- depends on who is reading,
+    so it cannot be a column. Computing it here keeps the client from
+    re-deriving it from `actor_role` and getting it subtly different.
+    """
+    body = QuotationRead.model_validate(quotation)
+    body.can_accept = can_accept(quotation, actor_role=actor_role)
+    return body
+
+
 @quotations_router.get("", response_model=list[QuotationRead])
 def get_my_quotations(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return list_my_quotations(db, current_user)
+    # `can_accept` is per reader, so the list has to answer it too --
+    # otherwise the account page shows a live offer with no way to take it.
+    return [
+        _with_acceptability(q, "customer")
+        for q in list_my_quotations(db, current_user)
+    ]
 
 
 @quotations_router.get("/{quotation_id}", response_model=QuotationRead)
@@ -704,7 +722,10 @@ def get_provider_quotations(
     status_filter: str | None = Query(default=None, alias="status"),
     db: Session = Depends(get_db),
 ):
-    return list_provider_quotations(db, current_user, status_filter=status_filter)
+    return [
+        _with_acceptability(q, "provider")
+        for q in list_provider_quotations(db, current_user, status_filter=status_filter)
+    ]
 
 
 @vendor_router.post("/quotations/{quotation_id}/send", response_model=QuotationRead)
