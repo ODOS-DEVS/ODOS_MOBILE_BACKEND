@@ -53,13 +53,22 @@ def request_quotation(
     preferred_date=None,
     location_mode: str | None = None,
     location_city: str | None = None,
+    budget_amount: float | None = None,
+    package_id=None,
 ) -> ServiceQuotation:
-    """A customer asks what a described job would cost."""
+    """A customer asks what a described job would cost.
+
+    Allowed on any active listing, not only the quote-first ones. Asking a
+    question is not the same act as booking: `booking_type` decides how the
+    work is *bought*, and letting it also decide whether a customer may
+    enquire is what sent every shopper on a bookable service into the bare
+    chat, where nothing was tracked, nothing reached the provider's enquiry
+    queue, and no price could be proposed. "Ask before you book" is a
+    pre-sales question and every listing should be able to receive one.
+    """
 
     if service.status != "active":
         raise QuotationError("This service is not currently available.")
-    if service.booking_type not in ("quote", "consultation"):
-        raise QuotationError("This service is booked directly, not by quotation.")
     if not brief or not brief.strip():
         raise QuotationError("Describe what you need so the provider can price it.")
 
@@ -88,6 +97,8 @@ def request_quotation(
         preferred_date=preferred_date,
         location_mode=location_mode,
         location_city=location_city,
+        budget_amount=budget_amount,
+        package_id=package_id,
         currency=service.currency,
     )
     db.add(quotation)

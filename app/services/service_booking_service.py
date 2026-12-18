@@ -75,6 +75,11 @@ class BookingRequest:
     location_address: str | None = None
     location_city: str | None = None
     customer_note: str | None = None
+    #: When the customer would like it, for services with no slot to pick.
+    preferred_date: object | None = None
+    preferred_time_window: str | None = None
+    #: Client-generated, one per attempt. See `Booking.idempotency_key`.
+    idempotency_key: str | None = None
 
 
 def _generate_booking_number(db: Session) -> str:
@@ -217,6 +222,9 @@ def create_booking(
         location_address=request.location_address,
         location_city=request.location_city,
         customer_note=request.customer_note,
+        preferred_date=request.preferred_date,
+        preferred_time_window=request.preferred_time_window,
+        idempotency_key=request.idempotency_key,
         currency=quote.currency,
         base_amount=quote.base_amount,
         addons_amount=quote.addons_amount,
@@ -271,8 +279,39 @@ SLOT_OVERLAP_CONSTRAINT = "ix_bookings_no_overlap"
 SLOT_TAKEN_MESSAGE = "That time is already booked. Please choose another slot."
 
 
+#: The partial unique index behind `Booking.idempotency_key`.
+IDEMPOTENCY_CONSTRAINT = "uq_bookings_customer_idempotency"
+
+
 def _is_slot_collision(exc: IntegrityError) -> bool:
     return SLOT_OVERLAP_CONSTRAINT in str(exc.orig)
+
+
+def is_idempotency_collision(exc: IntegrityError) -> bool:
+    """Whether this failure is a replay of a booking already made.
+
+    Not an error in any sense the customer should hear about: it means the
+    same attempt arrived twice and the first one won. The caller returns the
+    booking that exists rather than reporting a failure for a booking that
+    succeeded.
+    """
+
+    return IDEMPOTENCY_CONSTRAINT in str(exc.orig)
+
+
+def find_by_idempotency_key(
+    db: Session, *, customer_user_id, idempotency_key: str | None
+) -> Booking | None:
+    """The booking this attempt already made, if it made one."""
+
+    if not idempotency_key:
+        return None
+    return db.scalar(
+        select(Booking).where(
+            Booking.customer_user_id == customer_user_id,
+            Booking.idempotency_key == idempotency_key,
+        )
+    )
 
 
 def commit_or_slot_taken(db: Session) -> None:

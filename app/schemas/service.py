@@ -15,6 +15,7 @@ from app.models.service import (
     BOOKING_TYPES,
     LOCATION_MODES,
     PAYMENT_TIMINGS,
+    PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
 )
 from app.services.service_disputes import (
@@ -303,16 +304,32 @@ class BookingQuoteRequest(BaseModel):
 
 class BookingCreate(BookingQuoteRequest):
     start_at: datetime | None = None
+    #: What the customer asked for when there was no slot to pick. A
+    #: by-request service has no appointment length, so the calendar cannot
+    #: offer times -- but the customer still has a day in mind, and throwing
+    #: it away means the provider asks again in chat.
+    preferred_date: date | None = None
+    preferred_time_window: str | None = None
     location_mode: str | None = None
     location_address: str | None = Field(default=None, max_length=500)
     location_city: str | None = Field(default=None, max_length=120)
     customer_note: str | None = Field(default=None, max_length=2000)
+    #: Client-generated, one per booking attempt. Replaying it returns the
+    #: booking already made instead of making a second one.
+    idempotency_key: str | None = Field(default=None, max_length=64)
 
     @field_validator("location_mode")
     @classmethod
     def known_location_mode(cls, value: str | None) -> str | None:
         if value is not None and value not in LOCATION_MODES:
             raise ValueError("Unknown location option.")
+        return value
+
+    @field_validator("preferred_time_window")
+    @classmethod
+    def known_window(cls, value: str | None) -> str | None:
+        if value is not None and value not in PREFERRED_TIME_WINDOWS:
+            raise ValueError("Unknown time window.")
         return value
 
 
@@ -460,6 +477,16 @@ class BookingRead(BaseModel):
     confirmed_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
+    #: What the customer asked for when there was no slot to pick. The vendor
+    #: queue showed "No time scheduled yet" on bookings that had been dated,
+    #: because nothing carried the answer back out.
+    preferred_date: date | None = None
+    preferred_time_window: str | None = None
+    #: The tier bought, so a booking can be read without re-fetching the
+    #: listing and guessing which package the amount corresponds to.
+    package_id: uuid.UUID | None = None
+    package_title: str | None = None
+    service_title: str | None = None
     #: Whether the customer has already left their one review. Defaulted so an
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
@@ -821,6 +848,12 @@ class QuotationRequestWrite(BaseModel):
     preferred_date: date | None = None
     location_mode: str | None = None
     location_city: str | None = Field(default=None, max_length=120)
+    #: Optional, and deliberately not a cap on the quote. A provider who knows
+    #: the budget can propose the job that fits it instead of guessing high.
+    budget_amount: float | None = Field(default=None, ge=0)
+    #: The tier the customer was looking at when they asked. "Like your
+    #: Standard but for two rooms" is the commonest shape of enquiry there is.
+    package_id: uuid.UUID | None = None
 
     @field_validator("location_mode")
     @classmethod
@@ -901,6 +934,8 @@ class QuotationRead(BaseModel):
     location_mode: str | None = None
     location_city: str | None = None
     quoted_amount: float | None = None
+    budget_amount: float | None = None
+    package_id: uuid.UUID | None = None
     currency: str
     provider_message: str | None = None
     estimated_duration_minutes: int | None = None

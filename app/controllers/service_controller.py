@@ -22,6 +22,7 @@ from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.models import User
@@ -55,6 +56,8 @@ from app.services.service_booking_service import (
     SlotTakenError,
     commit_or_slot_taken,
     create_booking_safely,
+    find_by_idempotency_key,
+    is_idempotency_collision,
     record_status_change,
 )
 from app.services.service_booking_state import BookingTransitionError
@@ -281,6 +284,17 @@ def create_customer_booking(
 ) -> Booking:
     service = get_public_service(db, service_id)
 
+    # One click, one booking. Checked before doing any work: a replay is the
+    # same attempt arriving twice, not a second booking, and the customer
+    # should get back the one they already made.
+    existing = find_by_idempotency_key(
+        db,
+        customer_user_id=current_user.id,
+        idempotency_key=payload.idempotency_key,
+    )
+    if existing is not None:
+        return existing
+
     request = BookingRequest(
         service_id=service.id,
         customer_user_id=current_user.id,
@@ -295,6 +309,9 @@ def create_customer_booking(
         location_address=payload.location_address,
         location_city=payload.location_city,
         customer_note=payload.customer_note,
+        preferred_date=payload.preferred_date,
+        preferred_time_window=payload.preferred_time_window,
+        idempotency_key=payload.idempotency_key,
     )
 
     try:
@@ -303,6 +320,20 @@ def create_customer_booking(
         # 409: the request was valid, the world moved. A client can retry
         # with a different slot, which a 400 would not suggest.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        # Two identical requests raced past the lookup above. The first won;
+        # hand back its booking rather than reporting a failure for a
+        # booking that actually exists.
+        db.rollback()
+        if is_idempotency_collision(exc):
+            raced = find_by_idempotency_key(
+                db,
+                customer_user_id=current_user.id,
+                idempotency_key=payload.idempotency_key,
+            )
+            if raced is not None:
+                return raced
+        raise
     except BookingError as exc:
         raise _bad_request(str(exc)) from exc
 
@@ -324,7 +355,7 @@ def list_my_bookings(
     stmt = (
         select(Booking)
         .where(Booking.customer_user_id == current_user.id)
-        .options(selectinload(Booking.addons))
+        .options(selectinload(Booking.addons), selectinload(Booking.service))
         .order_by(Booking.created_at.desc())
         .limit(min(limit, 100))
     )
@@ -339,7 +370,7 @@ def _load_booking_for(db: Session, booking_id: uuid.UUID, user: User) -> tuple[B
     booking = db.scalar(
         select(Booking)
         .where(Booking.id == booking_id)
-        .options(selectinload(Booking.addons), selectinload(Booking.status_history))
+        .options(selectinload(Booking.addons), selectinload(Booking.service), selectinload(Booking.status_history))
     )
     if booking is None:
         raise _not_found("Booking not found.")
@@ -962,7 +993,7 @@ def list_provider_bookings(
     stmt = (
         select(Booking)
         .where(Booking.store_id == store.id)
-        .options(selectinload(Booking.addons))
+        .options(selectinload(Booking.addons), selectinload(Booking.service))
         .order_by(Booking.scheduled_start_at.asc().nulls_last(), Booking.created_at.desc())
         .limit(min(limit, 200))
     )
@@ -1512,6 +1543,8 @@ def create_quotation_request(
             preferred_date=payload.preferred_date,
             location_mode=payload.location_mode,
             location_city=payload.location_city,
+            budget_amount=payload.budget_amount,
+            package_id=payload.package_id,
         )
     except QuotationError as exc:
         raise _bad_request(str(exc)) from exc

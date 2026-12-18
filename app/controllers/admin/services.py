@@ -317,7 +317,7 @@ def list_bookings_for_admin(
 ) -> list[Booking]:
     stmt = (
         select(Booking)
-        .options(selectinload(Booking.addons))
+        .options(selectinload(Booking.addons), selectinload(Booking.service))
         .order_by(Booking.created_at.desc())
         .limit(min(limit, 200))
         .offset(max(offset, 0))

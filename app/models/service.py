@@ -107,6 +107,17 @@ BOOKING_STATUSES = (
     "disputed",
 )
 
+#: When a customer would like a by-request job done, when there is no slot to
+#: pick. Deliberately coarse: a trade quoting "sometime Tuesday morning" is
+#: being honest, and asking them to commit to 09:15 before they have seen the
+#: job produces a diary nobody keeps.
+PREFERRED_TIME_WINDOWS = (
+    "morning",
+    "afternoon",
+    "evening",
+    "any",
+)
+
 #: Statuses that occupy the provider's calendar. The overlap constraint is
 #: written against exactly this set, so a declined or expired booking frees
 #: its slot immediately.
@@ -551,6 +562,18 @@ class Booking(Base):
             "OR scheduled_end_at > scheduled_start_at",
             name="ck_bookings_schedule_order",
         ),
+        CheckConstraint(
+            "preferred_time_window IS NULL OR preferred_time_window IN "
+            "('morning','afternoon','evening','any')",
+            name="ck_bookings_preferred_time_window",
+        ),
+        Index(
+            "uq_bookings_customer_idempotency",
+            "customer_user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
         Index("ix_bookings_customer_status", "customer_user_id", "status"),
         Index("ix_bookings_store_status", "store_id", "status"),
         Index("ix_bookings_service_start", "service_id", "scheduled_start_at"),
@@ -594,6 +617,17 @@ class Booking(Base):
     timezone_name: Mapped[str] = mapped_column(
         String(60), nullable=False, default="Africa/Accra", server_default="Africa/Accra"
     )
+
+    #: What the customer asked for when there was no slot to pick.
+    #:
+    #: A by-request service has no appointment length, so the calendar cannot
+    #: offer times and `scheduled_start_at` stays null until the provider
+    #: agrees one. Without these two the customer's answer to "when?" was
+    #: thrown away: the vendor's queue showed "No time scheduled yet" on a
+    #: booking the customer had in fact dated, and had to ask again in chat.
+    preferred_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: morning | afternoon | evening | any
+    preferred_time_window: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     location_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     location_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -661,6 +695,19 @@ class Booking(Base):
     #: customer_confirmed | auto_released | admin_released -- why it paid out.
     earnings_release_reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
+    #: One click, one booking.
+    #:
+    #: The client sends a key it generated for this attempt; a repeat of the
+    #: same key returns the booking already made rather than making a second.
+    #: A disabled button is not enough on its own -- a double tap, a flaky
+    #: connection retried by the browser, or a customer refreshing the payment
+    #: page all arrive as two identical requests, and the slot constraint only
+    #: catches the subset that collide on time.
+    #:
+    #: Scoped per customer by `uq_bookings_customer_idempotency`: keys are
+    #: client-generated, so one customer's key must never match another's row.
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -707,6 +754,28 @@ class Booking(Base):
     review: Mapped["ServiceReview | None"] = relationship(
         lazy="selectin", viewonly=True
     )
+
+    #: The tier bought. Viewonly and selectin: `BookingRead` serialises its
+    #: title on every row, and a lazy load here is one query per booking on
+    #: every list page.
+    package: Mapped["ServicePackage | None"] = relationship(
+        lazy="selectin", viewonly=True
+    )
+
+    @property
+    def package_title(self) -> str | None:
+        """What the customer actually bought, in the provider's words.
+
+        Read from the live package rather than copied onto the booking. A
+        renamed tier should read correctly in the customer's history; the
+        *price* is what must never move, and that is already frozen on the
+        row.
+        """
+        return self.package.title if self.package is not None else None
+
+    @property
+    def service_title(self) -> str | None:
+        return self.service.title if self.service is not None else None
 
     @property
     def has_review(self) -> bool:
@@ -785,6 +854,9 @@ class ServiceQuotation(Base):
         CheckConstraint(
             "quoted_amount IS NULL OR quoted_amount >= 0", name="ck_quotations_amount"
         ),
+        CheckConstraint(
+            "budget_amount IS NULL OR budget_amount >= 0", name="ck_quotations_budget"
+        ),
         Index("ix_quotations_store_status", "store_id", "status"),
     )
 
@@ -807,6 +879,21 @@ class ServiceQuotation(Base):
     preferred_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     location_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     location_city: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    #: What the customer has to spend, if they chose to say.
+    #:
+    #: Optional and deliberately unenforced -- it does not cap the quote. A
+    #: provider who knows the budget can propose the job that fits it instead
+    #: of guessing high and losing the work, or say early that it cannot be
+    #: done for that, which saves both sides a week.
+    budget_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: The package the customer started from, when they picked one before
+    #: asking. SET NULL rather than CASCADE: a provider retiring a tier must
+    #: not delete the enquiry that referenced it.
+    package_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("service_packages.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     quoted_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     currency: Mapped[str] = mapped_column(String(10), nullable=False, default="GHS", server_default="GHS")
