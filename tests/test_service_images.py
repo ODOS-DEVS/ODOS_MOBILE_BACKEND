@@ -9,10 +9,16 @@ The upload itself is `save_image_uploads`, already proven by the product
 path and stubbed here. What these cover is what this layer decides: that
 adding appends rather than replaces, that the cap counts what is already
 there, and that deleting a row takes its file with it.
+The upload path is `async`, and this repo declares no async test plugin --
+`pytest-asyncio` happened to be in one developer's virtualenv, which is how
+six tests passed locally and failed in CI. `asyncio.run` drives the coroutine
+directly and needs nothing installed, which is the right trade for six tests:
+a test dependency should not be the thing that decides whether a suite runs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 
@@ -50,6 +56,11 @@ class FakeDb:
 
     def refresh(self, _obj):
         pass
+
+
+def _run(coro):
+    """Drive a coroutine without a test plugin."""
+    return asyncio.run(coro)
 
 
 def make_store() -> Store:
@@ -115,63 +126,58 @@ def stub_remove(monkeypatch):
 # --- adding ----------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_photos_are_added_to_a_listing(stub_upload):
+def test_photos_are_added_to_a_listing(stub_upload):
     store = make_store()
     service = make_service(store)
     db = FakeDb(store, service)
 
-    created = await ctrl.add_service_images(db, service.id, ["a", "b"], user_for(store))
+    created = _run(ctrl.add_service_images(db, service.id, ["a", "b"], user_for(store)))
 
     assert len(created) == 2
     assert stub_upload["folder"] == "services/listings"
     assert [i.sort_order for i in created] == [0, 1]
 
 
-@pytest.mark.asyncio
-async def test_adding_appends_rather_than_replacing(stub_upload):
+def test_adding_appends_rather_than_replacing(stub_upload):
     """A provider adding one photo of this week's job must not lose the
     other nine."""
     store = make_store()
     service = make_service(store, image_count=3)
     db = FakeDb(store, service)
 
-    await ctrl.add_service_images(db, service.id, ["c"], user_for(store))
+    _run(ctrl.add_service_images(db, service.id, ["c"], user_for(store)))
 
     assert len(service.images) == 4
     # Ordering continues from the end rather than colliding with existing rows.
     assert service.images[-1].sort_order == 3
 
 
-@pytest.mark.asyncio
-async def test_the_cap_counts_photos_already_there(stub_upload):
+def test_the_cap_counts_photos_already_there(stub_upload):
     """Eight on the listing plus five offered means three are taken, not
     five -- the limit is per listing, not per upload."""
     store = make_store()
     service = make_service(store, image_count=ctrl.MAX_SERVICE_IMAGES - 2)
     db = FakeDb(store, service)
 
-    await ctrl.add_service_images(db, service.id, ["a", "b", "c", "d"], user_for(store))
+    _run(ctrl.add_service_images(db, service.id, ["a", "b", "c", "d"], user_for(store)))
 
     assert stub_upload["count"] == 2
     assert len(service.images) == ctrl.MAX_SERVICE_IMAGES
 
 
-@pytest.mark.asyncio
-async def test_a_full_listing_says_so_instead_of_silently_dropping(stub_upload):
+def test_a_full_listing_says_so_instead_of_silently_dropping(stub_upload):
     store = make_store()
     service = make_service(store, image_count=ctrl.MAX_SERVICE_IMAGES)
     db = FakeDb(store, service)
 
     with pytest.raises(HTTPException) as caught:
-        await ctrl.add_service_images(db, service.id, ["a"], user_for(store))
+        _run(ctrl.add_service_images(db, service.id, ["a"], user_for(store)))
 
     assert caught.value.status_code == 400
     assert "Remove one" in caught.value.detail
 
 
-@pytest.mark.asyncio
-async def test_an_empty_upload_is_refused(monkeypatch):
+def test_an_empty_upload_is_refused(monkeypatch):
     async def _none(uploads, *, folder):
         return []
 
@@ -180,18 +186,19 @@ async def test_an_empty_upload_is_refused(monkeypatch):
     service = make_service(store)
 
     with pytest.raises(HTTPException) as caught:
-        await ctrl.add_service_images(FakeDb(store, service), service.id, [], user_for(store))
+        _run(ctrl.add_service_images(FakeDb(store, service), service.id, [], user_for(store)))
     assert caught.value.status_code == 400
 
 
-@pytest.mark.asyncio
-async def test_another_vendor_cannot_add_photos_to_your_listing(stub_upload):
+def test_another_vendor_cannot_add_photos_to_your_listing(stub_upload):
     store = make_store()
     service = make_service(store)
 
     with pytest.raises(HTTPException) as caught:
-        await ctrl.add_service_images(
-            FakeDb(store, service), service.id, ["a"], SimpleNamespace(id=uuid.uuid4())
+        _run(
+            ctrl.add_service_images(
+                FakeDb(store, service), service.id, ["a"], SimpleNamespace(id=uuid.uuid4())
+            )
         )
     assert caught.value.status_code == 404
 
