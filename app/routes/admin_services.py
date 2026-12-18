@@ -133,7 +133,11 @@ def post_listing_status(
 
 @router.get("/providers/applications", response_model=list[ProviderApplicationRead])
 def get_provider_applications(
-    _: RequireVendorsAdmin,
+    # Services scope, not vendors: this queue lives on the Services page and
+    # decides who may offer services. Demanding the vendors feature meant an
+    # administrator who could review every listing saw a Providers tab that
+    # could only ever fail.
+    _: RequireServicesAdmin,
     verification: Annotated[str, Query()] = "pending",
     db: Session = Depends(get_db),
 ):
@@ -148,7 +152,7 @@ def get_provider_applications(
 @router.post("/providers/{store_id}/decision", response_model=ProviderApplicationRead)
 def post_provider_decision(
     store_id: str,
-    _: RequireVendorsAdmin,
+    _: RequireServicesAdmin,
     payload: ProviderApplicationDecision,
     db: Session = Depends(get_db),
 ):
