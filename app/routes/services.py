@@ -22,6 +22,7 @@ from app.controllers.service_controller import (
     add_service_images,
     assign_booking_member,
     confirm_booking_work,
+    counter_quotation,
     create_customer_booking,
     create_provider_service,
     create_quotation_request,
@@ -52,6 +53,7 @@ from app.controllers.service_controller import (
     list_service_images,
     list_service_packages,
     provider_services_state,
+    quotation_for_reader,
     quote_service,
     remove_team_member,
     replace_availability_rules,
@@ -82,6 +84,7 @@ from app.schemas.service import (
     ProviderServicesState,
     PublicTeamMemberRead,
     QuotationAcceptWrite,
+    QuotationOfferWrite,
     QuotationRead,
     QuotationRequestWrite,
     QuotationSendWrite,
@@ -634,6 +637,45 @@ def get_my_quotations(
     db: Session = Depends(get_db),
 ):
     return list_my_quotations(db, current_user)
+
+
+@quotations_router.get("/{quotation_id}", response_model=QuotationRead)
+def get_quotation(
+    quotation_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """One request with its whole thread.
+
+    `can_accept` is computed for the caller rather than left to the client:
+    whether the live offer is yours depends on which side is asking, and a
+    client deriving it from `actor_role` would be re-implementing a rule the
+    server already enforces.
+    """
+    quotation, acceptable = quotation_for_reader(db, quotation_id, current_user)
+    body = QuotationRead.model_validate(quotation)
+    body.can_accept = acceptable
+    return body
+
+
+@quotations_router.post("/{quotation_id}/offers", response_model=QuotationRead)
+def post_quotation_offer(
+    quotation_id: uuid.UUID,
+    payload: QuotationOfferWrite,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Counter, from whichever side is asking.
+
+    One endpoint for both: the server reads the role off the quotation, so
+    there is no body field a client could use to offer as the other party.
+    Used by the customer's request page and the provider's inbox alike.
+    """
+    quotation = counter_quotation(db, quotation_id, payload, current_user)
+    _, acceptable = quotation_for_reader(db, quotation_id, current_user)
+    body = QuotationRead.model_validate(quotation)
+    body.can_accept = acceptable
+    return body
 
 
 @quotations_router.post("/{quotation_id}/accept", response_model=BookingRead)

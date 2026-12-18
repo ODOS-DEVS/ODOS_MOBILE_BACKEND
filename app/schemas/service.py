@@ -661,6 +661,34 @@ class QuotationAcceptWrite(BaseModel):
     customer_note: str | None = Field(default=None, max_length=2000)
 
 
+class QuotationOfferRead(BaseModel):
+    """One bid in the thread, as either side reads it back."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    amount: float
+    currency: str
+    message: str | None = None
+    estimated_duration_minutes: int | None = None
+    #: pending | accepted | rejected | withdrawn | superseded
+    status: str
+    created_at: datetime
+
+
+class QuotationOfferWrite(BaseModel):
+    """A counter, from whichever side is sending it.
+
+    No `actor_role`: the server knows who is asking, and letting a client
+    name its own side is how a customer posts an offer as the provider.
+    """
+
+    amount: float = Field(gt=0)
+    message: str | None = Field(default=None, max_length=1000)
+    estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
+
+
 class QuotationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -680,3 +708,9 @@ class QuotationRead(BaseModel):
     expires_at: datetime | None = None
     booking_id: uuid.UUID | None = None
     created_at: datetime
+    #: The whole back-and-forth, oldest first, superseded offers included.
+    offers: list[QuotationOfferRead] = []
+    #: Whether *this* reader may accept what is currently on the table.
+    #: Computed per-request because it depends on which side is asking --
+    #: nobody accepts their own offer.
+    can_accept: bool = False

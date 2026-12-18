@@ -69,7 +69,9 @@ from app.services.service_pricing import AddonSelection, PricingError, quote_boo
 from app.services.service_quotation_service import (
     QuotationError,
     accept_quotation,
+    can_accept,
     decline_quotation,
+    place_offer,
     request_quotation,
     send_quotation,
 )
@@ -1190,14 +1192,70 @@ def send_provider_quotation(
     return quotation
 
 
+def counter_quotation(
+    db: Session, quotation_id: uuid.UUID, payload, current_user: User
+) -> ServiceQuotation:
+    """Put a number on the table, from whichever side is asking.
+
+    The role comes from `_load_quotation_for`, never from the request body.
+    A client that names its own side is a client that can post an offer as
+    the provider.
+
+    An administrator may read a quotation but not bid in it: they are not a
+    party to the deal, and a price nobody in it proposed is not an agreement.
+    """
+    quotation, role = _load_quotation_for(db, quotation_id, current_user)
+
+    if role not in ("customer", "provider"):
+        raise _forbidden("Only the customer or the provider can make an offer.")
+
+    try:
+        place_offer(
+            quotation,
+            actor_role=role,
+            user_id=current_user.id,
+            amount=payload.amount,
+            message=payload.message,
+            estimated_duration_minutes=payload.estimated_duration_minutes,
+        )
+    except QuotationError as exc:
+        raise _bad_request(str(exc)) from exc
+
+    db.commit()
+    db.refresh(quotation)
+    return quotation
+
+
+def quotation_for_reader(
+    db: Session, quotation_id: uuid.UUID, current_user: User
+) -> tuple[ServiceQuotation, bool]:
+    """One quotation plus whether *this* reader may accept the live offer.
+
+    Returned together because the answer depends on who is asking -- nobody
+    accepts their own offer -- and a client that worked it out from
+    `actor_role` itself would be re-deriving a rule the server already owns.
+    """
+    quotation, role = _load_quotation_for(db, quotation_id, current_user)
+    return quotation, can_accept(quotation, actor_role=role)
+
+
 def accept_customer_quotation(
     db: Session, quotation_id: uuid.UUID, payload, current_user: User
 ) -> Booking:
     """Accepting raises a booking at the quoted price, awaiting payment."""
 
     quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
-    if actor_role != "customer":
-        raise _forbidden("Only the customer can accept a quotation.")
+    if actor_role not in ("customer", "provider"):
+        raise _forbidden("Only the customer or the provider can accept.")
+
+    # Either side may take what the other put up -- a provider accepting a
+    # customer's counter is the ordinary end of a haggle. Neither may take
+    # their own: that would turn "I'll do it for GH₵1,150" into a sale the
+    # other party never agreed to.
+    if not can_accept(quotation, actor_role=actor_role):
+        raise _bad_request(
+            "There is nothing of theirs to accept. Wait for their reply, or change your offer."
+        )
 
     try:
         booking = accept_quotation(
