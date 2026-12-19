@@ -145,7 +145,10 @@ def list_services_for_admin(
 ) -> list[Service]:
     stmt = (
         select(Service)
-        .options(selectinload(Service.images))
+        # Packages too: `from_price` is the cheapest active one, and the
+        # table was showing `base_price`, which disagrees with the storefront
+        # wherever a menu exists.
+        .options(selectinload(Service.images), selectinload(Service.packages))
         .order_by(Service.created_at.desc())
         .limit(min(limit, 200))
         .offset(max(offset, 0))

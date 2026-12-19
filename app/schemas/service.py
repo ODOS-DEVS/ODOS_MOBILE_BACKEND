@@ -499,6 +499,9 @@ class BookingRead(BaseModel):
     #: The enquiry this booking was raised from, when it was quoted rather
     #: than booked off the catalogue.
     quotation_reference: str | None = None
+    #: Customer and provider are the same person. Only possible on rows made
+    #: before self-bookings were refused; nothing can act on them.
+    is_self_booking: bool = False
     #: Whether the customer has already left their one review. Defaulted so an
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.

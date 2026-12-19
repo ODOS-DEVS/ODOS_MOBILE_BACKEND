@@ -248,6 +248,27 @@ def create_booking(
         except AvailabilityError as exc:
             raise BookingError(str(exc)) from exc
 
+    # A provider cannot buy from themselves.
+    #
+    # Nothing refused it before, and the booking that resulted could not be
+    # acted on: `_load_booking_for` matches the customer first, so the vendor
+    # was resolved as the customer and their own Accept came back "You do not
+    # have permission to make that change".
+    #
+    # Refused at creation rather than papered over in the UI, because the
+    # money is the real objection: the escrow would hold their own payment,
+    # commission would be taken on it, and their wallet credited from their
+    # own card. That is a financial record nobody can read and a hold that
+    # protects no one.
+    if (
+        service.vendor_user_id is not None
+        and request.customer_user_id == service.vendor_user_id
+    ):
+        raise BookingError(
+            "You can't book your own service. Ask a colleague or a test "
+            "account to make the booking instead."
+        )
+
     status = _initial_status(service, quote)
 
     booking = Booking(

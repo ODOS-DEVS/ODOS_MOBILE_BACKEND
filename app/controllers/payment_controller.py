@@ -396,7 +396,7 @@ def _ensure_gateway_available() -> None:
     ensure_kutanapay_configured()
 
 
-def _simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
+def simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
     """Stand in for KutanaPay where no gateway exists, returning its shape.
 
     The URL points at a page on this API that asks what the payment did. Whatever is
@@ -450,6 +450,36 @@ def simulated_payment_outcome(
         "currency": transaction.currency,
         "gateway_response": "Simulated payment (staging)",
     }
+
+    # A booking settles through the booking path, not the order reconciler:
+    # it holds money in escrow rather than fulfilling a basket, and sending it
+    # through the wrong one would leave the hold unset and the provider
+    # uncredited. Same split the real gateway already makes between its
+    # webhook handlers.
+    if transaction.booking_id is not None:
+        from app.controllers.booking_payment_controller import settle_booking_payment
+
+        # KutanaPay's vocabulary, since that is what the booking path reads.
+        payload["status"] = "paid" if outcome == "success" else "failed"
+        result = settle_booking_payment(db, transaction, payload)
+        paid = bool(result.get("paid"))
+        return (
+            PaymentVerificationRead(
+                order=None,
+                reference=transaction.reference,
+                payment_status="paid" if paid else "failed",
+                provider_status=str(result.get("payment_status") or ""),
+                paid_at=transaction.paid_at,
+                verified_at=transaction.last_checked_at,
+                message=(
+                    "Simulated payment accepted."
+                    if paid
+                    else "Simulated payment declined."
+                ),
+            ),
+            landing,
+        )
+
     return _reconcile_payment_transaction(db, transaction, payload), landing
 
 
@@ -965,7 +995,7 @@ def create_kutanapay_checkout_session(
         kind="order",
     )
 
-    checkout = _simulated_checkout(request, reference=reference, redirect_url=redirect_url) if settings.payments_are_simulated else kutanapay_create_checkout(
+    checkout = simulated_checkout(request, reference=reference, redirect_url=redirect_url) if settings.payments_are_simulated else kutanapay_create_checkout(
         # Cedis, not pesewas. KutanaPay quotes major units; the ledger below
         # stores subunits, which is why the two are converted separately.
         amount=order.total_amount,

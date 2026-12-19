@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.controllers.finance_controller import record_booking_payment_collection
+from app.controllers.payment_controller import simulated_checkout
 from app.core.config import settings
 from app.models import User
 from app.models.payment import PaymentTransaction
@@ -88,7 +89,11 @@ def create_booking_checkout(
 ) -> dict:
     """Open a KutanaPay checkout for the full booking amount."""
 
-    ensure_kutanapay_configured()
+    # Simulation stands in where no gateway exists. Same rule orders already
+    # use: `payments_are_simulated` is false wherever KutanaPay could actually
+    # charge someone, so this can never replace a real payment.
+    if not settings.payments_are_simulated:
+        ensure_kutanapay_configured()
     booking = _load_payable_booking(db, booking_id, current_user)
 
     # Reuse a live checkout rather than opening a second one for the same
@@ -122,25 +127,32 @@ def create_booking_checkout(
         f"&bookingId={booking.id}&kind=booking"
     )
 
-    checkout = kutanapay_create_checkout(
-        # Cedis. KutanaPay quotes major units; the row below stores subunits.
-        amount=booking.total_amount,
-        reference=reference,
-        customer_email=current_user.email,
-        customer_name=current_user.full_name,
-        # The number the customer gave for this payment, not their profile
-        # number: KutanaPay infers the mobile money network from it.
-        customer_phone=payment_phone or current_user.phone_number,
-        description=f"Booking {booking.booking_number}",
-        order_id=str(booking.id),
-        redirect_url=redirect_url,
-    )
+    if settings.payments_are_simulated:
+        checkout = simulated_checkout(
+            request, reference=reference, redirect_url=redirect_url
+        )
+        provider = "simulated"
+    else:
+        provider = BOOKING_PAYMENT_PROVIDER
+        checkout = kutanapay_create_checkout(
+            # Cedis. KutanaPay quotes major units; the row below stores subunits.
+            amount=booking.total_amount,
+            reference=reference,
+            customer_email=current_user.email,
+            customer_name=current_user.full_name,
+            # The number the customer gave for this payment, not their profile
+            # number: KutanaPay infers the mobile money network from it.
+            customer_phone=payment_phone or current_user.phone_number,
+            description=f"Booking {booking.booking_number}",
+            order_id=str(booking.id),
+            redirect_url=redirect_url,
+        )
 
     transaction = PaymentTransaction(
         booking_id=booking.id,
         order_id=None,
         user_id=current_user.id,
-        provider=BOOKING_PAYMENT_PROVIDER,
+        provider=provider,
         reference=reference,
         authorization_url=checkout["checkout_url"],
         currency=settings.kutanapay_currency,
@@ -152,6 +164,9 @@ def create_booking_checkout(
         authorization_data={
             "payment_reference": checkout.get("payment_reference"),
             "expires_at": checkout.get("expires_at"),
+            # Where the simulated page sends the customer once they choose,
+            # standing in for the gateway's own redirect.
+            "redirect_url": redirect_url,
         },
     )
     db.add(transaction)
@@ -242,9 +257,6 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
     from app.services.kutanapay_service import (
         get_checkout as kutanapay_get_checkout,
     )
-    from app.services.kutanapay_service import (
-        normalize_status as kutanapay_normalize_status,
-    )
 
     checkout_id = transaction.provider_transaction_id
     if not checkout_id:
@@ -254,6 +266,22 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
         )
 
     payload = kutanapay_get_checkout(checkout_id)
+    return settle_booking_payment(db, transaction, payload)
+
+
+def settle_booking_payment(db: Session, transaction: PaymentTransaction, payload: dict) -> dict:
+    """Act on what the gateway said about a booking payment.
+
+    Split out from the call that fetches it so a simulated payment reaches
+    exactly this code. The simulation substitutes one sentence -- what the
+    gateway answered -- and everything that matters, the amount check, the
+    booking lock, the escrow hold and the wallet credit, runs identically.
+    """
+
+    from app.services.kutanapay_service import (
+        normalize_status as kutanapay_normalize_status,
+    )
+
     gateway_status = kutanapay_normalize_status(payload.get("status"))
     now = datetime.now(UTC)
     transaction.raw_response = payload

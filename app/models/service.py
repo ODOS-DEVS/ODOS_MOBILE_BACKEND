@@ -837,6 +837,20 @@ class Booking(Base):
         return str(reference) if reference else None
 
     @property
+    def is_self_booking(self) -> bool:
+        """Whether the customer and the provider are the same person.
+
+        Refused at creation now, but rows made before that exist and cannot be
+        acted on by anybody: the actor resolution matches the customer first,
+        so the vendor's own Accept is refused as a customer action. Clients
+        use this to say so plainly instead of offering buttons that error.
+        """
+        return (
+            self.provider_user_id is not None
+            and self.customer_user_id == self.provider_user_id
+        )
+
+    @property
     def payment_timing(self) -> str:
         """How this service is paid for, carried onto the booking.
 
