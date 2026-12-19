@@ -267,6 +267,11 @@ class Service(Base):
 
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     review_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    #: Never maintained. No write path increments this, so it is 0 on every
+    #: listing in the database -- the admin table counts live instead (see
+    #: `list_services_for_admin`). It still appears in the public popularity
+    #: sort, where being uniformly zero makes it a no-op tiebreaker rather
+    #: than a wrong answer. Count from `bookings` rather than trusting it.
     booking_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(
@@ -280,6 +285,30 @@ class Service(Base):
     images: Mapped[list["ServiceImage"]] = relationship(
         back_populates="service", cascade="all, delete-orphan", order_by="ServiceImage.sort_order"
     )
+
+    @property
+    def from_price(self) -> float | None:
+        """The lowest price a customer can actually pay for this listing.
+
+        The cheapest *active* package wherever a menu exists, and the base
+        price otherwise. The two were never reconciled: a listing marked
+        `starting_at` advertised its `base_price` even when every package it
+        sold cost more, so PGL offered "From GH₵1,000" above a menu beginning
+        at GH₵1,500 -- a price with nothing behind it.
+
+        A menu wins regardless of `pricing_model`, which is the same rule the
+        booking panel applies when it insists a package is chosen.
+        """
+        prices = [
+            package.price
+            for package in (self.packages or [])
+            if package.is_active and package.price is not None
+        ]
+        if prices:
+            return round(min(prices), 2)
+        if self.pricing_model in ("quote", "consultation"):
+            return None
+        return round(self.base_price or 0.0, 2)
 
     @property
     def image_url(self) -> str | None:
@@ -791,6 +820,21 @@ class Booking(Base):
         contact details, which stay behind the chat thread.
         """
         return getattr(self.customer, "full_name", None)
+
+    @property
+    def quotation_reference(self) -> str | None:
+        """The enquiry this booking came from, if it came from one.
+
+        Read out of `pricing_breakdown`, where `accept_quotation` has always
+        written it, rather than given a column: the link is already recorded
+        and a second copy is a second thing to keep true. Reading it back this
+        way also means bookings made before this was surfaced have it too.
+        """
+        breakdown = self.pricing_breakdown or {}
+        if breakdown.get("source") != "quotation":
+            return None
+        reference = breakdown.get("quotation_reference")
+        return str(reference) if reference else None
 
     @property
     def payment_timing(self) -> str:

@@ -26,6 +26,18 @@ def health_check():
         # from production was to compare the data they returned.
         "commit": commit[:7] if commit else "unknown",
         "branch": settings.coolify_branch.strip() or "unknown",
+        # Whether this box can take a payment at all, and whether the
+        # credentials are live ones.
+        #
+        # Booleans only -- no key, no base URL. Until this existed the only way
+        # to find out that staging had no payment credentials was for a tester
+        # to press Pay and read "temporarily unavailable", which reads as an
+        # outage rather than a box that was never configured.
+        "payments": (
+            "live"
+            if settings.kutanapay_is_live
+            else "test" if settings.kutanapay_is_configured else "unconfigured"
+        ),
     }
 
 

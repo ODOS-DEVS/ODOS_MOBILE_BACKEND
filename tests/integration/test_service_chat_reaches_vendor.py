@@ -170,3 +170,82 @@ class TestTheMessageItself:
 
         with pytest.raises(HTTPException):
             list_chat_messages(db, stranger, thread.id)
+
+class TestTheVendorCanReply:
+    """The half the empty inbox hid.
+
+    Messages were reaching the vendor's notifications the whole time -- the
+    thread and the recipient were always right. Seller Center asked the API
+    for the *shopper* scope, which for a vendor account is empty, so Messages
+    said "No conversations found" while the notifications kept arriving.
+    """
+
+    def test_the_vendor_scope_is_what_lists_it(self, db, store_with_service):
+        """The exact shape of the bug: the same call, two scopes, and only
+        one of them has the conversation in it."""
+        from app.controllers.chat_controller import list_chat_threads
+
+        store, service, vendor, customer = store_with_service
+        thread = _ensure_thread(db, customer, store, service)
+
+        as_vendor = list_chat_threads(db, vendor, scope="vendor")
+        as_shopper = list_chat_threads(db, vendor, scope="customer")
+
+        assert any(t.id == thread.id for t in as_vendor)
+        assert as_shopper == [], (
+            "a vendor's shopper inbox should be empty -- asking for it is what "
+            "made Seller Center look empty"
+        )
+
+    def test_the_vendor_replies_and_the_shopper_reads_it(
+        self, db, store_with_service
+    ):
+        from app.controllers.chat_controller import list_chat_messages
+        from app.models.chat import ChatMessage
+
+        store, service, vendor, customer = store_with_service
+        thread = _ensure_thread(db, customer, store, service)
+
+        db.add(
+            ChatMessage(
+                thread_id=thread.id,
+                sender_user_id=customer.id,
+                recipient_user_id=vendor.id,
+                body="Is Saturday morning possible?",
+            )
+        )
+        db.flush()
+
+        # The reply, addressed back to the customer.
+        db.add(
+            ChatMessage(
+                thread_id=thread.id,
+                sender_user_id=vendor.id,
+                recipient_user_id=customer.id,
+                body="Saturday works. I can be there at nine.",
+            )
+        )
+        db.flush()
+
+        shopper_view = [m.body for m in list_chat_messages(db, customer, thread.id)]
+        vendor_view = [m.body for m in list_chat_messages(db, vendor, thread.id)]
+
+        assert shopper_view == [
+            "Is Saturday morning possible?",
+            "Saturday works. I can be there at nine.",
+        ]
+        assert vendor_view == shopper_view, "both sides must read the same thread"
+
+    def test_the_notification_target_carries_the_thread(self, db, store_with_service):
+        """`"{store_id}:{thread_id}"`. The website was dropping it and opening
+        the inbox instead of the conversation."""
+        from app.controllers.chat_controller import _chat_route_target_id
+        from app.models.chat import ChatThread
+
+        store, service, vendor, customer = store_with_service
+        created = _ensure_thread(db, customer, store, service)
+        thread = db.get(ChatThread, created.id)
+
+        target = _chat_route_target_id(thread)
+        assert target == f"{store.id}:{thread.id}"
+        assert target.split(":")[-1] == str(thread.id)

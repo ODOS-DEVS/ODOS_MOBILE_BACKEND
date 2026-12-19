@@ -346,6 +346,29 @@ class Settings(BaseSettings):
         return self.wallet_topup_provider is not None
 
     @property
+    def environment_is_production(self) -> bool:
+        """Whether this box is the one real customers use.
+
+        Two signals, because neither is reliable alone. `COOLIFY_BRANCH` is set
+        by the deployment and is the honest one -- staging reports "staging" --
+        but it is empty on a laptop. `SENTRY_ENVIRONMENT` defaults to
+        "production", so a box that declares nothing is treated as the careful
+        case rather than the chatty one.
+
+        A branch that is clearly not production therefore wins over the
+        default: staging says "staging" and should not be made to also set
+        SENTRY_ENVIRONMENT before it will tell a tester what is wrong.
+
+        Used only to decide how much an error message may say out loud -- a
+        shopper does not need to know which of our keys is missing; a tester
+        on staging does. Never used to gate access to anything.
+        """
+        branch = self.coolify_branch.strip().lower()
+        if branch and branch not in ("main", "master", "production"):
+            return False
+        return self.sentry_environment.strip().lower() == "production"
+
+    @property
     def kutanapay_is_configured(self) -> bool:
         # The webhook secret is not required to create a checkout, so it is not
         # checked here -- but without it signatures cannot be verified, which

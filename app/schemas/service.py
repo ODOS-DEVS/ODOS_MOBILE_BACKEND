@@ -158,6 +158,10 @@ class ServiceSummaryRead(BaseModel):
     pricing_model: str
     booking_type: str
     base_price: float
+    #: The lowest price actually on sale -- the cheapest active package where
+    #: there is a menu, the base price otherwise. `base_price` alone
+    #: advertised figures no customer could buy at.
+    from_price: float | None = None
     currency: str
     duration_minutes: int | None = None
     location_modes: list[str] | None = None
@@ -492,6 +496,9 @@ class BookingRead(BaseModel):
     payment_timing: str = "upfront"
     #: Who the job is for. No contact details: those stay behind the chat.
     customer_name: str | None = None
+    #: The enquiry this booking was raised from, when it was quoted rather
+    #: than booked off the catalogue.
+    quotation_reference: str | None = None
     #: Whether the customer has already left their one review. Defaulted so an
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.

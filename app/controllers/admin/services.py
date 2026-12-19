@@ -154,7 +154,30 @@ def list_services_for_admin(
         stmt = stmt.where(Service.status == status_filter)
     if store_id:
         stmt = stmt.where(Service.store_id == store_id)
-    return list(db.scalars(stmt))
+
+    rows = list(db.scalars(stmt))
+    if not rows:
+        return rows
+
+    # `Service.booking_count` is a column nothing has ever incremented, so the
+    # Bookings column read 0 for every listing -- PGL showed 0 against five
+    # real bookings. Counted live here rather than backfilled: a denormalised
+    # counter has to be maintained on creation, cancellation, expiry and
+    # decline, and a number that is only sometimes right is worse for an
+    # operator than one that is always computed.
+    #
+    # One grouped query for the page, not one per row.
+    counts = dict(
+        db.execute(
+            select(Booking.service_id, func.count(Booking.id))
+            .where(Booking.service_id.in_([row.id for row in rows]))
+            .group_by(Booking.service_id)
+        ).all()
+    )
+    for row in rows:
+        row.booking_count = int(counts.get(row.id, 0))
+
+    return rows
 
 
 def set_service_admin_status(

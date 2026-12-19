@@ -74,4 +74,31 @@ def test_existing_fields_are_unchanged(monkeypatch):
     body = client.get("/api/health").json()
 
     assert body["status"] == "ok"
-    assert set(body) == {"status", "rate_limit", "cache", "commit", "branch"}
+    # Named rather than compared as a whole set: the guarantee is that these
+    # keep working, not that the payload can never grow. An exact-set check
+    # fails on every addition, which trains the next person to loosen it.
+    assert {"status", "rate_limit", "cache", "commit", "branch"} <= set(body)
+
+
+def test_payment_readiness_is_reported(monkeypatch):
+    """Whether this box can take a payment at all.
+
+    A tester pressing Pay on staging got "Card and mobile money payments are
+    temporarily unavailable", which reads as an outage. It was an environment
+    with no `KUTANAPAY_API_KEY`, and there was no way to find that out without
+    a token and a booking.
+    """
+    client = build_client(monkeypatch, commit="abc1234", branch="staging")
+    body = client.get("/api/health").json()
+
+    assert body["payments"] in {"live", "test", "unconfigured"}
+
+
+def test_payment_readiness_never_leaks_the_credentials(monkeypatch):
+    """A boolean-ish word, not the key or the gateway address."""
+    client = build_client(monkeypatch, commit="abc1234", branch="staging")
+    body = client.get("/api/health").json()
+
+    blob = str(body).lower()
+    assert "api_key" not in blob
+    assert "kutanapay.com" not in blob

@@ -163,7 +163,12 @@ def search_services(
 ) -> list[Service]:
     """Filtering happens in SQL, not in the client."""
 
-    stmt = _public_services_stmt().options(selectinload(Service.images))
+    # Packages too: `from_price` is the cheapest active one, and a card that
+    # advertises a price the listing cannot honour is worse than no price.
+    # One extra selectin for the page, not one per row.
+    stmt = _public_services_stmt().options(
+        selectinload(Service.images), selectinload(Service.packages)
+    )
 
     if query:
         pattern = f"%{query.strip()}%"

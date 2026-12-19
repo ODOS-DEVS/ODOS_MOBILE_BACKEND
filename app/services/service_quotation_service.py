@@ -287,6 +287,14 @@ def accept_quotation(
         store_id=service.store_id,
         provider_user_id=service.vendor_user_id,
         customer_user_id=quotation.customer_user_id,
+        # The tier the customer started the enquiry from, carried onto the
+        # booking. Without it a booking raised from a quote showed no package
+        # at all -- the provider had priced "like your Basic, but bigger" and
+        # the booking said only an amount.
+        #
+        # It does not set the price: `total` comes from `quoted_amount`, which
+        # is the whole point of quoting.
+        package_id=quotation.package_id,
         # Accepted quotes always need paying: the money is then held in
         # escrow like any other booking.
         status="pending_payment",
