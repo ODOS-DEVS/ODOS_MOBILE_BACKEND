@@ -1334,6 +1334,10 @@ async def post_category(
     image_key: Annotated[str | None, Form(alias="image", max_length=200)] = None,
     subcategories: Annotated[str | None, Form(max_length=4000)] = None,
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
+    #: Cheapest a product here may be and still be shown. Omitted leaves it
+    #: alone -- these routes rebuild the record, so a missing field would
+    #: otherwise silently clear a floor somebody had set.
+    min_price: Annotated[int | None, Form(ge=0, le=1000)] = None,
     image_file: UploadFile | None = File(default=None),
 ):
     payload = AdminCategoryUpsert(
@@ -1343,6 +1347,7 @@ async def post_category(
         image=image_key,
         subcategories=_split_multiline_values(subcategories),
         status=status_value,
+        min_price=min_price,
     )
     return await create_admin_category(db, current_user, payload, image_file)
 
@@ -1358,6 +1363,10 @@ async def patch_category(
     image_key: Annotated[str | None, Form(alias="image", max_length=200)] = None,
     subcategories: Annotated[str | None, Form(max_length=4000)] = None,
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
+    #: Cheapest a product here may be and still be shown. Omitted leaves it
+    #: alone -- these routes rebuild the record, so a missing field would
+    #: otherwise silently clear a floor somebody had set.
+    min_price: Annotated[int | None, Form(ge=0, le=1000)] = None,
     image_file: UploadFile | None = File(default=None),
 ):
     payload = AdminCategoryUpsert(
@@ -1367,6 +1376,7 @@ async def patch_category(
         image=image_key,
         subcategories=_split_multiline_values(subcategories),
         status=status_value,
+        min_price=min_price,
     )
     return await update_admin_category(db, current_user, category_id, payload, image_file)
 
