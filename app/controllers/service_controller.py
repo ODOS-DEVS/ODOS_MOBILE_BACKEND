@@ -1225,7 +1225,7 @@ def raise_booking_dispute(
         # a dispute that cannot affect the money would be a false promise.
         # Refunds after release are the support process, not this one.
         raise _bad_request(
-            "This payment has already been released. Contact Odos support."
+            "This payment has already been released. Contact ODOS support."
         )
 
     try:

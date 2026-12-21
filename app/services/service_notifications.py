@@ -202,7 +202,7 @@ def notify_booking_confirmed(db: Session, booking: Booking) -> None:
         kind="booking_confirmed",
         title="Booking confirmed",
         body=(
-            f"{booking.booking_number} is confirmed. Odos is holding your "
+            f"{booking.booking_number} is confirmed. ODOS is holding your "
             "payment until you confirm the work is done."
         ),
         icon="shield-checkmark-outline",

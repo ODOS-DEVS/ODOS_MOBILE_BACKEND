@@ -265,6 +265,28 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
             detail="This payment has no provider reference to check.",
         )
 
+    # A simulated payment has no gateway to ask.
+    #
+    # This called KutanaPay for every transaction, so re-verifying a simulated
+    # one -- which the return page does, and which the order result page now
+    # does to identify a stray booking reference -- reached for credentials
+    # the environment does not have. The answer is already on the row: the
+    # simulator settled it and recorded what it decided.
+    if transaction.provider == "simulated":
+        # Two vocabularies meet here: the order path writes "success" on a
+        # settled transaction, the booking path writes "paid". Both mean the
+        # money arrived, and a re-verify must not report a paid booking as
+        # failed because it read the other one's word.
+        settled = transaction.status in ("paid", "success")
+        payload = {
+            "status": "paid" if settled else "failed",
+            "amount": transaction.amount_subunit,
+            "currency": transaction.currency,
+            "gateway_response": "Simulated payment (staging)",
+            "simulated": True,
+        }
+        return settle_booking_payment(db, transaction, payload)
+
     payload = kutanapay_get_checkout(checkout_id)
     return settle_booking_payment(db, transaction, payload)
 

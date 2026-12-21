@@ -457,7 +457,7 @@ def mark_paid(
             booking,
             to_status="confirmed",
             actor_role="system",
-            note="Payment verified and held by Odos",
+            note="Payment verified and held by ODOS",
             metadata={"amount": amount, "purpose": purpose},
         )
 

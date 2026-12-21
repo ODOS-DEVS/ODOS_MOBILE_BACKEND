@@ -105,3 +105,32 @@ class TestTheSettlementIsTheRealOne:
         from app.services.kutanapay_service import normalize_status
 
         assert normalize_status(payload_status) == expected
+
+
+class TestSwitchingToTheRealGateway:
+    """Going from the simulator to KutanaPay test mode is adding a key.
+
+    Nothing else: no code change, no flag to remember to unset, and no state
+    in between where half the payments are fake. The precedence is what makes
+    that true, so it is pinned here.
+    """
+
+    def test_a_test_key_takes_over_from_the_simulator(self):
+        s = _settings(payments_simulated=True, kutanapay_api_key="sk_test_123")
+        assert s.payments_are_simulated is False
+        assert s.kutanapay_is_configured is True
+        assert s.kutanapay_is_live is False, "a test key must not read as live"
+
+    def test_the_flag_may_be_left_behind_safely(self):
+        """Nobody has to remember to remove PAYMENTS_SIMULATED, which is the
+        kind of cleanup that gets forgotten on exactly one box."""
+        with_flag = _settings(payments_simulated=True, kutanapay_api_key="sk_test_123")
+        without = _settings(payments_simulated=False, kutanapay_api_key="sk_test_123")
+        assert with_flag.payments_are_simulated == without.payments_are_simulated
+
+    def test_going_live_needs_its_own_deliberate_act(self):
+        """A test key does not become a live one by being present. Live
+        collection waits on KUTANAPAY_LIVE, set on purpose."""
+        s = _settings(kutanapay_api_key="sk_test_123", kutanapay_live=False)
+        assert s.kutanapay_is_live is False
+        assert _settings(kutanapay_api_key="sk_live_1", kutanapay_live=True).kutanapay_is_live

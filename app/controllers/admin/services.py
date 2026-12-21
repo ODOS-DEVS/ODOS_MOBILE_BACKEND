@@ -608,10 +608,20 @@ def services_marketplace_overview(db: Session, *, window_days: int = 30) -> dict
             Booking.status == "completed", Booking.earnings_released_at.is_(None)
         )
     )
+    # Everything collected and not yet paid out.
+    #
+    # This counted only `completed` bookings, so money was invisible for the
+    # whole period it is most genuinely held: from the moment the customer
+    # pays until the provider marks the work done. A booking sitting paid and
+    # confirmed for GH₵1,200 showed the desk GH₵0.
+    #
+    # Keyed on the two facts that actually decide it -- something was
+    # collected, and nothing has been released -- which is the same rule the
+    # dispute desk uses for `amount_held`, so the two cannot disagree.
     held_amount = float(
         db.scalar(
             select(func.coalesce(func.sum(Booking.amount_paid), 0.0)).where(
-                Booking.status == "completed",
+                Booking.amount_paid > 0,
                 Booking.earnings_released_at.is_(None),
             )
         )

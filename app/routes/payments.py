@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
@@ -25,6 +26,7 @@ from app.schemas.payment import (
 )
 
 router = APIRouter(prefix="/payments", tags=["payments"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/checkout", response_model=CheckoutSessionRead)
@@ -162,8 +164,31 @@ def settle_simulated_checkout(
     outcome: Annotated[str, Form()],
     db: Session = Depends(get_db),
 ):
-    """Settle it, then send the customer where the real gateway would have."""
+    """Settle it, then send the customer where the real gateway would have.
+
+    A failure here is never allowed to end as a bare 500. The payment may
+    already have settled by the time anything goes wrong -- that is exactly
+    what happened when this raised a ValidationError after committing -- so
+    the shopper is still sent back to where they can see the truth, and the
+    error is logged with the reference rather than vanishing into a generic
+    response.
+    """
     _require_simulation()
-    _, landing = simulated_payment_outcome(db, reference=reference, outcome=outcome)
+    try:
+        _, landing = simulated_payment_outcome(db, reference=reference, outcome=outcome)
+    except HTTPException:
+        # Already a deliberate answer (unknown reference, wrong provider).
+        raise
+    except Exception:
+        logger.exception(
+            "Simulated payment settlement failed for reference=%s outcome=%s",
+            reference,
+            outcome,
+        )
+        # Send them somewhere that reads the real state rather than leaving
+        # them on a form with a stack trace behind it.
+        return RedirectResponse(
+            "/payment/return?settled=unknown", status_code=status.HTTP_303_SEE_OTHER
+        )
     # 303 so the browser follows with GET rather than re-posting the form.
     return RedirectResponse(landing or "/", status_code=status.HTTP_303_SEE_OTHER)

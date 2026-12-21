@@ -414,13 +414,34 @@ def simulated_checkout(request: Request, *, reference: str, redirect_url: str) -
     }
 
 
+def _booking_landing(landing: str | None, transaction, *, paid: bool) -> str | None:
+    """Where to send a shopper after a booking payment is settled.
+
+    The stored redirect is the one the checkout built, which already names the
+    booking and the kind. Appending the outcome lets the page say "paid" or
+    "didn't go through" without asking the API again -- it still verifies, but
+    it can say the right thing while it does rather than showing a spinner and
+    then a surprise.
+    """
+
+    if not landing:
+        return None
+    separator = "&" if "?" in landing else "?"
+    return f"{landing}{separator}payment={'paid' if paid else 'failed'}"
+
+
 def simulated_payment_outcome(
     db: Session,
     *,
     reference: str,
     outcome: str,
-) -> tuple[PaymentVerificationRead, str | None]:
+) -> tuple[PaymentVerificationRead | dict, str | None]:
     """Settle a simulated payment and hand back where the customer should land.
+
+    The first element is a `PaymentVerificationRead` for an order and a plain
+    dict for a booking, which has no order to put in one. The only caller
+    discards it and uses the landing URL; it is returned at all so a future
+    caller has something to assert on.
 
     Refuses outright wherever a real payment could be taken — see
     settings.payments_are_simulated. A 404 rather than a 403: on production this
@@ -462,22 +483,21 @@ def simulated_payment_outcome(
         # KutanaPay's vocabulary, since that is what the booking path reads.
         payload["status"] = "paid" if outcome == "success" else "failed"
         result = settle_booking_payment(db, transaction, payload)
+
+        # No `PaymentVerificationRead` here. It requires an `OrderRead`, and a
+        # booking has no order -- constructing one raised a ValidationError
+        # *after* the payment had already been settled and committed, so the
+        # booking went paid and the shopper was shown "Something went wrong on
+        # our end". The caller only wants somewhere to send them.
         paid = bool(result.get("paid"))
         return (
-            PaymentVerificationRead(
-                order=None,
-                reference=transaction.reference,
-                payment_status="paid" if paid else "failed",
-                provider_status=str(result.get("payment_status") or ""),
-                paid_at=transaction.paid_at,
-                verified_at=transaction.last_checked_at,
-                message=(
-                    "Simulated payment accepted."
-                    if paid
-                    else "Simulated payment declined."
-                ),
-            ),
-            landing,
+            {
+                "reference": transaction.reference,
+                "booking_id": str(transaction.booking_id),
+                "paid": paid,
+                "payment_status": result.get("payment_status"),
+            },
+            _booking_landing(landing, transaction, paid=paid),
         )
 
     return _reconcile_payment_transaction(db, transaction, payload), landing

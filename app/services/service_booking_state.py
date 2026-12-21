@@ -108,7 +108,7 @@ def can_transition(
 
     if (current, target) in SYSTEM_ONLY_TRANSITIONS and actor_role != "system":
         return TransitionCheck(
-            False, "Only Odos can make that change."
+            False, "Only ODOS can make that change."
         )
 
     permitted = ALLOWED_ACTORS.get((current, target), frozenset())
