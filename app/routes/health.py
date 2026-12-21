@@ -33,10 +33,22 @@ def health_check():
         # to find out that staging had no payment credentials was for a tester
         # to press Pay and read "temporarily unavailable", which reads as an
         # outage rather than a box that was never configured.
+        # How this box takes money, if it can.
+        #
+        # `simulated` is reported before the rest because it is the state a
+        # tester most needs to confirm: setting PAYMENTS_SIMULATED is how a
+        # box with no gateway becomes testable, and Coolify has been known to
+        # drop a saved variable without saying so. Checking here is how you
+        # verify the change by its effect rather than by the form you typed
+        # it into.
         "payments": (
             "live"
             if settings.kutanapay_is_live
-            else "test" if settings.kutanapay_is_configured else "unconfigured"
+            else "test"
+            if settings.kutanapay_is_configured
+            else "simulated"
+            if settings.payments_are_simulated
+            else "unconfigured"
         ),
     }
 
