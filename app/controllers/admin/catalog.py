@@ -94,6 +94,7 @@ def _serialize_store(store: Store) -> AdminStoreRead:
         banner_image=store.image_banner_url,
         logo_image=store.image_url,
         status=store.status,
+        suspension_cause=store.suspension_cause if store.status == "suspended" else None,
         created_at=store.created_at,
         verification_status=store.verification_status or "unverified",
         verified_at=store.verified_at,

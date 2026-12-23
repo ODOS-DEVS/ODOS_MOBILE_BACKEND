@@ -315,6 +315,10 @@ class AdminStoreRead(BaseModel):
     banner_image: str | None
     logo_image: str | None
     status: str
+    #: Why a suspended store is suspended: "admin" (suspended directly) or
+    #: "vendor_suspension" (follows its owner, lifts when they are reinstated).
+    #: Null when not suspended.
+    suspension_cause: str | None = None
     created_at: datetime
     #: Whether ODOS has checked this is a registered business.
     #: unverified | pending | verified.
