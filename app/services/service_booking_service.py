@@ -17,7 +17,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -233,6 +233,10 @@ def record_status_change(
     return event
 
 
+#: Unpaid instant-booking holds one customer may keep with one provider.
+MAX_UNPAID_HOLDS_PER_PROVIDER = 2
+
+
 def create_booking(
     db: Session,
     service: Service,
@@ -313,6 +317,34 @@ def create_booking(
         )
 
     status = _initial_status(service, quote)
+
+    # One shopper may hold at most MAX_UNPAID_HOLDS_PER_PROVIDER unpaid slots
+    # with a provider at once (BIZ-012, decision D6). An instant booking holds
+    # its slot until the payment deadline, and nothing limited how many one
+    # account could take: five holds emptied a provider's day, and they could
+    # be re-taken the moment they lapsed. Holds that expire or are paid stop
+    # counting, so the cap releases itself.
+    if status == "pending_payment" and service.vendor_user_id is not None:
+        open_holds = int(
+            db.scalar(
+                select(func.count(Booking.id)).where(
+                    Booking.customer_user_id == request.customer_user_id,
+                    Booking.provider_user_id == service.vendor_user_id,
+                    Booking.status == "pending_payment",
+                    # Past its deadline it is lapsed, even before the sweep runs.
+                    or_(
+                        Booking.payment_deadline_at.is_(None),
+                        Booking.payment_deadline_at > (now or datetime.now(UTC)),
+                    ),
+                )
+            )
+            or 0
+        )
+        if open_holds >= MAX_UNPAID_HOLDS_PER_PROVIDER:
+            raise BookingError(
+                "You already have a booking with this provider waiting for payment. "
+                "Pay for it or cancel it before booking another time."
+            )
 
     # Asking twice for the same time is not a second booking. Checked here so
     # the answer is a sentence rather than a constraint violation;
