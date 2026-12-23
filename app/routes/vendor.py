@@ -3,7 +3,7 @@ import uuid
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -517,7 +517,19 @@ async def add_vendor_product(
     negotiation_max_quantity: Annotated[str | None, Form()] = None,
     negotiation_note: Annotated[str | None, Form(max_length=255)] = None,
     images: list[UploadFile] | None = File(default=None),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
+    # A retried create returns the product the first attempt made (A5-R6).
+    from app.core import idempotency
+
+    earlier = idempotency.claim("vendor-product", current_user.id, idempotency_key)
+    if earlier:
+        from app.controllers.vendor_controller import serialize_vendor_product
+        from app.models import Product
+
+        product = db.get(Product, earlier)
+        if product is not None and product.vendor_user_id == current_user.id:
+            return serialize_vendor_product(product)
     payload = validated(
         VendorProductCreate,
         name=name,
@@ -540,7 +552,13 @@ async def add_vendor_product(
         negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
         negotiation_note=negotiation_note,
     )
-    return await create_vendor_product(db, current_user, payload, images)
+    try:
+        created = await create_vendor_product(db, current_user, payload, images)
+    except Exception:
+        idempotency.release("vendor-product", current_user.id, idempotency_key)
+        raise
+    idempotency.remember("vendor-product", current_user.id, idempotency_key, created.id)
+    return created
 
 
 @router.patch("/products/bulk", response_model=list[VendorProductRead])

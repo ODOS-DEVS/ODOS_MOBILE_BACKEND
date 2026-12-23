@@ -9,7 +9,7 @@ import uuid
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.booking_payment_controller import (
@@ -533,8 +533,24 @@ def post_service(
     payload: ServiceWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_provider_service(db, payload, current_user)
+    # A retried create returns the listing the first attempt made (A5-R6).
+    from app.core import idempotency
+
+    earlier = idempotency.claim("vendor-service", current_user.id, idempotency_key)
+    if earlier:
+        try:
+            return get_owned_service(db, earlier, current_user)
+        except Exception:
+            pass
+    try:
+        created = create_provider_service(db, payload, current_user)
+    except Exception:
+        idempotency.release("vendor-service", current_user.id, idempotency_key)
+        raise
+    idempotency.remember("vendor-service", current_user.id, idempotency_key, created.id)
+    return created
 
 
 @vendor_router.get("/{service_id}", response_model=ServiceDetailRead)
