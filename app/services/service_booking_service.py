@@ -229,6 +229,17 @@ def record_status_change(
         booking.cancelled_by = actor_role
         if note:
             booking.cancellation_reason = note[:500]
+        # A paid booking that does not go ahead gives the money back, whoever
+        # cancelled it, a dispute ruling included (BIZ-029, D15). Before this,
+        # nothing refunded it and the escrow held the payment for good.
+        if (booking.amount_paid or 0) > 0:
+            from app.services.booking_refund_service import refund_booking_to_wallet
+
+            refund_booking_to_wallet(
+                db,
+                booking,
+                reason="The booking was cancelled, so its payment has been returned.",
+            )
 
     return event
 
@@ -592,6 +603,10 @@ def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
         )
     ).all()
 
+    from sqlalchemy import update
+
+    from app.models import PaymentTransaction
+
     for booking in stale:
         # A customer who paid between the sweep's read and now keeps the
         # slot: money already taken outranks the timer.
@@ -603,6 +618,16 @@ def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
             to_status="expired",
             actor_role="system",
             note="Payment window elapsed",
+        )
+        # Like orders (D13): the open checkout is closed with the booking. If
+        # the money lands anyway, payment confirmation refunds it (BIZ-030).
+        db.execute(
+            update(PaymentTransaction)
+            .where(
+                PaymentTransaction.booking_id == booking.id,
+                PaymentTransaction.status.in_(("initialized", "pending")),
+            )
+            .values(status="expired", gateway_response="Payment window closed; the booking expired.")
         )
 
     return len(stale)

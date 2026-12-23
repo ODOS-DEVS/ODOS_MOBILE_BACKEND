@@ -216,12 +216,36 @@ def apply_verified_booking_payment(
     transaction.verified_at = now
     transaction.last_checked_at = now
 
-    if booking.payment_status == "paid":
-        # Already settled by whichever caller arrived first.
+    if booking.payment_status in ("paid", "refunded"):
+        # Already settled (or already given back) by whichever caller arrived
+        # first.
         db.commit()
         return booking
 
     amount = amount_from_subunit(transaction.amount_subunit)
+
+    if booking.status in ("cancelled", "declined", "expired"):
+        # The money arrived after the booking closed: the customer cancelled
+        # with the checkout open, or the payment window lapsed mid-payment.
+        # Nothing is confirmed and nothing is kept: the payment is recorded and
+        # returned at once (BIZ-030, the booking twin of BIZ-003).
+        from app.services.booking_refund_service import refund_booking_to_wallet
+
+        record_booking_payment_collection(
+            db,
+            booking,
+            transaction,
+            processor_fee_amount=amount_from_subunit(transaction.processor_fee_subunit or 0),
+        )
+        booking.amount_paid = round(float(booking.amount_paid or 0) + amount, 2)
+        refund_booking_to_wallet(
+            db,
+            booking,
+            reason=f"Your payment arrived after the booking was {booking.status}, so it has been returned.",
+        )
+        db.commit()
+        db.refresh(booking)
+        return booking
 
     # Books the money into treasury as provider liability. It is *held*
     # there: the provider is not credited until the work is confirmed.
@@ -314,9 +338,12 @@ def settle_booking_payment(db: Session, transaction: PaymentTransaction, payload
         # The slot is not held by a failed payment. The booking stays in
         # pending_payment until its deadline, so the customer can retry
         # without losing the time they chose.
-        transaction.status = (
-            "failed" if gateway_status in ("failed", "cancelled") else "pending"
-        )
+        if gateway_status in ("failed", "cancelled"):
+            transaction.status = "failed"
+        elif transaction.status != "expired":
+            # An attempt the expiry sweep closed stays expired while the
+            # gateway still says pending (as for orders, D13).
+            transaction.status = "pending"
         db.commit()
         return {
             "payment_status": gateway_status,
