@@ -236,10 +236,16 @@ class StoreRead(BaseModel):
     provider_location_modes: list[str] = Field(default_factory=list)
     provider_portfolio_urls: list[str] = Field(default_factory=list)
 
+    #: Read off the row to decide visibility; never sent (D19).
+    contact_confirmed_at: datetime | None = Field(default=None, exclude=True)
+
     @model_validator(mode="after")
     def _hide_unpublished_contact(self) -> "StoreRead":
-        """Phone and email are public only when the vendor opted in (D10)."""
-        if not self.contact_public:
+        """Phone, email and a WhatsApp number are public only when the vendor
+        opted in (D10) *and* saved them in store settings (D19). Values copied
+        from the owner's login at approval were never confirmed and stay
+        private even with the switch on (UX-023 reopen)."""
+        if not (self.contact_public and self.contact_confirmed_at is not None):
             self.phone = None
             self.email = None
             # Approval also copied the applicant's personal WhatsApp number

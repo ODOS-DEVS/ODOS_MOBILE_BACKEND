@@ -208,6 +208,10 @@ class Store(Base):
     contact_public: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false", nullable=False
     )
+    #: When the vendor last saved their contact details through store
+    #: settings. Values copied from the owner's login at approval (before
+    #: D10) have none, and stay private even with contact_public on (D19).
+    contact_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     vendor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

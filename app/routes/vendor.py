@@ -997,6 +997,7 @@ async def patch_vendor_store(
     location: Annotated[str | None, Form(max_length=255)] = None,
     phone: Annotated[str | None, Form(max_length=30)] = None,
     contact_public: Annotated[bool | None, Form()] = None,
+    email: Annotated[str | None, Form(max_length=255)] = None,
     latitude: Annotated[str | None, Form(max_length=32)] = None,
     longitude: Annotated[str | None, Form(max_length=32)] = None,
     instagram_url: Annotated[str | None, Form(max_length=255)] = None,
@@ -1049,6 +1050,7 @@ async def patch_vendor_store(
         business_hours=parsed_business_hours,
         business_hours_provided=business_hours_provided,
         contact_public=contact_public,
+        email=email,
         logo_image=logo_image,
         banner_image=banner_image,
     )

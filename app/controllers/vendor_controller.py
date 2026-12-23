@@ -398,7 +398,9 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         market_slug=store.market_slug,
         location=store.address,
         phone=store.phone,
+        email=store.email,
         contact_public=bool(store.contact_public),
+        contact_confirmed_at=store.contact_confirmed_at,
         latitude=store.latitude,
         longitude=store.longitude,
         instagram_url=store.instagram_url,
@@ -2661,6 +2663,7 @@ async def update_vendor_store(
     business_hours: dict | None = None,
     business_hours_provided: bool = False,
     contact_public: bool | None = None,
+    email: str | None = None,
 ) -> VendorStoreRead:
     require_vendor_access(user)
     store = get_vendor_store(db, user)
@@ -2682,6 +2685,11 @@ async def update_vendor_store(
     store.phone = phone.strip() if phone else None
     if contact_public is not None:
         store.contact_public = contact_public
+    if email is not None:
+        store.email = email.strip() or None
+    # Saved by the vendor through settings, where the stored values are shown:
+    # from now on they are the vendor's own and may be published (D19).
+    store.contact_confirmed_at = datetime.now(UTC)
     store.latitude = latitude
     store.longitude = longitude
     store.instagram_url = instagram_url.strip() if instagram_url else None

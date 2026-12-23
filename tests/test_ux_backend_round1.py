@@ -114,8 +114,41 @@ def test_unpublished_contact_details_are_hidden_from_the_public_store():
     assert hidden.phone is None and hidden.email is None and hidden.whatsapp_url is None
     link = StoreRead(**{**fields, "contact_public": False, "whatsapp_url": "https://wa.me/233244111333"})
     assert link.whatsapp_url == "https://wa.me/233244111333"
-    shown = StoreRead(**{**fields, "contact_public": True})
+    # D19: switched on but never saved by the vendor (copied at approval) -> still private.
+    legacy = StoreRead(**{**fields, "contact_public": True})
+    assert legacy.phone is None and legacy.email is None and legacy.whatsapp_url is None
+    from datetime import UTC, datetime
+
+    shown = StoreRead(**{**fields, "contact_public": True, "contact_confirmed_at": datetime.now(UTC)})
     assert shown.phone == "0244111222" and shown.email == "owner@example.com"
+    assert "contact_confirmed_at" not in shown.model_dump()
+
+
+def test_saving_store_settings_confirms_and_exposes_the_stored_contact(db, make_user):
+    import asyncio
+
+    from app.controllers.vendor_controller import serialize_vendor_store, update_vendor_store
+    from app.models import Store, VendorStatus
+
+    vendor = make_user("vendor")
+    vendor.vendor_status = VendorStatus.APPROVED
+    store = Store(id=f"st-d19-{uuid.uuid4().hex[:8]}", slug=f"d19-{uuid.uuid4().hex[:8]}", title="D19",
+                  image_key="qa", vendor_user_id=vendor.id, status="active", is_active=True,
+                  phone="0244000111", email="owner@example.com", contact_public=True)
+    db.add(store)
+    db.flush()
+    before = serialize_vendor_store(store)
+    # Settings show the stored values, copied ones included, so they can be checked.
+    assert (before.phone, before.email, before.contact_confirmed_at) == ("0244000111", "owner@example.com", None)
+
+    after = asyncio.run(update_vendor_store(
+        db, vendor, name="D19", description="d", category="Fashion", audience_slugs=None, market_id=None,
+        location=None, phone="0244000222", latitude=None, longitude=None, instagram_url=None,
+        facebook_url=None, tiktok_url=None, twitter_url=None, whatsapp_url=None, website_url=None,
+        region="Greater Accra", city="Accra", logo_image=None, banner_image=None, email="",
+    ))
+    assert after.phone == "0244000222" and after.email is None
+    assert after.contact_confirmed_at is not None
 
 
 def test_approve_and_reject_responses_name_the_applicant(db, make_user, admin):
@@ -148,3 +181,27 @@ def test_only_vendors_who_can_join_are_invited_to_campaigns(db, make_user):
     assert verified in ids
     assert unverified not in ids
     assert services_only not in ids
+
+
+def test_every_store_change_clears_its_cache_by_id_and_every_slug(db, make_user, monkeypatch):
+    """UX-029: an admin status change or a rename left the slug-keyed page cached."""
+    from app.core import cache
+    from app.models import Store
+
+    vendor = make_user("vendor")
+    store = Store(id=f"st-c-{uuid.uuid4().hex[:8]}", slug=f"old-{uuid.uuid4().hex[:6]}", title="C",
+                  image_key="qa", vendor_user_id=vendor.id, status="active", is_active=True)
+    db.add(store)
+    db.flush()
+    db.info.pop("changed_store_cache_keys", None)
+    old_slug = store.slug
+
+    store.slug = f"new-{uuid.uuid4().hex[:6]}"
+    store.status = "suspended"
+    db.flush()
+
+    cleared = []
+    monkeypatch.setattr(cache, "cache_delete", lambda key: cleared.append(key))
+    monkeypatch.setattr(cache, "invalidate_catalog_stores", lambda: None)
+    cache._invalidate_changed_stores(db)
+    assert {f"catalog:store:{store.id}", f"catalog:store:{old_slug}", f"catalog:store:{store.slug}"} <= set(cleared)

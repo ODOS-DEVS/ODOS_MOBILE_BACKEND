@@ -205,8 +205,13 @@ class VendorStoreRead(BaseModel):
     market_slug: str | None
     location: str | None
     phone: str | None = None
+    #: The stored store email, shown so the vendor can see, edit or clear it (D19).
+    email: str | None = None
     #: Whether phone/email show on the public storefront (D10).
     contact_public: bool = False
+    #: When the vendor last saved the contact details. Until then they stay
+    #: private even with contact_public on (D19).
+    contact_confirmed_at: datetime | None = None
     latitude: float | None = None
     longitude: float | None = None
     instagram_url: str | None = None
