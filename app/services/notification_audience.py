@@ -21,6 +21,13 @@ from __future__ import annotations
 SHOPPER = "shopper"
 VENDOR = "vendor"
 
+#: A shopper's own order moving through fulfilment. Used to be raised as
+#: "vendor_order_update" -- a vendor kind -- so every confirmed / preparing /
+#: out-for-delivery update was filtered out of the shopper's feed (INT-001).
+#: The recipient decides the audience (decision D8): an event addressed to the
+#: buyer gets a buyer kind.
+ORDER_STATUS_UPDATE_KIND = "order_status_update"
+
 #: Events about running a shop: orders to fulfil, money earned, stock, payouts,
 #: and the shop's own standing on ODOS.
 VENDOR_KINDS: frozenset[str] = frozenset(

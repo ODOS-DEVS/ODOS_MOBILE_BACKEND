@@ -57,6 +57,7 @@ from app.schemas.pagination import AdminPageRead
 from app.schemas.payment import (
     AdminFinanceOverviewRead,
 )
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.delivery_lifecycle_service import admin_override_deliver, dispatch_order
 from app.services.delivery_service import delivery_method_label, get_delivery_config
 from app.services.order_state_service import can_advance_fulfilment
@@ -647,7 +648,9 @@ def update_admin_order_status(
     status_event = create_notification_event(
         db,
         order.user,
-        kind="vendor_order_update",
+        # Addressed to the shopper, so a shopper kind: "vendor_order_update"
+        # was filed as shop business and hidden from their own feed (INT-001).
+        kind=ORDER_STATUS_UPDATE_KIND,
         title=push_title,
         body=push_body,
         icon="bag-handle-outline",

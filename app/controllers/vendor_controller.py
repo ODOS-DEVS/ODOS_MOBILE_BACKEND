@@ -57,6 +57,7 @@ from app.schemas.vendor import (
     VendorStoreRead,
     VendorTopProductRead,
 )
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.delivery_dispatch_service import (
     offer_ready_order,
     request_courier_for_order,
@@ -2399,7 +2400,9 @@ def update_vendor_order_status(
     status_event = create_notification_event(
         db,
         order.user,
-        kind="vendor_order_update",
+        # Addressed to the shopper, so a shopper kind: "vendor_order_update"
+        # was filed as shop business and hidden from their own feed (INT-001).
+        kind=ORDER_STATUS_UPDATE_KIND,
         title=push_title,
         body=push_body,
         icon="bag-handle-outline",
