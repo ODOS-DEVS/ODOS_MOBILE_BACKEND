@@ -187,6 +187,22 @@ def record_status_change(
             "to pay, and it confirms itself once the payment lands."
         )
 
+    # Work cannot be finished before it was due to start (BIZ-011, D6).
+    # Completion starts the escrow's grace clock, so a provider marking a
+    # booking done the day it was made could have the money auto-released
+    # before the appointment came round. `system` and `admin` are exempt: the
+    # services desk resolves disputes with a recorded reason.
+    if to_status == "completed" and actor_role not in ("system", "admin"):
+        start = booking.scheduled_start_at
+        if start is not None:
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=UTC)
+            if start > datetime.now(UTC):
+                raise BookingTransitionError(
+                    "This booking hasn't started yet. Mark it complete once the work "
+                    "is done, after the scheduled start."
+                )
+
     event = BookingStatusEvent(
         booking_id=booking.id,
         from_status=booking.status,
