@@ -259,6 +259,9 @@ def test_a_quote_booking_with_no_start_cannot_be_completed(db, world):
 def _paid_confirmed(db, service, customer, *, starts_in):
     booking = _booking(db, service, customer, status="confirmed", paid=250.0, deadline_in=None)
     booking.scheduled_start_at = datetime.now(UTC) + starts_in
+    # D25: the terms are copied onto the booking when it is made.
+    booking.cancellation_free_hours = service.cancellation_free_hours
+    booking.cancellation_fee_percent = service.cancellation_fee_percent
     db.flush()
     return booking
 
@@ -322,3 +325,39 @@ def test_no_terms_means_a_full_refund(db, world):
     record_status_change(db, booking, to_status="cancelled", actor_role="customer")
     db.flush()
     assert _refund_credits(db, customer.id) == [250.0]
+
+
+# --- D25: terms are fixed at booking time (BIZ-046) ------------------------------
+
+def test_raising_the_terms_after_booking_changes_nothing(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(hours=3))
+    service.cancellation_free_hours, service.cancellation_fee_percent = 720, 100
+    db.flush()
+    record_status_change(db, booking, to_status="cancelled", actor_role="customer")
+    db.flush()
+    assert _refund_credits(db, customer.id) == [250.0]
+
+
+def test_a_full_keep_is_non_refundable_not_paid(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    service.cancellation_free_hours, service.cancellation_fee_percent = 24, 100
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(hours=3))
+    record_status_change(db, booking, to_status="cancelled", actor_role="customer")
+    db.flush()
+    assert _refund_credits(db, customer.id) == []
+    assert booking.payment_status == "non_refundable"
+    assert [k for k, *_ in _provider_fee(db, booking.id)] == ["booking_cancellation_fee"]
+
+
+def test_new_bookings_copy_the_services_terms():
+    import inspect
+
+    from app.services import service_booking_service, service_quotation_service
+
+    for module in (service_booking_service, service_quotation_service):
+        assert "cancellation_fee_percent=service.cancellation_fee_percent" in inspect.getsource(module)

@@ -49,10 +49,11 @@ def policy_refund_share(booking: Booking, service, *, now=None) -> float:
     """
     from datetime import UTC, datetime
 
-    if service is None:
-        return 1.0
-    free_hours = getattr(service, "cancellation_free_hours", None)
-    fee_percent = getattr(service, "cancellation_fee_percent", None)
+    # The terms fixed on the booking when it was made (D25, BIZ-046). Reading
+    # the listing's live terms let a provider raise them after payment and
+    # keep the money. `service` stays in the signature for callers.
+    free_hours = getattr(booking, "cancellation_free_hours", None)
+    fee_percent = getattr(booking, "cancellation_fee_percent", None)
     if free_hours is None or fee_percent is None or fee_percent <= 0:
         return 1.0
     start = booking.scheduled_start_at
@@ -78,7 +79,7 @@ def refund_booking_to_wallet(
     from app.models import CustomerWalletTransaction, PaymentTransaction, User
 
     amount = _round(booking.amount_paid)
-    if amount <= 0 or booking.payment_status in ("refunded", "partially_refunded"):
+    if amount <= 0 or booking.payment_status in ("refunded", "partially_refunded", "non_refundable"):
         return 0.0
 
     # Exactly once (D22, BIZ-040). Five parallel cancels each saw an unrefunded
@@ -88,7 +89,7 @@ def refund_booking_to_wallet(
     current = db.execute(
         select(Booking.payment_status).where(Booking.id == booking.id).with_for_update()
     ).scalar_one_or_none()
-    if current in ("refunded", "partially_refunded"):
+    if current in ("refunded", "partially_refunded", "non_refundable"):
         booking.payment_status = current
         return 0.0
     if booking.earnings_released_at is not None:
@@ -113,6 +114,9 @@ def refund_booking_to_wallet(
         # The terms keep the whole payment: nothing to return, all of it is
         # the provider's cancellation fee.
         _pay_cancellation_fee(db, booking, kept=kept, paid=paid)
+        # Never left as "paid" (D25): the booking is cancelled and the money
+        # was kept under its terms.
+        booking.payment_status = "non_refundable"
         return 0.0
 
     wallet = get_or_create_customer_wallet_for_update(db, customer.id)

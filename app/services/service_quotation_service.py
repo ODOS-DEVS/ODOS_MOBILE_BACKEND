@@ -338,6 +338,9 @@ def accept_quotation(
     booking = Booking(
         booking_number=_generate_booking_number(db),
         service_id=service.id,
+        # The terms this booking is sold under, fixed now (D25, BIZ-046).
+        cancellation_free_hours=service.cancellation_free_hours,
+        cancellation_fee_percent=service.cancellation_fee_percent,
         store_id=service.store_id,
         provider_user_id=service.vendor_user_id,
         customer_user_id=quotation.customer_user_id,

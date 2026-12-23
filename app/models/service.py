@@ -749,10 +749,15 @@ class Booking(Base):
     commission_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
     commission_amount: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
     provider_net_amount: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
-    #: unpaid | deposit_paid | paid | refunded | partially_refunded
+    #: unpaid | deposit_paid | paid | refunded | partially_refunded |
+    #: non_refundable (cancelled under terms that keep the whole payment, D25)
     payment_status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="unpaid", server_default="unpaid", index=True
     )
+    #: The service's cancellation terms when this booking was made (D25). The
+    #: refund follows these, never the listing's current terms. Null = none.
+    cancellation_free_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cancellation_fee_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     #: Line-item breakdown of chosen add-ons, frozen at booking time.
     pricing_breakdown: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
