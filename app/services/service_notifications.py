@@ -426,3 +426,138 @@ def notify_dispute_resolved(
             },
             action_label="View booking",
         )
+
+
+# --------------------------------------------------------------------------
+# Quotations
+# --------------------------------------------------------------------------
+#
+# A quotation is a conversation between two people who are each waiting on
+# the other. Nothing announced any step of it, so a provider learned of a
+# request only by opening their queue, and a customer whose quote had arrived
+# was never told (INT-004). Each step now tells the party who has to act.
+#
+# Route types: `quotation` opens the customer's quote thread, and
+# `provider_quotation` the provider's queue.
+
+
+def _never_raises(fn):
+    """A quotation notice must not fail the step it announces, lookups included."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            logger.exception("Failed sending %s", fn.__name__)
+            return None
+
+    return wrapper
+
+
+def _quotation_provider(db: Session, quotation) -> User | None:
+    from app.models.catalog import Store
+
+    store = db.get(Store, quotation.store_id) if quotation.store_id else None
+    owner_id = getattr(store, "vendor_user_id", None)
+    return db.get(User, owner_id) if owner_id else None
+
+
+def _quotation_customer(db: Session, quotation) -> User | None:
+    return db.get(User, quotation.customer_user_id) if quotation.customer_user_id else None
+
+
+def _quotation_title(db: Session, quotation) -> str:
+    from app.models.service import Service
+
+    service = db.get(Service, quotation.service_id) if quotation.service_id else None
+    return getattr(service, "title", None) or "your service"
+
+
+@_never_raises
+def notify_quotation_requested(db: Session, quotation) -> None:
+    """A customer wants a price. Only the provider can give one."""
+    _notify_about(
+        db,
+        _quotation_provider(db, quotation),
+        kind="quotation_requested",
+        title="New quote request",
+        body=f"A customer asked for a quote for {_quotation_title(db, quotation)} ({quotation.reference}).",
+        icon="document-text-outline",
+        accent="info",
+        route_type="provider_quotation",
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="Send a quote",
+    )
+
+
+@_never_raises
+def notify_quotation_offer(db: Session, quotation, *, from_role: str, amount: float) -> None:
+    """A price is on the table -- the first quote or a counter. The other side decides."""
+    if from_role == "provider":
+        recipient = _quotation_customer(db, quotation)
+        title = "You have a quote"
+        body = (
+            f"GHS {float(amount):,.2f} for {_quotation_title(db, quotation)} ({quotation.reference}). "
+            "Accept it, or make a counter-offer."
+        )
+        route_type = "quotation"
+    else:
+        recipient = _quotation_provider(db, quotation)
+        title = "Counter-offer on a quote"
+        body = f"The customer offered GHS {float(amount):,.2f} on {quotation.reference}."
+        route_type = "provider_quotation"
+    _notify_about(
+        db,
+        recipient,
+        kind="quotation_offer",
+        title=title,
+        body=body,
+        icon="pricetag-outline",
+        accent="info",
+        route_type=route_type,
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="Review quote",
+    )
+
+
+@_never_raises
+def notify_quotation_accepted(db: Session, quotation, *, by_role: str, booking: Booking) -> None:
+    """A deal. The side that did not click accept needs to know it happened."""
+    if by_role == "customer":
+        recipient = _quotation_provider(db, quotation)
+        body = (
+            f"The customer accepted your quote {quotation.reference}. "
+            f"Booking {booking.booking_number} is awaiting their payment."
+        )
+        route_type = "provider_quotation"
+    else:
+        recipient = _quotation_customer(db, quotation)
+        body = (
+            f"Your offer on {quotation.reference} was accepted. "
+            f"Pay for booking {booking.booking_number} to confirm it."
+        )
+        route_type = "quotation"
+    _notify_about(
+        db,
+        recipient,
+        kind="quotation_accepted",
+        title="Quote accepted",
+        body=body,
+        icon="checkmark-circle-outline",
+        accent="success",
+        route_type=route_type,
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={
+            "quotationId": str(quotation.id),
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+        },
+        action_label="View booking",
+    )
