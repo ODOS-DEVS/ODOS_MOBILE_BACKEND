@@ -57,12 +57,11 @@ def test_ordinary_amounts_are_untouched(model):
     assert model(amount=280).amount == 280
 
 
-def test_a_counter_offer_still_may_not_be_zero_while_a_quote_may():
-    """The two fields differ deliberately and the cap must not have flattened that.
-
-    A provider may quote 0 (a free call-out); an offer in a negotiation may not be 0, which
-    would be an empty position rather than a price.
+def test_neither_a_quote_nor_a_counter_offer_may_be_zero():
+    """A quote of 0 used to be allowed (a free call-out), but it became a booking nobody
+    could pay or confirm that held its slot for good (BIZ-033, D15). Both are now refused.
     """
-    assert QuotationSendWrite(amount=0).amount == 0
+    with pytest.raises(ValidationError):
+        QuotationSendWrite(amount=0)
     with pytest.raises(ValidationError):
         QuotationOfferWrite(amount=0)
