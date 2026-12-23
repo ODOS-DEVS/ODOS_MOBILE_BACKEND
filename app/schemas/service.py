@@ -625,6 +625,12 @@ class BookingRead(BaseModel):
     #: individual, and a provider naming their staff is not publishing those
     #: people's phone numbers.
     assigned_member: PublicTeamMemberRead | None = None
+    #: The cancellation terms this booking was made under (D25), copied from
+    #: the listing at booking time. The refund is worked out from these, not
+    #: from the listing's current terms, so a cancel preview must read them
+    #: here. Null on bookings made before the snapshot: those refund in full.
+    cancellation_free_hours: int | None = None
+    cancellation_fee_percent: int | None = None
     addons: list[BookingAddonRead] = []
 
 
