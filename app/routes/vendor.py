@@ -82,6 +82,7 @@ from app.controllers.wallet_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.helpers.request_models import validated
 from app.models import User
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
 from app.schemas.catalog import (
@@ -136,7 +137,13 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services.finance_math import MAX_AMOUNT
 from app.services.vendor_category_service import list_application_categories
+
+#: Whole-cedi ceiling on a price. Prices are integers and the payment row stores subunits in
+#: a Postgres `integer`, so anything above this overflows at CHECKOUT rather than being
+#: refused at entry -- a product priced 99,999,999 was accepted and then 500'd the order.
+MAX_PRICE = int(MAX_AMOUNT)
 
 router = APIRouter(prefix="/vendor", tags=["vendor"])
 
@@ -476,12 +483,13 @@ def get_vendor_product_performance(
     return list_vendor_product_performance(db, current_user, days=days)
 
 
+
 @router.post("/products", response_model=VendorProductRead, status_code=status.HTTP_201_CREATED)
 async def add_vendor_product(
     name: Annotated[str, Form(min_length=1, max_length=255)],
     description: Annotated[str, Form(min_length=1, max_length=1000)],
     category: Annotated[str, Form(min_length=1, max_length=120)],
-    price: Annotated[int, Form(ge=0)],
+    price: Annotated[int, Form(ge=0, le=MAX_PRICE)],
     stock: Annotated[int, Form(ge=0)],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
@@ -501,7 +509,8 @@ async def add_vendor_product(
     negotiation_note: Annotated[str | None, Form(max_length=255)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
-    payload = VendorProductCreate(
+    payload = validated(
+        VendorProductCreate,
         name=name,
         description=description,
         category=category,
@@ -568,28 +577,52 @@ async def patch_vendor_product(
     status_value: Annotated[str | None, Form(alias="status", max_length=30)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
-    payload = VendorProductUpdate(
-        name=name,
-        description=description,
-        category=category,
-        category_slug=category_slug,
-        subcategory=subcategory,
-        price=price,
-        old_price=_parse_optional_int(old_price),
-        stock=stock,
-        image_key=image_key,
-        image_url=image_url,
-        image_urls=_split_multiline_values(image_urls),
-        placement_tags=_split_csv_values(placement_tags),
-        color_options=_split_csv_values(color_options),
-        size_options=_split_csv_values(size_options),
-        specifications=_split_multiline_values(specifications),
-        is_returnable=is_returnable,
-        is_negotiable=is_negotiable,
-        min_acceptable_price=_parse_optional_int(min_acceptable_price),
-        negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
-        negotiation_note=negotiation_note,
-        status=status_value,
+    # Only the fields the client actually sent.
+    #
+    # This is a PATCH, and the controller relies on `model_dump(exclude_unset=True)` to apply
+    # just what changed. Passing every parameter here defeats that: an absent multipart field
+    # arrives as None, Pydantic records it as explicitly SET to None, and the controller
+    # faithfully writes NULL.
+    #
+    # The consequence was data loss on an everyday action. Editing only the price cleared
+    # `image_url`, so the product lost its main photograph and fell back to placeholder
+    # artwork on the storefront — with a 200 and no warning. Measured: price 249 -> 255 and
+    # image_url -> NULL in the same request.
+    #
+    # None means "absent", which is the only thing this filter decides. An empty string still
+    # gets through, and the SCHEMA normalises it to None — so "not mentioned" and "mentioned as
+    # empty" stay distinguishable here even though both end up null downstream.
+    #
+    # In practice the controller does not currently clear a column either way (sending
+    # `subcategory=` leaves the existing value), so clearing a field is not expressible through
+    # this endpoint. Noted rather than changed: that is a separate decision from stopping the
+    # data loss, and widening it here would risk the very thing this filter just fixed.
+    fields = {
+        "name": name,
+        "description": description,
+        "category": category,
+        "category_slug": category_slug,
+        "subcategory": subcategory,
+        "price": price,
+        "old_price": _parse_optional_int(old_price),
+        "stock": stock,
+        "image_key": image_key,
+        "image_url": image_url,
+        "image_urls": _split_multiline_values(image_urls),
+        "placement_tags": _split_csv_values(placement_tags),
+        "color_options": _split_csv_values(color_options),
+        "size_options": _split_csv_values(size_options),
+        "specifications": _split_multiline_values(specifications),
+        "is_returnable": is_returnable,
+        "is_negotiable": is_negotiable,
+        "min_acceptable_price": _parse_optional_int(min_acceptable_price),
+        "negotiation_max_quantity": _parse_optional_int(negotiation_max_quantity),
+        "negotiation_note": negotiation_note,
+        "status": status_value,
+    }
+    payload = validated(
+        VendorProductUpdate,
+        **{key: value for key, value in fields.items() if value is not None},
     )
     return await update_vendor_product(db, current_user, product_id, payload, images)
 

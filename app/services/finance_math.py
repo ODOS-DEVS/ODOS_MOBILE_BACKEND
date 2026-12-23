@@ -11,6 +11,19 @@ def round_money(value: float) -> float:
     return round(float(value or 0), 2)
 
 
+#: Largest amount that can be stored as subunits.
+#:
+#: `payment_transactions.amount_subunit` is a Postgres `integer`, so it tops out at 2^31-1
+#: subunits -- GHS 21,474,836.47. Nothing checked this: a quotation sent for 99,999,999 was
+#: accepted, became a booking for that amount, and then checkout died inside `db.commit()`
+#: with `NumericValueOutOfRange: integer out of range` and returned 500 to the customer.
+#:
+#: A limit of the storage, not a judgement about how large a job may be -- which is why it is
+#: derived here rather than picked.
+MAX_SUBUNIT = 2**31 - 1
+MAX_AMOUNT = MAX_SUBUNIT / 100
+
+
 def amount_to_subunit(value: float) -> int:
     return int(round(float(value or 0) * 100))
 

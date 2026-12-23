@@ -8,6 +8,7 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 
 import uuid
 from datetime import date, datetime, time
+from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -18,6 +19,7 @@ from app.models.service import (
     PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
 )
+from app.services.finance_math import MAX_AMOUNT
 from app.services.service_disputes import (
     DISPUTE_OUTCOMES_SOUGHT,
     DISPUTE_REASONS,
@@ -144,6 +146,22 @@ class ServiceImageRead(BaseModel):
     sort_order: int = 0
 
 
+class ServiceSortOption(str, Enum):
+    """How a discovery list may be ordered.
+
+    Deliberately short. A sort menu of fifteen obscure options is a menu nobody
+    reads; these are the five questions a customer actually asks of a list of
+    tradespeople.
+    """
+
+    RELEVANCE = "relevance"
+    RATING = "rating"
+    PRICE_LOW = "price_low"
+    PRICE_HIGH = "price_high"
+    NEWEST = "newest"
+    POPULAR = "popular"
+
+
 class ServiceSummaryRead(BaseModel):
     """The card shape used by discovery lists."""
 
@@ -167,12 +185,92 @@ class ServiceSummaryRead(BaseModel):
     location_modes: list[str] | None = None
     rating: float | None = None
     review_count: int = 0
+    #: How many bookings this listing has completed. Already on the detail
+    #: shape; absent here meant discovery could not say "popular" or sort by it
+    #: without fetching every listing individually.
+    booking_count: int = 0
+    #: The business behind the listing. A card that cannot name who is doing
+    #: the work cannot answer the first question a customer asks of it.
+    provider_name: str | None = None
+    provider_verification: str | None = None
+    provider_city: str | None = None
     image_url: str | None = None
     #: Where the listing is in its lifecycle. Defaulted so older clients that
     #: have never seen it keep parsing this payload unchanged. Mainly for the
     #: provider's own list, which previously showed no way to tell a live
     #: listing from one still waiting on review.
     status: str = "active"
+
+
+
+class ServicePageRead(BaseModel):
+    """One page of discovery results, with the size of the whole set.
+
+    `GET /api/services` returns a bare array and is left exactly as it is --
+    the website and the app both consume that shape today. Discovery needs the
+    total as well, to say "42 results" honestly and to know when to stop
+    paging, so it asks a different endpoint rather than changing one that
+    already has callers.
+    """
+
+    items: list[ServiceSummaryRead]
+    #: Matching listings in total, ignoring limit and offset.
+    total: int
+    #: Whether another page exists, so a client need not do the arithmetic.
+    has_more: bool
+
+class ServiceReviewPublicRead(BaseModel):
+    """One published review of a service.
+
+    The reviewer is named, not identified: a first name and an initial is what
+    the product reviews show, and a service review carries the same weight
+    without handing a stranger a full name attached to an address they visited.
+    """
+
+    id: uuid.UUID
+    rating: int
+    comment: str | None = None
+    provider_response: str | None = None
+    reviewer_name: str
+    created_at: datetime
+
+
+class ServiceReviewPublicPageRead(BaseModel):
+    """Published reviews for one listing, with the whole count.
+
+    The detail page has always shown an aggregate -- "4.5 · 15 reviews" -- and
+    there was no endpoint behind it, so the number was the only thing a shopper
+    could ever see. `total` here is the number of published reviews, which is
+    what the page claims.
+    """
+
+    items: list[ServiceReviewPublicRead]
+    total: int
+    has_more: bool
+
+
+class ServiceProviderRead(BaseModel):
+    """The business behind a listing, carried by the listing itself.
+
+    The website used to find this by scanning `/catalog/stores` for a matching
+    id. That list is the shopper's "shops on ODOS" and drops stores with
+    nothing to sell — so a services-only provider was never in it, the lookup
+    returned nothing, and the detail page rendered no provider at all. The
+    page answered how much and when, and never who.
+
+    Carried here instead, so the answer travels with the thing being sold and
+    does not depend on an unrelated catalogue.
+    """
+
+    store_id: str
+    slug: str
+    name: str
+    city: str | None = None
+    verification: str
+    headline: str | None = None
+    years_experience: int | None = None
+    rating: float | None = None
+    logo_url: str | None = None
 
 
 class ServiceDetailRead(ServiceSummaryRead):
@@ -187,7 +285,8 @@ class ServiceDetailRead(ServiceSummaryRead):
     packages: list[ServicePackageRead] = []
     addons: list[ServiceAddonRead] = []
     images: list[ServiceImageRead] = []
-
+    #: Who is doing the work. See ServiceProviderRead.
+    provider: ServiceProviderRead | None = None
 
 class ServiceWrite(BaseModel):
     """Provider-supplied listing fields.
@@ -491,6 +590,9 @@ class BookingRead(BaseModel):
     package_id: uuid.UUID | None = None
     package_title: str | None = None
     service_title: str | None = None
+    #: The business doing the work. A booking is read as "X accepted", and
+    #: without this the only name to hand was the listing's.
+    provider_name: str | None = None
     #: upfront | free. Decides whether the provider may accept a booking
     #: straight to confirmed, or must ask for payment first.
     payment_timing: str = "upfront"
@@ -602,6 +704,20 @@ class ProviderApplicationWrite(BaseModel):
     #: Photographs of finished work. For most trades this is the application.
     portfolio_urls: list[str] = Field(default_factory=list, max_length=12)
 
+    @field_validator("headline")
+    @classmethod
+    def headline_is_not_blank(cls, value: str) -> str:
+        """`min_length=3` counts spaces, so "   " satisfied it and was stored verbatim.
+
+        This is the provider's public title — the line a shopper reads above their listings —
+        so a blank one is a shop with no name on the storefront. Stripped here rather than in
+        the controller so no caller can route around it.
+        """
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Give your service business a headline of at least 3 characters.")
+        return cleaned
+
     @field_validator("location_modes")
     @classmethod
     def known_location_modes(cls, value: list[str]) -> list[str]:
@@ -609,6 +725,29 @@ class ProviderApplicationWrite(BaseModel):
         if unknown:
             raise ValueError(f"Unknown location option: {', '.join(unknown)}.")
         return value
+
+    @model_validator(mode="after")
+    def coverage_is_answerable(self) -> "ProviderApplicationWrite":
+        """Where the work happens, and how far they travel for it.
+
+        Both rules already exist for the PRODUCT vendor application in
+        `vendor_controller.py` — same business, same questions — and the wording here is
+        copied from it so a vendor meets one rule, not two spellings of it. This path simply
+        never applied them: an application with no location modes at all, or one that travels
+        to the customer while naming no areas, was accepted and written to the store.
+
+        A provider who only works from their own premises or online is not asked for
+        coverage; for them the question is not worth asking.
+        """
+        if not self.location_modes:
+            raise ValueError(
+                "Say where the work happens: at your place, the customer's, online, "
+                "or agreed each time."
+            )
+        travels = {"customer", "agreed"} & set(self.location_modes)
+        if travels and not [area for area in self.service_areas if area.strip()]:
+            raise ValueError("List the towns or areas you travel to.")
+        return self
 
 
 class ProviderApplicationRead(BaseModel):
@@ -843,6 +982,12 @@ class ServiceReviewWrite(BaseModel):
 
 
 class ServiceReviewRead(BaseModel):
+    """The author's own copy, returned when they post a review.
+
+    Carries no reviewer name because the reviewer is the person reading it.
+    The public listing shape is `ServiceReviewPublicRead`.
+    """
+
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
@@ -881,7 +1026,9 @@ class QuotationRequestWrite(BaseModel):
 class QuotationSendWrite(BaseModel):
     """The provider's answer. The one price a human legitimately sets."""
 
-    amount: float = Field(ge=0)
+    # Capped at what the payment row can hold. Without it a typo-sized quote was accepted,
+    # became a booking, and crashed checkout with a 500 -- see MAX_AMOUNT.
+    amount: float = Field(ge=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0)
     validity_days: int | None = Field(default=None, ge=1, le=90)
@@ -916,7 +1063,7 @@ class QuotationOfferWrite(BaseModel):
     name its own side is how a customer posts an offer as the provider.
     """
 
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=1000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
 

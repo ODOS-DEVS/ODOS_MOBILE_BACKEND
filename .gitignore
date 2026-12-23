@@ -12,9 +12,13 @@ ENV/
 # Environment/secrets
 .env
 .env.*
+# The templates are the exception and must stay tracked — `.env.*` above matches them too,
+# so each one needs its own negation or it silently never gets committed.
 !.env.example
+!.env.local.example
 
-# Local uploads (use Cloudinary in production)
+# Local uploads. Production and staging use Cloudinary; local uses MinIO. Nothing in
+# media_service writes here — see the note on the uploads_data volume in docker-compose.yml.
 uploads/
 
 # Database dump files (contain full production data — never commit)

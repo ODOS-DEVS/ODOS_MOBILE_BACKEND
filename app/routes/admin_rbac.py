@@ -4,7 +4,11 @@ Guarding
 --------
 Every route carries `require_permission(...)` with the specific code it needs,
 not a module-level check — the whole point of this system is that `admins.view`
-and `admins.assign_roles` are different answers. The controller then applies the
+and `admins.assign_roles` are different answers.
+
+The one exception is `/me/permissions`, which answers "what may *I* do" and so
+cannot require a permission without being circular. It admits any signed-in
+administrator and discloses nothing about anybody else. The controller then applies the
 rules that depend on *who* is being acted on (no self-administration, no
 granting what you do not hold, super admin protection), because those cannot be
 expressed as a dependency.
@@ -23,7 +27,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.controllers import admin_rbac_controller as ctl
-from app.core.admin_permissions import require_permission
+from app.core.admin_permissions import require_permission, require_signed_in_admin
 from app.core.database import get_db
 from app.models import User
 from app.schemas.admin_rbac import (
@@ -70,7 +74,7 @@ ManageRoles = Annotated[User, Depends(require_permission("admins.manage_roles"))
 
 @router.get("/me/permissions", response_model=MyPermissionsRead)
 def get_my_permissions(
-    current_user: Annotated[User, Depends(require_permission("dashboard.view"))],
+    current_user: Annotated[User, Depends(require_signed_in_admin)],
     db: Session = Depends(get_db),
 ):
     """What the signed-in administrator can do.
@@ -79,8 +83,11 @@ def get_my_permissions(
     a convenience for the interface and never the security boundary: every
     protected operation is checked again server-side when it is called.
 
-    Guarded on `dashboard.view` rather than `admins.view`, because every
-    administrator needs to know their own access.
+    Open to any signed-in administrator, because every administrator needs to
+    know their own access and this says nothing about anybody else. It was
+    guarded on `dashboard.view`, which every built-in role happens to carry but
+    a custom role need not -- see `require_signed_in_admin` for what that did to
+    an account holding only the `admins.*` permissions.
     """
     return ctl.my_permissions(db, current_user)
 

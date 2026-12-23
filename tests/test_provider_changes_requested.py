@@ -35,6 +35,22 @@ from app.models.catalog import Store
 from app.schemas.service import ProviderApplicationDecision
 
 
+class _EveryCategoryExists:
+    """Stands in for the category-existence lookup.
+
+    `submit_provider_application` asks which of the offered category ids are real. These tests
+    are about the application GATE, not the taxonomy, so the answer here is "all of them" --
+    `.all()` returns a membership object the controller's `not in` check always satisfies.
+    Category validation has its own tests in `test_provider_application_validation.py`.
+    """
+
+    def all(self):
+        return self
+
+    def __contains__(self, _value):
+        return True
+
+
 class FakeDb:
     def __init__(self, store: Store | None = None):
         self.store = store
@@ -42,6 +58,10 @@ class FakeDb:
 
     def scalar(self, _stmt):
         return self.store
+
+    def scalars(self, _stmt):
+        """The category-existence lookup `submit_provider_application` makes."""
+        return _EveryCategoryExists()
 
     def get(self, _model, _pk):
         return self.store

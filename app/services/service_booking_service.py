@@ -29,6 +29,7 @@ from app.models.service import (
 )
 from app.services.service_availability import (
     AvailabilityError,
+    assert_lead_time_respected,
     assert_slot_bookable,
 )
 from app.services.service_booking_state import (
@@ -62,6 +63,15 @@ class BookingError(ValueError):
 
 class SlotTakenError(BookingError):
     """Lost the race for a slot. Distinct so callers can offer alternatives."""
+
+
+class DuplicateRequestError(BookingError):
+    """This customer already has an open request for this exact time.
+
+    Distinct from `SlotTakenError`: nobody else took the slot, and suggesting
+    "choose another slot" would be wrong. The request they already sent is
+    still waiting on the provider.
+    """
 
 
 @dataclass(frozen=True)
@@ -247,6 +257,23 @@ def create_booking(
             )
         except AvailabilityError as exc:
             raise BookingError(str(exc)) from exc
+    elif request.start_at is not None:
+        # A service with no appointment length has no windows to check, so the full slot guard
+        # does not apply -- but the time still has to be a time someone could turn up at.
+        #
+        # Without this, `start_at` was stored unchecked whenever duration was 0: a booking
+        # created on 21 December was accepted with a scheduled start of 16 December, five days
+        # earlier, and persisted that way. A date already past cannot be attended, cannot be
+        # cancelled "in time", and sits in the provider's calendar as work that was never
+        # possible.
+        #
+        # Only the notice rule is applied here, which is the part that does not depend on
+        # windows. `lead_time_hours` already carries the provider's answer to "how much warning
+        # do I need", and 0 for a provider who takes immediate work still rules out the past.
+        try:
+            assert_lead_time_respected(service, start_at=request.start_at, now=now)
+        except AvailabilityError as exc:
+            raise BookingError(str(exc)) from exc
 
     # A provider cannot buy from themselves.
     #
@@ -270,6 +297,24 @@ def create_booking(
         )
 
     status = _initial_status(service, quote)
+
+    # Asking twice for the same time is not a second booking. Checked here so
+    # the answer is a sentence rather than a constraint violation;
+    # `uq_bookings_one_open_request` is what actually holds the line when two
+    # of these race.
+    if status == "pending_provider" and request.start_at is not None:
+        already_asked = db.scalar(
+            select(Booking.id)
+            .where(
+                Booking.service_id == service.id,
+                Booking.customer_user_id == request.customer_user_id,
+                Booking.scheduled_start_at == request.start_at,
+                Booking.status == "pending_provider",
+            )
+            .limit(1)
+        )
+        if already_asked is not None:
+            raise DuplicateRequestError(DUPLICATE_REQUEST_MESSAGE)
 
     booking = Booking(
         booking_number=_generate_booking_number(db),
@@ -346,9 +391,23 @@ SLOT_TAKEN_MESSAGE = "That time is already booked. Please choose another slot."
 #: The partial unique index behind `Booking.idempotency_key`.
 IDEMPOTENCY_CONSTRAINT = "uq_bookings_customer_idempotency"
 
+#: One open request per customer, per service, per start time -- see the index
+#: comment on `Booking`. Backstops the pre-check in `create_booking`, which
+#: cannot be atomic with the insert: eight concurrent POSTs for one slot all
+#: passed that check before this index existed.
+ONE_OPEN_REQUEST_CONSTRAINT = "uq_bookings_one_open_request"
+
+DUPLICATE_REQUEST_MESSAGE = (
+    "You have already asked for this time. The provider has not answered yet."
+)
+
 
 def _is_slot_collision(exc: IntegrityError) -> bool:
     return SLOT_OVERLAP_CONSTRAINT in str(exc.orig)
+
+
+def _is_duplicate_request_collision(exc: IntegrityError) -> bool:
+    return ONE_OPEN_REQUEST_CONSTRAINT in str(exc.orig)
 
 
 def is_idempotency_collision(exc: IntegrityError) -> bool:
@@ -411,6 +470,10 @@ def create_booking_safely(
     can both pass the check. The database rejects the second via
     `ix_bookings_no_overlap`; this turns that into something a UI can say out
     loud instead of a 500.
+
+    The same is true of one customer sending the same request twice at once:
+    `uq_bookings_one_open_request` rejects the duplicate, and that is a
+    different sentence to say than "the slot is gone".
     """
 
     try:
@@ -419,6 +482,8 @@ def create_booking_safely(
         db.rollback()
         if _is_slot_collision(exc):
             raise SlotTakenError(SLOT_TAKEN_MESSAGE) from exc
+        if _is_duplicate_request_collision(exc):
+            raise DuplicateRequestError(DUPLICATE_REQUEST_MESSAGE) from exc
         raise
 
 

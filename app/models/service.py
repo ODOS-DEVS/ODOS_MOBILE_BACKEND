@@ -338,6 +338,48 @@ class Service(Base):
         back_populates="service", cascade="all, delete-orphan"
     )
 
+    @property
+    def provider_name(self) -> str | None:
+        """Who is doing the work.
+
+        A discovery card has to answer "who am I hiring" and the summary shape
+        carried `store_id` alone, which is an identifier rather than an answer.
+        The store is already joined by `_public_services_stmt`, so this costs
+        nothing extra to serialise.
+        """
+        return self.store.title if self.store else None
+
+    @property
+    def provider_verification(self) -> str | None:
+        return self.store.provider_verification if self.store else None
+
+    @property
+    def provider_city(self) -> str | None:
+        return self.store.city if self.store else None
+
+    @property
+    def provider(self):
+        """The provider block the detail response carries.
+
+        A plain object rather than the Store row: the listing exposes only
+        what a shopper needs to decide who they are hiring, and none of the
+        delivery, market or commercial fields a store also holds.
+        """
+        store = self.store
+        if store is None:
+            return None
+        return {
+            "store_id": store.id,
+            "slug": store.slug,
+            "name": store.title,
+            "city": store.city,
+            "verification": store.provider_verification,
+            "headline": store.provider_headline,
+            "years_experience": store.provider_years_experience,
+            "rating": store.rating,
+            "logo_url": store.image_url,
+        }
+
 
 class ProviderTeamMember(Base):
     """A person who does the work for a provider.
@@ -603,6 +645,28 @@ class Booking(Base):
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
+        #: One open request per customer, per service, per start time.
+        #:
+        #: `ix_bookings_no_overlap` deliberately lets two *different* customers
+        #: ask for the same time and leaves the choice to the provider. It says
+        #: nothing about one customer asking repeatedly: eight identical POSTs
+        #: for the same 14:00 slot all returned 201, and each one sent the
+        #: provider its own "new booking request" push. An unaccepted request
+        #: costs the sender nothing, so there was no ceiling on that.
+        #:
+        #: Scoped to `pending_provider` only. Accepting moves the row to
+        #: `pending_payment` and out of this index, so the transition can never
+        #: collide with a request the same customer still has open.
+        Index(
+            "uq_bookings_one_open_request",
+            "service_id",
+            "customer_user_id",
+            "scheduled_start_at",
+            unique=True,
+            postgresql_where=text(
+                "scheduled_start_at IS NOT NULL AND status = 'pending_provider'"
+            ),
+        ),
         Index("ix_bookings_customer_status", "customer_user_id", "status"),
         Index("ix_bookings_store_status", "store_id", "status"),
         Index("ix_bookings_service_start", "service_id", "scheduled_start_at"),
@@ -795,6 +859,8 @@ class Booking(Base):
         lazy="selectin", viewonly=True
     )
 
+
+
     @property
     def package_title(self) -> str | None:
         """What the customer actually bought, in the provider's words.
@@ -809,6 +875,18 @@ class Booking(Base):
     @property
     def service_title(self) -> str | None:
         return self.service.title if self.service is not None else None
+
+    @property
+    def provider_name(self) -> str | None:
+        """Who is doing the work.
+
+        The customer's list had only `service_title`, so every sentence that
+        needed a person used the listing instead: "Maths and science tutoring
+        (JHS/SHS) accepted -- pay within 10 minutes". A listing cannot accept
+        anything. Read from the store rather than copied, like the titles
+        above.
+        """
+        return self.store.title if self.store is not None else None
 
     @property
     def customer_name(self) -> str | None:

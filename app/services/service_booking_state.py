@@ -35,8 +35,12 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "cancelled": frozenset(),
     "declined": frozenset(),
     "expired": frozenset(),
-    # A dispute is resolved by an admin either way.
-    "disputed": frozenset({"completed", "cancelled"}),
+    # A dispute is resolved by an admin either way -- or UNDONE, if the person who raised it
+    # withdraws. Withdrawing returns the booking to whichever state it was disputed from, so
+    # the three entry points are also the three ways back.
+    "disputed": frozenset(
+        {"completed", "cancelled", "confirmed", "in_progress"}
+    ),
 }
 
 #: (from, to) -> roles permitted to make that move.
@@ -59,8 +63,17 @@ ALLOWED_ACTORS: dict[tuple[str, str], frozenset[str]] = {
     ("in_progress", "cancelled"): frozenset({"provider"}),
     ("in_progress", "disputed"): frozenset({"customer"}),
     ("completed", "disputed"): frozenset({"customer"}),
-    ("disputed", "completed"): frozenset(),
+    # Empty set == administrators only (granted at the end of this module). `system` is added
+    # to `completed` for the withdrawal path: a dispute raised from `completed` and then
+    # withdrawn goes back to `completed`, which is an undo rather than a ruling. Settling a
+    # dispute that is still open remains the administrator's alone.
+    ("disputed", "completed"): frozenset({"system"}),
     ("disputed", "cancelled"): frozenset(),
+    # Undoing a dispute, not settling one. `system` only: this is the withdrawal path putting
+    # the booking back exactly where it was, which is not a decision about the money and is
+    # not something either party may ask for directly.
+    ("disputed", "confirmed"): frozenset({"system"}),
+    ("disputed", "in_progress"): frozenset({"system"}),
 }
 
 #: Only payment confirmation moves a booking out of `pending_payment`, and

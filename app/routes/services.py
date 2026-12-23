@@ -24,6 +24,7 @@ from app.controllers.service_controller import (
     add_service_images,
     assign_booking_member,
     confirm_booking_work,
+    count_services,
     counter_quotation,
     create_customer_booking,
     create_provider_service,
@@ -56,6 +57,7 @@ from app.controllers.service_controller import (
     list_service_addons,
     list_service_images,
     list_service_packages,
+    list_service_reviews,
     provider_services_state,
     quotation_for_reader,
     quote_service,
@@ -107,8 +109,11 @@ from app.schemas.service import (
     ServiceImageRead,
     ServicePackageRead,
     ServicePackageWrite,
+    ServicePageRead,
+    ServiceReviewPublicPageRead,
     ServiceReviewRead,
     ServiceReviewWrite,
+    ServiceSortOption,
     ServiceSummaryRead,
     ServiceWrite,
     SlotRead,
@@ -159,6 +164,68 @@ def get_services(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/search", response_model=ServicePageRead)
+def search_services_page(
+    q: str | None = Query(default=None, max_length=120),
+    category_id: str | None = None,
+    store_id: str | None = Query(default=None, max_length=100),
+    city: str | None = Query(default=None, max_length=120),
+    min_price: float | None = Query(default=None, ge=0),
+    max_price: float | None = Query(default=None, ge=0),
+    min_rating: float | None = Query(default=None, ge=0, le=5),
+    location_mode: str | None = None,
+    booking_type: str | None = None,
+    sort: ServiceSortOption = ServiceSortOption.RELEVANCE,
+    limit: int = Query(default=24, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """Discovery: a page of listings, plus how many matched in total.
+
+    Separate from `GET /api/services`, which returns a bare array and has
+    callers in both the website and the app. Changing that shape to carry a
+    total would break them, so discovery asks here instead.
+
+    Declared above `/{service_id}` deliberately -- FastAPI matches in
+    definition order and "search" would otherwise be read as a service id, the
+    same trap the store-team route below documents.
+    """
+    filters = {
+        "query": q,
+        "category_id": category_id,
+        "store_id": store_id,
+        "city": city,
+        "min_price": min_price,
+        "max_price": max_price,
+        "min_rating": min_rating,
+        "location_mode": location_mode,
+        "booking_type": booking_type,
+    }
+    items = search_services(db, **filters, sort=sort.value, limit=limit, offset=offset)
+    total = count_services(db, **filters)
+    return ServicePageRead(
+        items=items,
+        total=total,
+        has_more=offset + len(items) < total,
+    )
+
+
+@router.get("/{service_id}/reviews", response_model=ServiceReviewPublicPageRead)
+def get_service_reviews(
+    service_id: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """What customers said about this listing.
+
+    The detail page has shown "4.5 · 15 reviews" since launch with nothing
+    behind it -- writing a review had an endpoint, reading them did not.
+    Published rows only; anything held for moderation stays unpublished.
+    """
+    return list_service_reviews(db, service_id, limit=limit, offset=offset)
 
 
 @router.get("/stores/{store_id}/team", response_model=list[PublicTeamMemberRead])

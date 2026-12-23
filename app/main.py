@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
@@ -67,6 +68,16 @@ from app.services.return_auto_approval_service import process_return_auto_approv
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
+
+# Before anything that might log. Defaults to WARNING, which reproduces the previous
+# behaviour exactly -- the root logger was at WARNING with no handlers, so application
+# INFO records went nowhere. `force=True` because uvicorn installs its own configuration
+# first and basicConfig is otherwise a no-op once any handler exists.
+logging.basicConfig(
+    level=settings.log_level.strip().upper() or "WARNING",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    force=True,
+)
 
 init_error_reporting("api")
 
@@ -131,6 +142,31 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError):
         status_code=422,
         content={"detail": _detail_to_message(exc.errors())},
     )
+
+
+@app.exception_handler(DataError)
+async def data_error_handler(_: Request, exc: DataError):
+    """A value Postgres will not store is a bad request, not a server fault.
+
+    The one that actually happens is a NUL byte. Postgres text columns reject
+    0x00 outright, so any field carrying one raised `DataError` from inside the
+    commit and surfaced as "Something went wrong on our end" with a full
+    traceback in the logs. Reproduced by sending a chat message containing
+    `\x00`, and again on a profile name -- so it was never about chat, and
+    fixing it per-endpoint would have meant finding every endpoint.
+
+    Answered as 400 with the reason, because the caller can fix it: the byte is
+    invisible, usually pasted in, and never meant. Anything else DataError
+    covers -- a numeric overflow, a bad date -- is equally the caller's input
+    and equally not a 500.
+    """
+    message = str(getattr(exc, "orig", exc))
+    if "NUL (0x00)" in message:
+        detail = "That text contains a character we can't store. Remove it and try again."
+    else:
+        detail = "We couldn't accept one of those values. Check the form and try again."
+    logger.info("Rejected unstorable value: %s", message[:200])
+    return JSONResponse(status_code=400, content={"detail": detail})
 
 
 async def _vendor_order_reminder_loop() -> None:

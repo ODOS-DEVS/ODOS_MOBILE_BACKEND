@@ -43,39 +43,45 @@ OAuth2 style. The spec shows no body at all.
 
 ## Running it locally
 
-Python 3.13 and Docker.
+Docker, and `make`. One command:
+
+```bash
+make up        # Postgres 18, Redis, object storage, mail catcher, API, worker, beat, nginx
+make seed      # an admin account to sign in with
+make verify    # prove it works, and that it reaches nothing hosted
+```
+
+The API is on **http://localhost:8080** (through nginx) and :8000 (direct, for
+telling an application fault from a proxy one). `make` lists every command.
+
+The stack is isolated by construction, not by discipline: the database, Redis,
+object storage, the payment gateways and the mail relay are hardcoded to local
+services, so a `DATABASE_URL` in your shell or in `.env` cannot repoint it. That
+matters here — this repo's `.env` points at a hosted Neon database and a hosted
+Upstash Redis.
+
+Never assume which backend you reached. `GET /api/health` reports `branch`:
+`main` is production, `staging` is staging, `unknown` is local.
+
+**Read [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md)** for the frontends,
+the mobile app, email and phone verification, simulated payments, seeding,
+resetting, and where local deliberately differs from production.
+
+### Without Docker
+
+A virtualenv still works if you want to run uvicorn directly:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-Create `.env` in the project root — it is gitignored and must stay that way.
-The minimum that will boot:
-
-```env
-DATABASE_URL=postgresql+psycopg://odos:odos@localhost:5432/odos_mobile
-SECRET_KEY=replace-with-a-long-random-secret
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
-```
-
-Bring up Postgres, apply migrations, run the API:
-
-```bash
-docker compose up -d postgres
-alembic upgrade head
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Use `--host 0.0.0.0` if you are testing from a phone on the same network.
-
-Or run the whole stack — Postgres, Redis, migrations, API, Celery worker, beat
-and nginx — at once:
-
-```bash
-docker compose up --build     # API on :8000, through nginx on :8080
-```
+This reads `.env`, which in this repo points at hosted services — check
+`DATABASE_URL` and `REDIS_URL` before you start, or you will be developing
+against them. `make up` has none of that risk, which is why it is the default
+above.
 
 Everything else is optional and degrades gracefully when unset: `REDIS_URL`,
 the `CLOUDINARY_*` keys, `BREVO_*`, `PAYSTACK_*`, `GOOGLE_CLIENT_IDS`, and the

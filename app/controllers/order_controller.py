@@ -441,11 +441,30 @@ def _validate_order_totals(
     computed_total = round(
         computed_subtotal + validated_shipping - computed_discount, 2
     )
-    if (
-        abs(computed_subtotal - payload.subtotal_amount) > 0.01
-        or abs(computed_discount - payload.discount_amount) > 0.01
-        or abs(computed_total - payload.total_amount) > 0.01
-    ):
+    subtotal_differs = abs(computed_subtotal - payload.subtotal_amount) > 0.01
+    discount_differs = abs(computed_discount - payload.discount_amount) > 0.01
+    total_differs = abs(computed_total - payload.total_amount) > 0.01
+
+    if subtotal_differs or discount_differs or total_differs:
+        # Name the promo code when it is the only thing that disagrees.
+        #
+        # The usual way this happens is not a broken client: a shopper applies a
+        # code, somebody else takes the last use of it, and the discount the
+        # server computes is now 0. They were told "The order totals didn't
+        # match the selected items", which describes a bug in the app rather
+        # than what happened, and suggests nothing they could do about it.
+        #
+        # Only when the discount is the sole difference. A subtotal or total
+        # that is also wrong is a different problem and must not be explained
+        # away as a promo code.
+        if discount_differs and not subtotal_differs and payload.voucher_code:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"The promo code {payload.voucher_code} is no longer valid for "
+                    "this order. Remove it and check the total before paying."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The order totals didn't match the selected items.",

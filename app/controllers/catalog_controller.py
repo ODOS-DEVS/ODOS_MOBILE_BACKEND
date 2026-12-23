@@ -424,9 +424,17 @@ def rotate_stores_for_discovery(
 
 
 def get_store(db: Session, store_id: str) -> Store | None:
+    """One shop or provider, by id or by slug.
+
+    Slug as well as id, matching `get_public_service`. The website resolves a
+    storefront URL by fetching the whole store list and finding the slug in
+    it -- a list that drops stores with nothing to sell, so a services-only
+    provider was not in it and their profile page had nothing to render. The
+    page a service listing links to is exactly the page that was missing.
+    """
     store = db.scalar(
         select(Store).where(
-            Store.id == store_id,
+            or_(Store.id == store_id, Store.slug == store_id),
             Store.is_active.is_(True),
             Store.status == "active",
             Store.is_on_vacation.is_(False),

@@ -1014,6 +1014,16 @@ class AdminVendorWithdrawalRequestRead(BaseModel):
     transfer_initiated_at: datetime | None = None
     wallet_available_balance: float
     wallet_pending_withdrawal_balance: float
+    wallet_lifetime_earnings: float = 0.0
+    wallet_total_withdrawn: float = 0.0
+    #: How much of this payout the vendor has not earned, net of refunds, and so
+    #: the amount `_mark_withdrawal_paid` will refuse. 0 when the payout is covered.
+    #:
+    #: Computed by `payout_shortfall` -- the same function that enforces it -- so the
+    #: screen and the guard cannot disagree. Sent because the admin approving a
+    #: transfer could previously see neither the negative balance nor any reason for
+    #: the refusal when they pressed the button.
+    payout_shortfall: float = 0.0
     reviewed_by_user_id: uuid.UUID | None = None
     reviewed_by_name: str | None = None
     reviewed_at: datetime | None = None

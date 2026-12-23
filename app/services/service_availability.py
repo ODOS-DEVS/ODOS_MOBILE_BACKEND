@@ -188,6 +188,37 @@ def available_slots(
     return slots
 
 
+def assert_lead_time_respected(
+    service: Service,
+    *,
+    start_at: datetime,
+    now: datetime | None = None,
+) -> None:
+    """The notice and horizon rules on their own, without the window check.
+
+    `assert_slot_bookable` answers "is this slot open", which only means something for a
+    service with an appointment length and opening hours. A fixed-price service with no
+    duration has neither, so that function is skipped entirely -- and with it went the two
+    checks that DO apply to any service: a start cannot be in the past, and it cannot be
+    further ahead than the provider takes bookings.
+
+    Factored out rather than duplicated so the two paths cannot start disagreeing about what
+    counts as too soon.
+    """
+    tz = _tz(service)
+    start_local = start_at.astimezone(tz)
+    moment = (now or datetime.now(tz)).astimezone(tz)
+
+    if start_local < moment + timedelta(hours=service.lead_time_hours):
+        raise AvailabilityError(
+            f"This service needs at least {service.lead_time_hours} hours' notice."
+            if service.lead_time_hours
+            else "Choose a time in the future."
+        )
+    if start_local > moment + timedelta(days=service.max_advance_days):
+        raise AvailabilityError(f"Bookings open {service.max_advance_days} days ahead.")
+
+
 def assert_slot_bookable(
     db: Session,
     service: Service,
@@ -211,14 +242,7 @@ def assert_slot_bookable(
     end_local = start_local + timedelta(minutes=duration_minutes)
     moment = (now or datetime.now(tz)).astimezone(tz)
 
-    if start_local < moment + timedelta(hours=service.lead_time_hours):
-        raise AvailabilityError(
-            f"This service needs at least {service.lead_time_hours} hours' notice."
-        )
-    if start_local > moment + timedelta(days=service.max_advance_days):
-        raise AvailabilityError(
-            f"Bookings open {service.max_advance_days} days ahead."
-        )
+    assert_lead_time_respected(service, start_at=start_at, now=moment)
 
     windows = _windows_for_day(db, service, start_local.date(), tz)
     if not any(

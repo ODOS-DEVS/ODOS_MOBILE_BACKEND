@@ -32,6 +32,7 @@ from app.models.service import (
     BookingAddon,
     BookingDispute,
     BookingDisputeEvidence,
+    BookingStatusEvent,
     ProviderTeamMember,
     Service,
     ServiceAddon,
@@ -53,6 +54,7 @@ from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
     BookingRequest,
+    DuplicateRequestError,
     SlotTakenError,
     commit_or_slot_taken,
     create_booking_safely,
@@ -146,29 +148,45 @@ def _public_services_stmt():
     )
 
 
-def search_services(
-    db: Session,
-    *,
-    query: str | None = None,
-    category_id: str | None = None,
-    store_id: str | None = None,
-    city: str | None = None,
-    min_price: float | None = None,
-    max_price: float | None = None,
-    min_rating: float | None = None,
-    location_mode: str | None = None,
-    booking_type: str | None = None,
-    limit: int = 20,
-    offset: int = 0,
-) -> list[Service]:
-    """Filtering happens in SQL, not in the client."""
+def _service_sort_clause(sort: str | None) -> tuple:
+    """How a discovery list may be ordered, as SQL.
 
-    # Packages too: `from_price` is the cheapest active one, and a card that
-    # advertises a price the listing cannot honour is worse than no price.
-    # One extra selectin for the page, not one per row.
-    stmt = _public_services_stmt().options(
-        selectinload(Service.images), selectinload(Service.packages)
-    )
+    `relevance` is the shipped default and is deliberately not "newest": a
+    directory ordered by upload date puts the least-proven listing first.
+    Rating then booking count puts work people have actually been happy with
+    at the top, and leaves unrated listings reachable rather than buried.
+    """
+    options = {
+        "relevance": (Service.rating.desc().nulls_last(), Service.booking_count.desc()),
+        "rating": (Service.rating.desc().nulls_last(), Service.review_count.desc()),
+        "price_low": (Service.base_price.asc(), Service.rating.desc().nulls_last()),
+        "price_high": (Service.base_price.desc(), Service.rating.desc().nulls_last()),
+        "newest": (Service.created_at.desc(),),
+        "popular": (Service.booking_count.desc(), Service.rating.desc().nulls_last()),
+    }
+    # An unknown value falls back rather than erroring: a stale client sending
+    # a sort we have retired should still get a sensible list.
+    return options.get((sort or "relevance").strip().lower(), options["relevance"])
+
+
+def _filtered_services_stmt(
+    *,
+    query: str | None,
+    category_id: str | None,
+    store_id: str | None,
+    city: str | None,
+    min_price: float | None,
+    max_price: float | None,
+    min_rating: float | None,
+    location_mode: str | None,
+    booking_type: str | None,
+):
+    """Every filter, in one place.
+
+    The page and its total have to agree about what "matching" means. Building
+    the where-clause twice is how a result list says 12 and the count says 14.
+    """
+    stmt = _public_services_stmt()
 
     if query:
         pattern = f"%{query.strip()}%"
@@ -204,11 +222,88 @@ def search_services(
     if booking_type:
         stmt = stmt.where(Service.booking_type == booking_type)
 
-    stmt = stmt.order_by(
-        Service.rating.desc().nulls_last(), Service.booking_count.desc()
-    ).limit(min(limit, 100)).offset(max(offset, 0))
+    return stmt
 
+
+def search_services(
+    db: Session,
+    *,
+    query: str | None = None,
+    category_id: str | None = None,
+    store_id: str | None = None,
+    city: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_rating: float | None = None,
+    location_mode: str | None = None,
+    booking_type: str | None = None,
+    sort: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[Service]:
+    """Filtering happens in SQL, not in the client."""
+
+    # Packages too: `from_price` is the cheapest active one, and a card that
+    # advertises a price the listing cannot honour is worse than no price.
+    # One extra selectin for the page, not one per row.
+    stmt = _filtered_services_stmt(
+        query=query,
+        category_id=category_id,
+        store_id=store_id,
+        city=city,
+        min_price=min_price,
+        max_price=max_price,
+        min_rating=min_rating,
+        location_mode=location_mode,
+        booking_type=booking_type,
+    ).options(
+        selectinload(Service.images),
+        selectinload(Service.packages),
+        # The card names the provider now. Eager-loaded rather than lazy, or a
+        # page of twenty listings becomes twenty-one queries.
+        selectinload(Service.store),
+    )
+
+    stmt = (
+        stmt.order_by(*_service_sort_clause(sort))
+        .limit(min(limit, 100))
+        .offset(max(offset, 0))
+    )
     return list(db.scalars(stmt))
+
+
+def count_services(
+    db: Session,
+    *,
+    query: str | None = None,
+    category_id: str | None = None,
+    store_id: str | None = None,
+    city: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_rating: float | None = None,
+    location_mode: str | None = None,
+    booking_type: str | None = None,
+) -> int:
+    """How many listings match, ignoring the page window.
+
+    Counts over the same statement the page is built from, with the ordering
+    and eager loads stripped: a count does not need the images, and ordering a
+    count is wasted work.
+    """
+    stmt = _filtered_services_stmt(
+        query=query,
+        category_id=category_id,
+        store_id=store_id,
+        city=city,
+        min_price=min_price,
+        max_price=max_price,
+        min_rating=min_rating,
+        location_mode=location_mode,
+        booking_type=booking_type,
+    )
+    subquery = stmt.order_by(None).options().subquery()
+    return int(db.scalar(select(func.count()).select_from(subquery)) or 0)
 
 
 def get_public_service(db: Session, service_id: str) -> Service:
@@ -219,6 +314,9 @@ def get_public_service(db: Session, service_id: str) -> Service:
             selectinload(Service.packages),
             selectinload(Service.addons),
             selectinload(Service.images),
+            # The detail response carries its provider now, so the page does
+            # not have to go looking for it in the product catalogue.
+            selectinload(Service.store),
         )
     )
     if service is None:
@@ -325,6 +423,11 @@ def create_customer_booking(
         # 409: the request was valid, the world moved. A client can retry
         # with a different slot, which a 400 would not suggest.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except DuplicateRequestError as exc:
+        # Also 409, but for the opposite reason: the slot is not gone, the
+        # caller already has it pending. Retrying with another slot is not the
+        # fix, so the message must not suggest one.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except IntegrityError as exc:
         # Two identical requests raced past the lookup above. The first won;
         # hand back its booking rather than reporting a failure for a
@@ -387,6 +490,17 @@ def _load_booking_for(db: Session, booking_id: uuid.UUID, user: User) -> tuple[B
     if booking.customer_user_id == user.id:
         return booking, "customer"
     if booking.provider_user_id and booking.provider_user_id == user.id:
+        return booking, "provider"
+    # Fall back to who owns the store. `provider_user_id` is a denormalised
+    # copy of `Service.vendor_user_id`, which is nullable -- any listing
+    # created by a path that forgets to set it produces bookings whose
+    # provider is NULL. Those bookings still appear in the provider's queue,
+    # because `list_provider_bookings` scopes by `store_id`, so the two
+    # questions disagreed: the owner could see a booking and then got 404 on
+    # accept, decline, start and complete. Ownership of the store is the
+    # authoritative answer; the column is only a shortcut.
+    store = db.get(Store, booking.store_id)
+    if store is not None and store.vendor_user_id and store.vendor_user_id == user.id:
         return booking, "provider"
     # Deliberately 404, not 403: confirming a booking exists to someone
     # unrelated to it leaks that it exists at all.
@@ -620,6 +734,27 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
     if "services" not in (store.offerings or []):
         raise _bad_request("Switch services on for your shop before applying.")
 
+    # The trades have to be real ones. `category_ids` was written through unchecked, so an id
+    # matching no category was accepted and stored -- leaving an application an administrator
+    # is asked to vouch for without being able to see what trade it is for, and a provider
+    # filed under a heading no shopper can browse to.
+    #
+    # Checked here rather than in the schema because it is the only rule in this payload that
+    # needs the database.
+    requested = [str(cid).strip() for cid in payload.category_ids if str(cid).strip()]
+    known = db.scalars(
+        select(ServiceCategory.id).where(ServiceCategory.id.in_(requested))
+    ).all()
+    missing = [cid for cid in requested if cid not in known]
+    if missing:
+        raise _bad_request(
+            "Pick your trades from the list — "
+            f"{len(missing)} of the {len(requested)} chosen is not a service category ODOS has."
+            if len(missing) == 1
+            else "Pick your trades from the list — "
+            f"{len(missing)} of the {len(requested)} chosen are not service categories ODOS has."
+        )
+
     store.provider_headline = payload.headline
     store.provider_bio = payload.bio
     store.provider_years_experience = payload.years_experience
@@ -654,8 +789,31 @@ def list_provider_services(db: Session, current_user: User) -> list[Service]:
     )
 
 
+def _require_known_category(db: Session, category_id: str | None) -> None:
+    """Refuse a category the taxonomy does not have, before the insert reaches Postgres.
+
+    `services.category_id` carries a foreign key, so an unknown value was already impossible --
+    but it failed at the DATABASE, raising IntegrityError out of `db.commit()` with nothing
+    catching it. The caller got `500 Something went wrong on our end.` for a mistyped category,
+    and the log carried a ForeignKeyViolation that reads like a server fault rather than a bad
+    request.
+
+    Checking first turns that into a 400 that names the problem. The constraint stays as the
+    backstop it should be.
+    """
+    if category_id is None:
+        return
+    known = db.scalar(select(ServiceCategory.id).where(ServiceCategory.id == category_id))
+    if not known:
+        raise _bad_request(
+            "Choose a service category from the list — "
+            f"'{category_id}' is not one ODOS has."
+        )
+
+
 def create_provider_service(db: Session, payload, current_user: User) -> Service:
     store = _provider_store(db, current_user)
+    _require_known_category(db, getattr(payload, "category_id", None))
 
     base_slug = _slugify(payload.title)
     slug = base_slug
@@ -682,7 +840,10 @@ def update_provider_service(
     db: Session, service_id: str, payload, current_user: User
 ) -> Service:
     service = _owned_service(db, service_id, current_user)
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    if "category_id" in changes:
+        _require_known_category(db, changes["category_id"])
+    for field, value in changes.items():
         setattr(service, field, value)
     db.commit()
     db.refresh(service)
@@ -1249,7 +1410,10 @@ def raise_booking_dispute(
             actor_role=actor_role,
             actor_user_id=current_user.id,
             note=f"Dispute {dispute.reference}: {payload.reason_code}",
-            metadata_json={"dispute_reference": dispute.reference},
+            # `metadata`, not `metadata_json`. The COLUMN is metadata_json and
+            # `record_status_change` maps onto it, but its own parameter is `metadata` --
+            # passing the column name raised TypeError and the whole dispute 500'd.
+            metadata={"dispute_reference": dispute.reference},
         )
     except BookingTransitionError as exc:
         db.rollback()
@@ -1384,15 +1548,71 @@ def withdraw_booking_dispute(
     except DisputeError as exc:
         raise _bad_request(str(exc)) from exc
 
-    record_status_change(
-        db,
-        booking,
-        to_status=booking.status,
-        actor_role=actor_role,
-        actor_user_id=current_user.id,
-        note=f"Dispute {dispute.reference} withdrawn by {actor_role}.",
-        metadata_json={"dispute_reference": dispute.reference, "withdrawn": True},
+    # Put the booking back where it was, rather than leaving it `disputed`.
+    #
+    # Two bugs lived here. It originally called `record_status_change(to_status=booking.status)`
+    # -- asking the state machine to move a booking to the state it is already in, which
+    # `can_transition` refuses -- and nothing caught the resulting error, so withdrawing
+    # returned 500.
+    #
+    # Logging it without a transition fixed the 500 but left a worse flow: a customer who
+    # raised a complaint and then thought better of it was stranded in `disputed`, needing an
+    # administrator to rescue a complaint nobody was making any more -- and the booking had
+    # already dropped out of the admin dispute queue, which lists OPEN disputes.
+    #
+    # Withdrawing is not a decision about the money, so it does not settle anything: it undoes.
+    # The status to return to is the one the dispute was raised from, read back off the
+    # timeline, because a dispute can start from `confirmed`, `in_progress` or `completed` and
+    # guessing `completed` would silently complete work that never happened.
+    previous_status = db.scalar(
+        select(BookingStatusEvent.from_status)
+        .where(
+            BookingStatusEvent.booking_id == booking.id,
+            BookingStatusEvent.to_status == "disputed",
+        )
+        .order_by(BookingStatusEvent.created_at.desc())
+        .limit(1)
     )
+
+    restored = False
+    if previous_status and previous_status != booking.status:
+        try:
+            record_status_change(
+                db,
+                booking,
+                to_status=previous_status,
+                actor_role="system",
+                actor_user_id=current_user.id,
+                note=f"Dispute {dispute.reference} withdrawn by {actor_role}.",
+                metadata={"dispute_reference": dispute.reference, "withdrawn": True},
+            )
+            restored = True
+        except BookingTransitionError:
+            # The booking moved on while the dispute was open -- an admin cancelled it, say.
+            # Withdrawing should not fail because of that, and it must not 500: the dispute is
+            # already marked withdrawn above, so fall through and record the timeline entry.
+            restored = False
+
+    # Completed work holds money on a grace window. The dispute stopped that clock; the
+    # withdrawal restarts it, so the provider is paid on the normal timetable instead of
+    # waiting on an administrator who has nothing left to decide.
+    if restored and previous_status == "completed" and booking.earnings_released_at is None:
+        start_hold(booking)
+
+    if not restored:
+        # Nothing reliable to return to, so record the withdrawal and leave the booking for an
+        # administrator rather than guess at a status.
+        db.add(
+            BookingStatusEvent(
+                booking_id=booking.id,
+                from_status=booking.status,
+                to_status=booking.status,
+                actor_role=actor_role,
+                actor_user_id=current_user.id,
+                note=f"Dispute {dispute.reference} withdrawn by {actor_role}.",
+                metadata_json={"dispute_reference": dispute.reference, "withdrawn": True},
+            )
+        )
 
     db.commit()
     db.refresh(dispute)
@@ -1867,3 +2087,72 @@ def list_public_team(db: Session, store_id: str) -> list[ProviderTeamMember]:
             )
         ).all()
     )
+
+
+def list_service_reviews(
+    db: Session,
+    service_id: str,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+) -> dict:
+    """Published reviews for one listing, newest first.
+
+    The detail page has always shown "4.5 · 15 reviews" and there was no way to
+    read the fifteen: `POST /bookings/{id}/review` wrote them, `GET
+    /reviews/products/{id}` served the product equivalent, and services had no
+    read path at all.
+
+    Only `published` rows. A review held for moderation is not a review the
+    public has any business seeing, and the aggregate on the listing is
+    maintained from the same set.
+
+    The reviewer is named the way product reviews name them -- first name and
+    an initial -- rather than in full: a service review is attached to a job at
+    someone's home, and the review does not need to identify them further.
+    """
+    from app.controllers.review_controller import _build_user_display_name
+    from app.models.service import ServiceReview
+    from app.models.user import User as ReviewerUser
+
+    service = get_public_service(db, service_id)
+
+    base = select(ServiceReview).where(
+        ServiceReview.service_id == service.id,
+        ServiceReview.status == "published",
+    )
+    total = int(
+        db.scalar(select(func.count()).select_from(base.order_by(None).subquery())) or 0
+    )
+    # `ServiceReview` carries `customer_user_id` and no relationship, so the
+    # reviewer is joined rather than lazily loaded -- ten reviews would
+    # otherwise be ten extra queries.
+    rows = list(
+        db.execute(
+            base.add_columns(ReviewerUser)
+            .join(ReviewerUser, ReviewerUser.id == ServiceReview.customer_user_id)
+            # The id tiebreak is not cosmetic: `created_at` defaults to
+            # `now()`, which in Postgres is the TRANSACTION timestamp, so two
+            # reviews written together tie. Ties make LIMIT/OFFSET paging
+            # unstable -- a row can appear on both pages or on neither.
+            .order_by(ServiceReview.created_at.desc(), ServiceReview.id.desc())
+            .limit(min(limit, 50))
+            .offset(max(offset, 0))
+        ).all()
+    )
+
+    return {
+        "items": [
+            {
+                "id": review.id,
+                "rating": review.rating,
+                "comment": review.comment,
+                "provider_response": review.provider_response,
+                "reviewer_name": _build_user_display_name(reviewer),
+                "created_at": review.created_at,
+            }
+            for review, reviewer in rows
+        ],
+        "total": total,
+        "has_more": offset + len(rows) < total,
+    }

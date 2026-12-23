@@ -332,6 +332,7 @@ def _reconcile_payment_transaction(
         payment_transaction.verified_at = now
         payment_transaction.gateway_response = "Transaction amount or currency mismatch."
         order.payment_status = "failed"
+        _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(
@@ -371,6 +372,10 @@ def _reconcile_payment_transaction(
         gateway_response=provider_payload.get("gateway_response"),
         now=now,
     )
+    # Terminal only. A payment the gateway still calls pending may yet succeed,
+    # and handing the agreement back now would let the shopper spend it twice.
+    if order.payment_status in {"failed", "cancelled"}:
+        _release_agreements(db, order)
     db.commit()
     db.refresh(order)
     return _serialize_payment_verification(
@@ -382,6 +387,23 @@ def _reconcile_payment_transaction(
             gateway_response=provider_payload.get("gateway_response"),
         ),
     )
+
+
+def _release_agreements(db: Session, order) -> None:
+    """Hand back any negotiated agreement this unpaid order was holding.
+
+    Best effort: a shopper whose payment just failed should not also be shown an
+    error because the tidy-up did. The agreement expiring on its own is a far
+    smaller harm than a 500 on top of a declined card.
+    """
+    try:
+        from app.services.negotiation_service import release_agreements_for_unpaid_order
+
+        release_agreements_for_unpaid_order(db, order)
+    except Exception:
+        logger.warning(
+            "Could not release negotiated agreements for order %s", order.id, exc_info=True
+        )
 
 
 def _ensure_gateway_available() -> None:
@@ -1175,6 +1197,7 @@ def _verify_kutanapay_payment(
         transaction.verified_at = now
         if order.payment_status != "paid":
             order.payment_status = "failed"
+            _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(
