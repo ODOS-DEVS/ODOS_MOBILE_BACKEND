@@ -53,6 +53,7 @@ from app.services.paystack_service import (
 from app.services.push_service import vendor_wants_payout_notify
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -1032,7 +1033,7 @@ def create_vendor_withdrawal_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 "Withdrawals must be at least "
-                f"GHS {float(settings.vendor_withdrawal_minimum):.2f}."
+                f"{cedis(float(settings.vendor_withdrawal_minimum))}."
             ),
         )
 
@@ -1048,7 +1049,7 @@ def create_vendor_withdrawal_request(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"GHS {withdrawable:,.2f} is available to withdraw now. Earnings from recent "
+                f"{cedis(withdrawable)} is available to withdraw now. Earnings from recent "
                 f"orders are released {int(settings.return_window_days)} days after delivery, "
                 "once the return window has closed."
             ),

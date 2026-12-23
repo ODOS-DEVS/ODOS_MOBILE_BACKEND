@@ -16,6 +16,7 @@ from app.services.push_service import (
     send_vendor_order_push,
     vendor_wants_order_notify,
 )
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ def process_vendor_order_reminders() -> None:
                 minutes = due_tiers[-1]
                 preview = order_notification_image(order)
                 item_label = "item" if vendor_order.product_count == 1 else "items"
-                amount_label = f"GHS {vendor_order.total_amount:,.2f}"
+                amount_label = f"{cedis(vendor_order.total_amount)}"
                 urgency = "Still waiting" if minutes < 30 else "Urgent"
                 notification_body = (
                     f"{urgency}: Order #{order.order_number} has been waiting {minutes} minutes. "

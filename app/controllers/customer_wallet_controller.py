@@ -59,6 +59,7 @@ from app.services.kutanapay_service import (
 from app.services.paystack_service import initialize_transaction, verify_transaction
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import send_wallet_topup_confirmation_sms
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +258,7 @@ def credit_customer_wallet_for_order_refund(
         user,
         kind="wallet_refund",
         title="Refund added to your wallet",
-        body=f"GHS {amount:.2f} for order {order.order_number} is now in your ODOS wallet.",
+        body=f"{cedis(amount)} for order {order.order_number} is now in your ODOS wallet.",
         icon="wallet-outline",
         accent="success",
         action_label="View wallet",
@@ -268,7 +269,7 @@ def credit_customer_wallet_for_order_refund(
         send_expo_push_notification(
             user=user,
             title="Refund added to your wallet",
-            body=f"GHS {amount:.2f} is now in your ODOS wallet.",
+            body=f"{cedis(amount)} is now in your ODOS wallet.",
             data=build_push_data(
                 push_type="wallet_refund",
                 route_type="customer_wallet",
@@ -333,7 +334,7 @@ def credit_customer_wallet_for_return(
         user,
         kind="wallet_refund",
         title="Refund added to your wallet",
-        body=f"GHS {refund_amount:.2f} from your return is now in your ODOS wallet.",
+        body=f"{cedis(refund_amount)} from your return is now in your ODOS wallet.",
         icon="wallet-outline",
         accent="success",
         action_label="View wallet",
@@ -344,7 +345,7 @@ def credit_customer_wallet_for_return(
         send_expo_push_notification(
             user=user,
             title="Refund added to your wallet",
-            body=f"GHS {refund_amount:.2f} is now in your ODOS wallet.",
+            body=f"{cedis(refund_amount)} is now in your ODOS wallet.",
             data=build_push_data(
                 push_type="wallet_refund",
                 route_type="customer_wallet",

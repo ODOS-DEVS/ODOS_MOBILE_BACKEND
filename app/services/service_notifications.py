@@ -21,6 +21,7 @@ from app.controllers.notification_controller import create_notification_event
 from app.models import User
 from app.models.service import Booking
 from app.services.push_service import build_push_data, send_expo_push_notification
+from app.services.money_text import cedis
 
 if TYPE_CHECKING:
     from app.models.catalog import Store
@@ -501,14 +502,14 @@ def notify_quotation_offer(db: Session, quotation, *, from_role: str, amount: fl
         recipient = _quotation_customer(db, quotation)
         title = "You have a quote"
         body = (
-            f"GHS {float(amount):,.2f} for {_quotation_title(db, quotation)} ({quotation.reference}). "
+            f"{cedis(float(amount))} for {_quotation_title(db, quotation)} ({quotation.reference}). "
             "Accept it, or make a counter-offer."
         )
         route_type = "quotation"
     else:
         recipient = _quotation_provider(db, quotation)
         title = "Counter-offer on a quote"
-        body = f"The customer offered GHS {float(amount):,.2f} on {quotation.reference}."
+        body = f"The customer offered {cedis(float(amount))} on {quotation.reference}."
         route_type = "provider_quotation"
     _notify_about(
         db,

@@ -72,6 +72,7 @@ from app.services.paystack_service import (
     verify_transaction,
     verify_webhook_signature,
 )
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -342,10 +343,10 @@ def _refund_payment_for_closed_order(
         title="We're refunding your payment",
         body=(
             f"Your payment for #{order.order_number} arrived after the order was "
-            f"{order.status}. We're refunding GHS {float(refund.amount or 0):,.2f}."
+            f"{order.status}. We're refunding {cedis(float(refund.amount or 0))}."
             if reason is None
             else f"Order #{order.order_number} couldn't go ahead because {reason}. "
-            f"We're refunding your payment of GHS {float(refund.amount or 0):,.2f}."
+            f"We're refunding your payment of {cedis(float(refund.amount or 0))}."
         ),
         accent="warning",
     )

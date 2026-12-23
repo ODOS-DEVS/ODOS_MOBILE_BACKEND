@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.service import Booking
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def refund_booking_to_wallet(db: Session, booking: Booking, *, reason: str) -> f
             kind="wallet_refund",
             title="Refund added to your wallet",
             body=(
-                f"GHS {amount:,.2f} for booking {booking.booking_number} is in your ODOS wallet. "
+                f"{cedis(amount)} for booking {booking.booking_number} is in your ODOS wallet. "
                 f"{reason}"
             ).strip(),
             icon="wallet",

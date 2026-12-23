@@ -33,6 +33,7 @@ from app.services.refund_service import (
     refund_reference,
     refunded_total,
 )
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,7 @@ def _finalise_cancellation(
 
     body = f"Order #{order.order_number} has been cancelled."
     if refund is not None:
-        body += f" A refund of GHS {refund.amount:,.2f} is being processed."
+        body += f" A refund of {cedis(refund.amount)} is being processed."
     _notify(
         db,
         order.user_id,
@@ -472,7 +473,7 @@ def mark_refund_paid(
             order=order,
             kind="order_refund_successful",
             title="Refund sent",
-            body=f"Your refund of GHS {refund.amount:,.2f} for #{order.order_number} has been paid out.",
+            body=f"Your refund of {cedis(refund.amount)} for #{order.order_number} has been paid out.",
             accent="success",
         )
         db.commit()
@@ -832,10 +833,20 @@ def cancel_vendor_package(
         order.user_id,
         order=order,
         kind="order_item_cancelled",
-        title="Part of your order was cancelled",
+        # When that seller's package was the whole order, say so; "part of
+        # your order" read wrong on a single-seller order (A5-R8, UX-034).
+        title=(
+            "Your order was cancelled"
+            if order.status == st.ORDER_CANCELLED
+            else "Part of your order was cancelled"
+        ),
         body=(
-            f"One seller on order #{order.order_number} cannot fulfil their items."
-            + (f" A refund of GHS {refund.amount:,.2f} is being processed." if refund else "")
+            (
+                f"The seller on order #{order.order_number} cannot fulfil it."
+                if order.status == st.ORDER_CANCELLED
+                else f"One seller on order #{order.order_number} cannot fulfil their items."
+            )
+            + (f" A refund of {cedis(refund.amount)} is being processed." if refund else "")
         ),
         accent="warning",
     )

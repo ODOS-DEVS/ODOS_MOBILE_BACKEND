@@ -73,6 +73,7 @@ from app.services.push_service import (
 )
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms, send_order_payment_confirmation_sms
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 OPEN_RETURN_REQUEST_STATUSES = {"requested", "under_review", "approved"}
@@ -181,7 +182,7 @@ def _dispatch_vendor_new_order_alerts(db: Session, order: Order) -> None:
             continue
 
         item_label = "item" if vendor_order.product_count == 1 else "items"
-        amount_label = f"GHS {vendor_order.total_amount:,.2f}"
+        amount_label = f"{cedis(vendor_order.total_amount)}"
         notification_body = (
             f"Order #{order.order_number} · {vendor_order.product_count} {item_label} · "
             f"{amount_label}. Tap to fulfil now."
@@ -1261,7 +1262,7 @@ def _notify_vendor_of_return_request(
     amount = return_request.refund_amount or (order_item.unit_price * return_request.quantity)
     title = "Refund requested" if is_refund else "Return requested"
     body = (
-        f"#{order.order_number} · {order_item.title} · GHS {float(amount):.2f}"
+        f"#{order.order_number} · {order_item.title} · {cedis(float(amount))}"
         if is_refund
         else f"#{order.order_number} · {order_item.title}"
     )
