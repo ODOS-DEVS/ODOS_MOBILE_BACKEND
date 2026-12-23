@@ -227,7 +227,7 @@ def get_cold_start_recommendations(db: Session, user_id: uuid.UUID) -> dict:
     return {"scores": scores, "reason": "Popular with new shoppers"}
 
 
-async def get_recommendations(
+def get_recommendations(
     db: Session,
     user: User,
     limit: int = 20,

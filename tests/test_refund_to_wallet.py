@@ -58,6 +58,9 @@ def _wire(monkeypatch, *, transaction):
         lambda _db, _refund: transaction,
     )
     monkeypatch.setattr(ctrl, "refunded_total", lambda _db, _order: 0.0)
+    # The treasury side (D26) is covered by test_every_refund_books_its_reversal.
+    monkeypatch.setattr("app.controllers.finance_controller.record_order_refund_adjustments",
+                        lambda _db, _refund, **_kw: None)
     monkeypatch.setattr(ctrl, "record_order_status_event", lambda *a, **k: None)
 
 

@@ -1,14 +1,17 @@
 import hashlib
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.auth import get_optional_current_user
 from app.core.cache import cache_is_enabled
 from app.core.config import settings, settings_secret_is_live
 from app.core.database import get_db
 from app.core.redis_client import get_redis, redis_is_enabled, redis_last_error
+from app.models import User
 
 router = APIRouter(tags=["health"])
 logger = logging.getLogger(__name__)
@@ -26,6 +29,30 @@ def health_check():
         # from production was to compare the data they returned.
         "commit": commit[:7] if commit else "unknown",
         "branch": settings.coolify_branch.strip() or "unknown",
+        # Whether this box can take a payment at all, and whether the
+        # credentials are live ones.
+        #
+        # Booleans only -- no key, no base URL. Until this existed the only way
+        # to find out that staging had no payment credentials was for a tester
+        # to press Pay and read "temporarily unavailable", which reads as an
+        # outage rather than a box that was never configured.
+        # How this box takes money, if it can.
+        #
+        # `simulated` is reported before the rest because it is the state a
+        # tester most needs to confirm: setting PAYMENTS_SIMULATED is how a
+        # box with no gateway becomes testable, and Coolify has been known to
+        # drop a saved variable without saying so. Checking here is how you
+        # verify the change by its effect rather than by the form you typed
+        # it into.
+        "payments": (
+            "live"
+            if settings.kutanapay_is_live
+            else "test"
+            if settings.kutanapay_is_configured
+            else "simulated"
+            if settings.payments_are_simulated
+            else "unconfigured"
+        ),
     }
 
 
@@ -89,8 +116,20 @@ def _secret_fingerprint(secret: str) -> str | None:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:8]
 
 
+def _may_read_payment_config(db: Session, user: User | None) -> bool:
+    """Full payment configuration is platform configuration: `settings.view`."""
+    if user is None:
+        return False
+    from app.services.admin_rbac import has_permission
+
+    return has_permission(db, user, "settings.view")
+
+
 @router.get("/health/payments")
-def payments_health_check():
+def payments_health_check(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User | None, Depends(get_optional_current_user)],
+):
     """Is this environment actually able to take and confirm a payment?
 
     Three things fail silently and this names all three. A missing API key
@@ -100,11 +139,30 @@ def payments_health_check():
     rejected as unsigned, so money arrives and no order is ever activated. And
     a key left on the test value takes test money in production.
 
+    Anonymous callers get the readiness booleans only (what
+    `scripts/verify-local.sh` and a post-deploy check need). The configuration
+    behind them -- provider base URL, which secrets are set, key and webhook
+    fingerprints, Paystack mode, payouts switch -- is returned only to an
+    administrator holding `settings.view` (SEC-004: it was public, which
+    handed reconnaissance and a key-rotation oracle to anyone).
+
     No secret or any part of one is returned; see _secret_fingerprint.
     """
-    return {
+    readiness = {
         "collections_provider": "kutanapay",
         "kutanapay": {
+            "ready_to_collect": settings.kutanapay_is_configured,
+            "ready_to_confirm": bool((settings.kutanapay_webhook_secret or "").strip()),
+        },
+        # False while Paystack is on a test key, because a test-mode top-up
+        # credits a real spendable balance. See wallet_topups_are_allowed.
+        "wallet_topups_allowed": settings.wallet_topups_are_allowed,
+    }
+    if not _may_read_payment_config(db, current_user):
+        return readiness
+
+    readiness["kutanapay"].update(
+        {
             "api_key_set": bool(settings.kutanapay_api_key.strip()),
             "api_key_fingerprint": _secret_fingerprint(settings.kutanapay_api_key),
             # Checkout creation does not need this; webhook verification does.
@@ -115,22 +173,18 @@ def payments_health_check():
             ),
             "base_url": settings.kutanapay_base_url,
             "currency": settings.kutanapay_currency,
-            "ready_to_collect": settings.kutanapay_is_configured,
-            "ready_to_confirm": bool((settings.kutanapay_webhook_secret or "").strip()),
-        },
-        # Still live for wallet top-ups and every vendor payout, so its mode
-        # matters even though it no longer collects order payments.
-        "paystack": {
-            "secret_key_set": bool(settings.paystack_secret_key.strip()),
-            "mode": _paystack_mode(settings.paystack_secret_key),
-            "webhook_secret_set": bool(settings.paystack_webhook_secret.strip()),
-            "payouts_enabled": settings.paystack_payouts_enabled,
-            "currency": settings.paystack_currency,
-        },
-        # False while Paystack is on a test key, because a test-mode top-up
-        # credits a real spendable balance. See wallet_topups_are_allowed.
-        "wallet_topups_allowed": settings.wallet_topups_are_allowed,
+        }
+    )
+    # Still live for wallet top-ups and every vendor payout, so its mode
+    # matters even though it no longer collects order payments.
+    readiness["paystack"] = {
+        "secret_key_set": bool(settings.paystack_secret_key.strip()),
+        "mode": _paystack_mode(settings.paystack_secret_key),
+        "webhook_secret_set": bool(settings.paystack_webhook_secret.strip()),
+        "payouts_enabled": settings.paystack_payouts_enabled,
+        "currency": settings.paystack_currency,
     }
+    return readiness
 
 
 def _paystack_mode(secret_key: str) -> str:

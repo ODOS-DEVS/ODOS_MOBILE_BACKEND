@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select, union
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.finance_controller import record_vendor_payout_paid
@@ -41,6 +41,7 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services import wallet_idempotency
 from app.services.email_service import send_admin_withdrawal_request_email
 from app.services.finance_math import return_reversal_breakdown, vendor_allocation_map
 from app.services.finance_math import round_money as _round_money
@@ -53,6 +54,7 @@ from app.services.paystack_service import (
 from app.services.push_service import vendor_wants_payout_notify
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +238,84 @@ def _recent_vendor_transactions(db: Session, wallet: VendorWallet):
     )
 
 
+#: Statuses a return request leaves behind once it is settled one way or the
+#: other. Mirrors return_request_service.TERMINAL_RETURN_STATUSES (imported
+#: lazily there would be circular: that module imports this one).
+_SETTLED_RETURN_STATUSES = ("rejected", "refunded", "exchanged")
+
+
+# Orders that will not get a (new) delivered_at: closed ones, and delivered
+# ones from before the column was kept. Their window is measured from the
+# settlement alone.
+_NO_DELIVERY_DATE_COMING = ("cancelled", "expired", "payment_failed", "delivered", "completed")
+
+
+def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
+    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
+
+    Sales were credited to `available_balance` the moment an order was
+    delivered and could be withdrawn the same minute. A shopper who then
+    returned the item was refunded with money ODOS had already paid out, and
+    the vendor's wallet went negative with no way to recover it.
+
+    Derived from the ledger rather than kept as a second balance: for every
+    order whose settlement is younger than `settings.return_window_days`, or
+    that has a return still open, the *net* the vendor holds for it (credit
+    less any reversal already taken) is held back. Nothing about how earnings
+    are credited changes; only what may be withdrawn.
+    """
+    from sqlalchemy import or_
+
+    from app.models import Order, ReturnRequest
+
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(days=int(settings.return_window_days))
+    recently_settled = select(VendorWalletTransaction.order_id).where(
+        VendorWalletTransaction.vendor_user_id == vendor_user_id,
+        VendorWalletTransaction.kind == "sale_settlement",
+        VendorWalletTransaction.order_id.is_not(None),
+        VendorWalletTransaction.created_at > cutoff,
+    )
+    # D14: the shopper's return window runs from the order's *last* delivery,
+    # so the hold must too. Counting from each package's own settlement let a
+    # vendor whose package arrived first withdraw while the order was still
+    # returnable, then go negative when the return came in (BIZ-007 bypass).
+    # An order still waiting on another package has no delivered_at yet and
+    # stays held.
+    settled_orders = select(VendorWalletTransaction.order_id).where(
+        VendorWalletTransaction.vendor_user_id == vendor_user_id,
+        VendorWalletTransaction.kind == "sale_settlement",
+        VendorWalletTransaction.order_id.is_not(None),
+    )
+    window_open = select(Order.id).where(
+        Order.id.in_(settled_orders),
+        or_(
+            Order.delivered_at > cutoff,
+            Order.delivered_at.is_(None) & Order.status.notin_(_NO_DELIVERY_DATE_COMING),
+        ),
+    )
+    under_return = select(ReturnRequest.order_id).where(
+        ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES),
+    )
+    held_orders = union(recently_settled, window_open, under_return).subquery()
+    per_order = (
+        select(func.sum(VendorWalletTransaction.amount).label("net"))
+        .where(
+            VendorWalletTransaction.vendor_user_id == vendor_user_id,
+            VendorWalletTransaction.order_id.in_(select(held_orders.c[0])),
+        )
+        .group_by(VendorWalletTransaction.order_id)
+        .subquery()
+    )
+    held = db.scalar(select(func.coalesce(func.sum(func.greatest(per_order.c.net, 0)), 0)))
+    return _round_money(float(held or 0))
+
+
+def withdrawable_balance(db: Session, wallet: VendorWallet) -> float:
+    held = held_vendor_earnings(db, wallet.vendor_user_id)
+    return _round_money(max(float(wallet.available_balance or 0) - held, 0.0))
+
+
 def _serialize_vendor_wallet(
     wallet: VendorWallet,
     recent_transactions=None,
@@ -251,11 +331,21 @@ def _serialize_vendor_wallet(
         key=lambda request: request.created_at,
         reverse=True,
     )[:VENDOR_WALLET_HISTORY_LIMIT]
+    from sqlalchemy.orm import object_session
+
+    session = object_session(wallet)
+    held = held_vendor_earnings(session, wallet.vendor_user_id) if session is not None else 0.0
+    # Shown as the part of *this* balance that is held: earlier withdrawals
+    # can leave the ledger hold larger than what is left in the wallet.
+    held = _round_money(min(held, max(float(wallet.available_balance or 0), 0.0)))
     return VendorWalletRead(
         id=wallet.id,
         vendor_user_id=wallet.vendor_user_id,
         currency=wallet.currency,
         available_balance=_round_money(wallet.available_balance),
+        held_balance=held,
+        withdrawable_balance=_round_money(max(float(wallet.available_balance or 0) - held, 0.0)),
+        earnings_hold_days=int(settings.return_window_days),
         pending_withdrawal_balance=_round_money(wallet.pending_withdrawal_balance),
         lifetime_earnings=_round_money(wallet.lifetime_earnings),
         total_withdrawn=_round_money(wallet.total_withdrawn),
@@ -301,14 +391,22 @@ def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
     request racing a settlement) so `available_balance` can never be read,
     checked, and overwritten from two stale copies at once.
     """
-    wallet = db.scalar(
-        select(VendorWallet)
-        .where(VendorWallet.vendor_user_id == vendor_user_id)
-        .with_for_update()
-    )
+    lock = select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id).with_for_update()
+    wallet = db.scalar(lock)
     if wallet:
         return wallet
-    return get_or_create_vendor_wallet(db, vendor_user_id)
+    # First wallet for this vendor. Two requests could both see none and both
+    # insert; the loser hit the unique index and the request failed with a 500
+    # (four parallel booking confirmations: 200, 200, 500, 200 -- BIZ-034).
+    # Insert-or-nothing, then lock whichever row won.
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    db.execute(
+        pg_insert(VendorWallet)
+        .values(id=uuid.uuid4(), vendor_user_id=vendor_user_id)
+        .on_conflict_do_nothing(index_elements=["vendor_user_id"])
+    )
+    return db.scalar(lock.execution_options(populate_existing=True))
 
 
 def _lock_wallet_by_id(db: Session, wallet_id: uuid.UUID) -> VendorWallet:
@@ -434,11 +532,20 @@ def settle_vendor_wallets_for_order(
 
     changed_vendor_ids: set[uuid.UUID] = set()
     for vendor_user_id, allocation in allocations.items():
+        # Lock first, then look (D22). The check used to run before the wallet
+        # lock, so two settlements racing on one order could both see "not
+        # settled" and both credit; after the lock, a settlement committed by
+        # the request we waited on is visible. The unique key backs it up.
+        wallet = _lock_vendor_wallet(db, vendor_user_id)
+        key = wallet_idempotency.sale_settlement(order.id, vendor_user_id)
         existing_transaction = db.scalar(
             select(VendorWalletTransaction.id).where(
-                VendorWalletTransaction.vendor_user_id == vendor_user_id,
-                VendorWalletTransaction.order_id == order.id,
-                VendorWalletTransaction.kind == "sale_settlement",
+                (VendorWalletTransaction.idempotency_key == key)
+                | (
+                    (VendorWalletTransaction.vendor_user_id == vendor_user_id)
+                    & (VendorWalletTransaction.order_id == order.id)
+                    & (VendorWalletTransaction.kind == "sale_settlement")
+                )
             )
         )
         if existing_transaction:
@@ -447,7 +554,6 @@ def settle_vendor_wallets_for_order(
         delivery_fee = _round_money(delivery_fees.get(vendor_user_id, 0.0))
         credited_amount = _round_money(allocation["net_amount"] + delivery_fee)
 
-        wallet = _lock_vendor_wallet(db, vendor_user_id)
         wallet.available_balance = _round_money(
             wallet.available_balance + credited_amount
         )
@@ -464,6 +570,7 @@ def settle_vendor_wallets_for_order(
                 vendor_user_id=vendor_user_id,
                 order_id=order.id,
                 kind="sale_settlement",
+                idempotency_key=key,
                 title=f"Order #{order.order_number} settled",
                 amount=credited_amount,
                 gross_amount=allocation["gross_amount"],
@@ -508,6 +615,164 @@ def settle_vendor_wallets_for_order(
     return changed_vendor_ids
 
 
+#: Withdrawal states whose money is still inside ODOS. `processing` is absent on
+#: purpose: the Paystack transfer has been initiated and the money may already be
+#: in flight, so reducing it would be describing a transfer that has gone.
+RECLAIMABLE_WITHDRAWAL_STATUSES = ("pending", "approved")
+
+
+def _reclaim_from_pending_withdrawals(
+    db: Session,
+    wallet: VendorWallet,
+    amount: float,
+) -> float:
+    """Take `amount` back from withdrawals reserved but not yet sent. Returns how much.
+
+    A refund used to come out of `available_balance` alone. When the vendor had
+    already requested a withdrawal, that money was sitting in
+    `pending_withdrawal_balance`, so `available` went negative and the payout stayed
+    reserved at its original size -- a vendor could be paid more than they earned.
+    `payout_shortfall` now refuses that payout, but refusing it leaves the request
+    stuck rather than correct.
+
+    Reserved-but-unsent money is the right place to claw back from: it has not left
+    ODOS, and it is the very money the refund is owed from.
+
+    Each request is reduced rather than released wholesale, and a request reduced to
+    nothing is rejected -- a zero-amount payout is not a thing to send. Newest first,
+    so the request that has waited longest keeps its place in the queue.
+
+    The `+take` ledger row is not decoration. `check_vendor_wallet_balances` holds
+    `available_balance` to the sum of the wallet's transactions, and the caller still
+    writes the full refund as a debit; without this credit the wallet would stop
+    reconciling against its own history.
+    """
+
+    remaining = _round_money(amount)
+    if remaining <= 0:
+        return 0.0
+
+    requests = (
+        db.scalars(
+            select(VendorWithdrawalRequest)
+            .where(
+                VendorWithdrawalRequest.wallet_id == wallet.id,
+                VendorWithdrawalRequest.status.in_(RECLAIMABLE_WITHDRAWAL_STATUSES),
+            )
+            .order_by(VendorWithdrawalRequest.created_at.desc())
+            .with_for_update()
+        )
+        .all()
+    )
+
+    reclaimed = 0.0
+    for request in requests:
+        if remaining <= 0:
+            break
+        reserved = _round_money(request.amount or 0.0)
+        if reserved <= 0:
+            continue
+
+        take = _round_money(min(reserved, remaining))
+        request.amount = _round_money(reserved - take)
+        remaining = _round_money(remaining - take)
+        reclaimed = _round_money(reclaimed + take)
+
+        wallet.pending_withdrawal_balance = _round_money(
+            wallet.pending_withdrawal_balance - take
+        )
+        wallet.available_balance = _round_money(wallet.available_balance + take)
+
+        emptied = request.amount <= 0
+        request.admin_note = (
+            f"Reduced by {wallet.currency} {take:.2f} because a refund was settled "
+            "against money this withdrawal had reserved."
+        )
+        if emptied:
+            request.status = "rejected"
+            request.reviewed_at = datetime.now(UTC)
+
+        title = (
+            "Withdrawal cancelled after a refund"
+            if emptied
+            else "Withdrawal reduced after a refund"
+        )
+
+        # `uq_vendor_wallet_tx_vendor_withdrawal_kind` is UNIQUE on
+        # (vendor_user_id, withdrawal_request_id, kind), so a second refund against the
+        # same withdrawal cannot write a second row -- it would raise IntegrityError and
+        # surface as a 500 on a refund that had otherwise worked. Two returns against one
+        # large pending withdrawal is an ordinary thing to happen.
+        #
+        # The existing row is topped up instead. One row per withdrawal per kind is what
+        # the constraint asks for, and `check_vendor_wallet_balances` sums amounts, so an
+        # accumulated total reconciles exactly as two rows would have.
+        #
+        # `return_request_id` is deliberately left unset: one refund can reduce several
+        # withdrawals, and `uq_vendor_wallet_tx_vendor_return_kind` would then collide on
+        # the second of them.
+        already_reduced = db.scalar(
+            select(VendorWalletTransaction).where(
+                VendorWalletTransaction.vendor_user_id == request.vendor_user_id,
+                VendorWalletTransaction.withdrawal_request_id == request.id,
+                VendorWalletTransaction.kind == "withdrawal_reduced",
+            )
+        )
+        if already_reduced is not None:
+            already_reduced.amount = _round_money(already_reduced.amount + take)
+            already_reduced.balance_after = wallet.available_balance
+            already_reduced.title = title
+        else:
+            db.add(
+                VendorWalletTransaction(
+                    wallet_id=wallet.id,
+                    vendor_user_id=request.vendor_user_id,
+                    withdrawal_request_id=request.id,
+                    kind="withdrawal_reduced",
+                    title=title,
+                    amount=take,
+                    balance_after=wallet.available_balance,
+                )
+            )
+
+        # Said plainly and without jargon: an amount changing on its own is alarming,
+        # and a vendor who is not told why reads it as ODOS shorting them.
+        if emptied:
+            what_changed = (
+                f"your {wallet.currency} {take:.2f} withdrawal has been cancelled."
+            )
+        else:
+            what_changed = (
+                f"it is now {wallet.currency} {request.amount:.2f} instead of "
+                f"{wallet.currency} {reserved:.2f}."
+            )
+
+        vendor_user = db.get(User, request.vendor_user_id)
+        if vendor_user:
+            create_notification_event(
+                db,
+                vendor_user,
+                kind="withdrawal_reduced",
+                title=(
+                    "Your withdrawal was cancelled"
+                    if emptied
+                    else "Your withdrawal amount changed"
+                ),
+                body=(
+                    "A refund was settled against money this withdrawal had "
+                    f"reserved, so {what_changed} You can request the rest once "
+                    "new sales settle."
+                ),
+                icon="alert-circle-outline",
+                accent="warning",
+                action_label="View wallet",
+                route_type="vendor_wallet",
+                route_target_id=str(wallet.id),
+            )
+
+    return reclaimed
+
+
 def reverse_vendor_wallet_for_return_request(
     db: Session,
     request: ReturnRequest,
@@ -529,18 +794,35 @@ def reverse_vendor_wallet_for_return_request(
     if not existing_sale_settlement:
         return None
 
+    # Lock, then look (D22): see settle_vendor_wallets_for_order.
+    _lock_vendor_wallet(db, order_item.vendor_user_id)
+    reversal_key = wallet_idempotency.refund_reversal(request.id, order_item.vendor_user_id)
     existing_transaction = db.scalar(
         select(VendorWalletTransaction.id).where(
-            VendorWalletTransaction.vendor_user_id == order_item.vendor_user_id,
-            VendorWalletTransaction.return_request_id == request.id,
-            VendorWalletTransaction.kind == "refund_reversal",
+            (VendorWalletTransaction.idempotency_key == reversal_key)
+            | (
+                (VendorWalletTransaction.vendor_user_id == order_item.vendor_user_id)
+                & (VendorWalletTransaction.return_request_id == request.id)
+                & (VendorWalletTransaction.kind == "refund_reversal")
+            )
         )
     )
     if existing_transaction:
         return None
 
     order = request.order
-    reversal = return_reversal_breakdown(order, order_item, request.quantity)
+    # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
+    from app.services.finance_math import voucher_store_id_for
+
+    from app.services.return_request_service import units_refunded_before
+
+    reversal = return_reversal_breakdown(
+        order,
+        order_item,
+        request.quantity,
+        voucher_store_id=voucher_store_id_for(db, order),
+        units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
+    )
     refund_gross_amount = reversal["gross_amount"]
     refund_commission_amount = reversal["commission_amount"]
     refund_net_amount = reversal["net_amount"]
@@ -563,6 +845,7 @@ def reverse_vendor_wallet_for_return_request(
             order_id=order.id,
             return_request_id=request.id,
             kind="refund_reversal",
+            idempotency_key=reversal_key,
             title=f"Refund reversal for order #{order.order_number}",
             amount=-refund_net_amount,
             gross_amount=refund_gross_amount,
@@ -570,6 +853,17 @@ def reverse_vendor_wallet_for_return_request(
             balance_after=wallet.available_balance,
         )
     )
+
+    # The debit above is the whole refund, taken from `available` as it always was.
+    # If that drove the balance negative, the missing money is sitting in a
+    # withdrawal the vendor has requested but which has not been sent -- so take it
+    # from there and credit `available` back by what was recovered.
+    #
+    # Only the overdrawn part is reclaimed. A vendor with the earnings to cover the
+    # refund keeps their withdrawal exactly as requested, which is why this reads
+    # `available_balance` after the debit rather than reclaiming the refund outright.
+    if wallet.available_balance < 0:
+        _reclaim_from_pending_withdrawals(db, wallet, -wallet.available_balance)
 
     vendor_user = db.get(User, order_item.vendor_user_id)
     if vendor_user:
@@ -756,7 +1050,7 @@ def create_vendor_withdrawal_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 "Withdrawals must be at least "
-                f"GHS {float(settings.vendor_withdrawal_minimum):.2f}."
+                f"{cedis(float(settings.vendor_withdrawal_minimum))}."
             ),
         )
 
@@ -764,6 +1058,18 @@ def create_vendor_withdrawal_request(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You do not have enough available balance for that withdrawal.",
+        )
+    # Earnings still inside the return window (or under an open return) stay
+    # put until it closes, so a refund is never paid from money already gone.
+    withdrawable = withdrawable_balance(db, wallet)
+    if amount > withdrawable:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{cedis(withdrawable)} is available to withdraw now. Earnings from recent "
+                f"orders are released {int(settings.return_window_days)} days after delivery, "
+                "once the return window has closed."
+            ),
         )
 
     if not (
@@ -894,6 +1200,33 @@ def _release_withdrawal_back_to_available_balance(
     )
 
 
+def payout_shortfall(wallet, amount: float) -> float:
+    """How much of `amount` this wallet has not actually earned. 0.0 when the payout is covered.
+
+    A vendor must never be paid more than they have earned, net of refunds. The wallet's own
+    invariant -- `available + pending == lifetime - withdrawn` -- does NOT catch this, because
+    a refund taken against reserved funds simply drives `available` negative and the invariant
+    still balances. The money is gone and the books still look right.
+
+    The sequence, reproduced end to end:
+
+        vendor withdraws their whole balance   available 493.02 -> 0, pending 493.02
+        a refund is settled                    -246.51 from available -> available -246.51,
+                                               lifetime 246.51
+        admin marks the withdrawal paid        total_withdrawn 493.02
+
+        earned 246.51, paid 493.02, overpaid by 246.51
+
+    The reservation was made before the refund existed, and nothing re-checked it at payout.
+    Comparing against `lifetime_earnings` rather than `available_balance` is deliberate:
+    available is already net of the reservation, so it cannot answer "has this been earned".
+    """
+    already_paid = _round_money(wallet.total_withdrawn or 0.0)
+    earned = _round_money(wallet.lifetime_earnings or 0.0)
+    overshoot = _round_money((already_paid + _round_money(amount)) - earned)
+    return overshoot if overshoot > 0 else 0.0
+
+
 def _mark_withdrawal_paid(
     db: Session,
     request: VendorWithdrawalRequest,
@@ -903,6 +1236,24 @@ def _mark_withdrawal_paid(
     wallet = _lock_wallet_by_id(db, request.wallet_id)
     if request.status == "paid":
         return
+
+    # Checked here rather than on the admin route because three paths reach this function --
+    # the manual admin transition, the Paystack transfer result, and the non-Paystack branch --
+    # and a guard that only covers one of them is not a guard. Inside the wallet lock, before
+    # anything moves.
+    shortfall = payout_shortfall(wallet, request.amount)
+    if shortfall > 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"This payout is {shortfall:.2f} more than the vendor has earned. "
+                f"They have earned {_round_money(wallet.lifetime_earnings or 0.0):.2f} and been "
+                f"paid {_round_money(wallet.total_withdrawn or 0.0):.2f}. A refund was most "
+                "likely settled after this withdrawal was requested. Reject the request and "
+                "ask the vendor to raise a new one for the amount now available."
+            ),
+        )
+
     record_vendor_payout_paid(db, request, payout_channel=payout_channel)
     wallet.pending_withdrawal_balance = _round_money(
         wallet.pending_withdrawal_balance - request.amount
@@ -1097,6 +1448,18 @@ def _serialize_admin_vendor_withdrawal_request(
         wallet_pending_withdrawal_balance=_round_money(
             request.wallet.pending_withdrawal_balance
         ),
+        wallet_lifetime_earnings=_round_money(request.wallet.lifetime_earnings or 0.0),
+        wallet_total_withdrawn=_round_money(request.wallet.total_withdrawn or 0.0),
+        # Only meaningful while the payout can still be made. Once `paid`, the amount
+        # is already inside `total_withdrawn`, so asking "would paying this overshoot"
+        # counts it twice -- the already-overpaid request in the QA data reported a
+        # 739.53 shortfall on a 493.02 payout. Rejected and failed requests will never
+        # be paid, so the question does not arise there either.
+        payout_shortfall=(
+            payout_shortfall(request.wallet, request.amount)
+            if request.status in RECLAIMABLE_WITHDRAWAL_STATUSES
+            else 0.0
+        ),
         reviewed_by_user_id=request.reviewed_by_user_id,
         reviewed_by_name=(
             request.reviewed_by_user.full_name if request.reviewed_by_user else None
@@ -1157,6 +1520,44 @@ def list_admin_vendor_withdrawal_requests(
     )
 
 
+#: Which permission each withdrawal decision needs.
+#:
+#: Deciding that a vendor is owed money and actually sending it are different
+#: jobs -- `payouts.approve` and `payouts.process` exist to keep them apart, and
+#: the Finance Manager and Treasury Officer roles are built on that split.
+#:
+#: The route guard is `require_admin_feature("payouts")`, which only asks
+#: whether the caller may reach the payouts area at all. One endpoint serves
+#: every transition, so the permission has to be chosen from the status being
+#: requested; a static dependency cannot see the body.
+#:
+#: Measured before this existed: an administrator holding `payouts.approve` and
+#: `payouts.view` -- and deliberately NOT `payouts.process` -- marked a
+#: withdrawal `paid` and got HTTP 200. The separation existed in the role
+#: definitions and nowhere else.
+PAYOUT_DECISION_PERMISSIONS: dict[str, str] = {
+    "approved": "payouts.approve",
+    "rejected": "payouts.approve",
+    "pending": "payouts.approve",
+    "paid": "payouts.process",
+    "processing": "payouts.process",
+    "failed": "payouts.process",
+}
+
+
+def _require_payout_permission_for(db: Session, user: User, requested_status: str) -> None:
+    from app.services.admin_rbac import has_permission
+
+    code = PAYOUT_DECISION_PERMISSIONS.get(requested_status)
+    if code is None:
+        return
+    if not has_permission(db, user, code):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to perform this action.",
+        )
+
+
 def update_admin_vendor_withdrawal_request(
     db: Session,
     current_user: User,
@@ -1173,6 +1574,8 @@ def update_admin_vendor_withdrawal_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unsupported withdrawal status.",
         )
+
+    _require_payout_permission_for(db, current_user, payload.status)
 
     request = db.scalar(
         select(VendorWithdrawalRequest)

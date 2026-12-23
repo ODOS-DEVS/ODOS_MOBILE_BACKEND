@@ -8,14 +8,23 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 
 import uuid
 from datetime import date, datetime, time
+from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas.money import PriceIn
 
 from app.models.service import (
     BOOKING_TYPES,
     LOCATION_MODES,
     PAYMENT_TIMINGS,
+    PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
+)
+from app.services.finance_math import MAX_AMOUNT
+from app.services.service_disputes import (
+    DISPUTE_OUTCOMES_SOUGHT,
+    DISPUTE_REASONS,
 )
 
 # --------------------------------------------------------------------------
@@ -139,6 +148,22 @@ class ServiceImageRead(BaseModel):
     sort_order: int = 0
 
 
+class ServiceSortOption(str, Enum):
+    """How a discovery list may be ordered.
+
+    Deliberately short. A sort menu of fifteen obscure options is a menu nobody
+    reads; these are the five questions a customer actually asks of a list of
+    tradespeople.
+    """
+
+    RELEVANCE = "relevance"
+    RATING = "rating"
+    PRICE_LOW = "price_low"
+    PRICE_HIGH = "price_high"
+    NEWEST = "newest"
+    POPULAR = "popular"
+
+
 class ServiceSummaryRead(BaseModel):
     """The card shape used by discovery lists."""
 
@@ -153,17 +178,101 @@ class ServiceSummaryRead(BaseModel):
     pricing_model: str
     booking_type: str
     base_price: float
+    #: The lowest price actually on sale -- the cheapest active package where
+    #: there is a menu, the base price otherwise. `base_price` alone
+    #: advertised figures no customer could buy at.
+    from_price: float | None = None
     currency: str
     duration_minutes: int | None = None
     location_modes: list[str] | None = None
     rating: float | None = None
     review_count: int = 0
+    #: How many bookings this listing has completed. Already on the detail
+    #: shape; absent here meant discovery could not say "popular" or sort by it
+    #: without fetching every listing individually.
+    booking_count: int = 0
+    #: The business behind the listing. A card that cannot name who is doing
+    #: the work cannot answer the first question a customer asks of it.
+    provider_name: str | None = None
+    provider_verification: str | None = None
+    provider_city: str | None = None
     image_url: str | None = None
     #: Where the listing is in its lifecycle. Defaulted so older clients that
     #: have never seen it keep parsing this payload unchanged. Mainly for the
     #: provider's own list, which previously showed no way to tell a live
     #: listing from one still waiting on review.
     status: str = "active"
+
+
+
+class ServicePageRead(BaseModel):
+    """One page of discovery results, with the size of the whole set.
+
+    `GET /api/services` returns a bare array and is left exactly as it is --
+    the website and the app both consume that shape today. Discovery needs the
+    total as well, to say "42 results" honestly and to know when to stop
+    paging, so it asks a different endpoint rather than changing one that
+    already has callers.
+    """
+
+    items: list[ServiceSummaryRead]
+    #: Matching listings in total, ignoring limit and offset.
+    total: int
+    #: Whether another page exists, so a client need not do the arithmetic.
+    has_more: bool
+
+class ServiceReviewPublicRead(BaseModel):
+    """One published review of a service.
+
+    The reviewer is named, not identified: a first name and an initial is what
+    the product reviews show, and a service review carries the same weight
+    without handing a stranger a full name attached to an address they visited.
+    """
+
+    id: uuid.UUID
+    rating: int
+    comment: str | None = None
+    provider_response: str | None = None
+    reviewer_name: str
+    created_at: datetime
+
+
+class ServiceReviewPublicPageRead(BaseModel):
+    """Published reviews for one listing, with the whole count.
+
+    The detail page has always shown an aggregate -- "4.5 · 15 reviews" -- and
+    there was no endpoint behind it, so the number was the only thing a shopper
+    could ever see. `total` here is the number of published reviews, which is
+    what the page claims.
+    """
+
+    items: list[ServiceReviewPublicRead]
+    total: int
+    has_more: bool
+
+
+class ServiceProviderRead(BaseModel):
+    """The business behind a listing, carried by the listing itself.
+
+    The website used to find this by scanning `/catalog/stores` for a matching
+    id. That list is the shopper's "shops on ODOS" and drops stores with
+    nothing to sell — so a services-only provider was never in it, the lookup
+    returned nothing, and the detail page rendered no provider at all. The
+    page answered how much and when, and never who.
+
+    Carried here instead, so the answer travels with the thing being sold and
+    does not depend on an unrelated catalogue.
+    """
+
+    store_id: str
+    slug: str
+    name: str
+    city: str | None = None
+    verification: str
+    headline: str | None = None
+    years_experience: int | None = None
+    rating: float | None = None
+    logo_url: str | None = None
 
 
 class ServiceDetailRead(ServiceSummaryRead):
@@ -174,11 +283,15 @@ class ServiceDetailRead(ServiceSummaryRead):
     max_advance_days: int
     requirements_note: str | None = None
     cancellation_policy: str | None = None
+    #: D23: the refund terms. Both null = no policy, full refund.
+    cancellation_free_hours: int | None = None
+    cancellation_fee_percent: int | None = None
     booking_count: int = 0
     packages: list[ServicePackageRead] = []
     addons: list[ServiceAddonRead] = []
     images: list[ServiceImageRead] = []
-
+    #: Who is doing the work. See ServiceProviderRead.
+    provider: ServiceProviderRead | None = None
 
 class ServiceWrite(BaseModel):
     """Provider-supplied listing fields.
@@ -205,6 +318,10 @@ class ServiceWrite(BaseModel):
     max_advance_days: int = Field(default=60, ge=1, le=365)
     requirements_note: str | None = None
     cancellation_policy: str | None = None
+    #: D23: free to cancel up to this many hours before the start ...
+    cancellation_free_hours: int | None = Field(default=None, ge=0, le=720)
+    #: ... after which the provider keeps this share of the payment.
+    cancellation_fee_percent: int | None = Field(default=None, ge=0, le=100)
 
     @field_validator("pricing_model")
     @classmethod
@@ -299,16 +416,32 @@ class BookingQuoteRequest(BaseModel):
 
 class BookingCreate(BookingQuoteRequest):
     start_at: datetime | None = None
+    #: What the customer asked for when there was no slot to pick. A
+    #: by-request service has no appointment length, so the calendar cannot
+    #: offer times -- but the customer still has a day in mind, and throwing
+    #: it away means the provider asks again in chat.
+    preferred_date: date | None = None
+    preferred_time_window: str | None = None
     location_mode: str | None = None
     location_address: str | None = Field(default=None, max_length=500)
     location_city: str | None = Field(default=None, max_length=120)
     customer_note: str | None = Field(default=None, max_length=2000)
+    #: Client-generated, one per booking attempt. Replaying it returns the
+    #: booking already made instead of making a second one.
+    idempotency_key: str | None = Field(default=None, max_length=64)
 
     @field_validator("location_mode")
     @classmethod
     def known_location_mode(cls, value: str | None) -> str | None:
         if value is not None and value not in LOCATION_MODES:
             raise ValueError("Unknown location option.")
+        return value
+
+    @field_validator("preferred_time_window")
+    @classmethod
+    def known_window(cls, value: str | None) -> str | None:
+        if value is not None and value not in PREFERRED_TIME_WINDOWS:
+            raise ValueError("Unknown time window.")
         return value
 
 
@@ -456,6 +589,30 @@ class BookingRead(BaseModel):
     confirmed_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
+    #: What the customer asked for when there was no slot to pick. The vendor
+    #: queue showed "No time scheduled yet" on bookings that had been dated,
+    #: because nothing carried the answer back out.
+    preferred_date: date | None = None
+    preferred_time_window: str | None = None
+    #: The tier bought, so a booking can be read without re-fetching the
+    #: listing and guessing which package the amount corresponds to.
+    package_id: uuid.UUID | None = None
+    package_title: str | None = None
+    service_title: str | None = None
+    #: The business doing the work. A booking is read as "X accepted", and
+    #: without this the only name to hand was the listing's.
+    provider_name: str | None = None
+    #: upfront | free. Decides whether the provider may accept a booking
+    #: straight to confirmed, or must ask for payment first.
+    payment_timing: str = "upfront"
+    #: Who the job is for. No contact details: those stay behind the chat.
+    customer_name: str | None = None
+    #: The enquiry this booking was raised from, when it was quoted rather
+    #: than booked off the catalogue.
+    quotation_reference: str | None = None
+    #: Customer and provider are the same person. Only possible on rows made
+    #: before self-bookings were refused; nothing can act on them.
+    is_self_booking: bool = False
     #: Whether the customer has already left their one review. Defaulted so an
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
@@ -468,6 +625,12 @@ class BookingRead(BaseModel):
     #: individual, and a provider naming their staff is not publishing those
     #: people's phone numbers.
     assigned_member: PublicTeamMemberRead | None = None
+    #: The cancellation terms this booking was made under (D25), copied from
+    #: the listing at booking time. The refund is worked out from these, not
+    #: from the listing's current terms, so a cancel preview must read them
+    #: here. Null on bookings made before the snapshot: those refund in full.
+    cancellation_free_hours: int | None = None
+    cancellation_fee_percent: int | None = None
     addons: list[BookingAddonRead] = []
 
 
@@ -506,10 +669,32 @@ class ProviderServicesState(BaseModel):
     #: to be invited to apply rather than told to wait.
     applied: bool = False
     applied_at: datetime | None = None
+    #: unverified | pending | changes_requested | verified.
     #: The gate, stated rather than inferred. Drafting is always allowed.
     can_submit_listings: bool = False
+    #: True when this shop is an approved, verified product vendor: completing
+    #: the provider profile activates services at once, with no second
+    #: review (decision D7, INT-008). Listings are still moderated.
+    profile_only: bool = False
     #: Why an application was turned down, so a refusal is actionable.
     rejection_reason: str | None = None
+    #: What a reviewer still needs. Separate from `rejection_reason` so a
+    #: client never has to guess whether a message is a refusal or a question.
+    changes_requested: str | None = None
+    reviewed_at: datetime | None = None
+
+    # --- The answers already on file ------------------------------------
+    # Carried so a vendor asked for one more thing is correcting an answer
+    # rather than retyping all of them. The application form claimed to
+    # pre-fill from these long before anything sent them.
+    headline: str | None = None
+    bio: str | None = None
+    years_experience: int | None = None
+    category_ids: list[str] = []
+    service_areas: list[str] = []
+    location_modes: list[str] = []
+    credentials: list[str] = []
+    portfolio_urls: list[str] = []
 
 
 class ProviderApplicationWrite(BaseModel):
@@ -538,6 +723,20 @@ class ProviderApplicationWrite(BaseModel):
     #: Photographs of finished work. For most trades this is the application.
     portfolio_urls: list[str] = Field(default_factory=list, max_length=12)
 
+    @field_validator("headline")
+    @classmethod
+    def headline_is_not_blank(cls, value: str) -> str:
+        """`min_length=3` counts spaces, so "   " satisfied it and was stored verbatim.
+
+        This is the provider's public title — the line a shopper reads above their listings —
+        so a blank one is a shop with no name on the storefront. Stripped here rather than in
+        the controller so no caller can route around it.
+        """
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Give your service business a headline of at least 3 characters.")
+        return cleaned
+
     @field_validator("location_modes")
     @classmethod
     def known_location_modes(cls, value: list[str]) -> list[str]:
@@ -545,6 +744,29 @@ class ProviderApplicationWrite(BaseModel):
         if unknown:
             raise ValueError(f"Unknown location option: {', '.join(unknown)}.")
         return value
+
+    @model_validator(mode="after")
+    def coverage_is_answerable(self) -> "ProviderApplicationWrite":
+        """Where the work happens, and how far they travel for it.
+
+        Both rules already exist for the PRODUCT vendor application in
+        `vendor_controller.py` — same business, same questions — and the wording here is
+        copied from it so a vendor meets one rule, not two spellings of it. This path simply
+        never applied them: an application with no location modes at all, or one that travels
+        to the customer while naming no areas, was accepted and written to the store.
+
+        A provider who only works from their own premises or online is not asked for
+        coverage; for them the question is not worth asking.
+        """
+        if not self.location_modes:
+            raise ValueError(
+                "Say where the work happens: at your place, the customer's, online, "
+                "or agreed each time."
+            )
+        travels = {"customer", "agreed"} & set(self.location_modes)
+        if travels and not [area for area in self.service_areas if area.strip()]:
+            raise ValueError("List the towns or areas you travel to.")
+        return self
 
 
 class ProviderApplicationRead(BaseModel):
@@ -585,6 +807,15 @@ class ProviderApplicationRead(BaseModel):
     rejection_reason: str | None = Field(
         default=None, validation_alias="provider_rejection_reason"
     )
+    #: What a reviewer asked for, when `verification` is `changes_requested`.
+    #: Carried separately from `rejection_reason` so a client never has to
+    #: guess whether a message is a refusal or a question.
+    changes_requested: str | None = Field(
+        default=None, validation_alias="provider_changes_requested"
+    )
+    reviewed_at: datetime | None = Field(
+        default=None, validation_alias="provider_reviewed_at"
+    )
 
     @field_validator(
         "category_ids", "service_areas", "location_modes", "credentials", "portfolio_urls",
@@ -596,19 +827,172 @@ class ProviderApplicationRead(BaseModel):
         return value or []
 
 
-class ProviderApplicationDecision(BaseModel):
-    """An administrator's answer to one application."""
+#: What a reviewer can do with an application.
+APPLICATION_DECISIONS = ("approve", "reject", "request_changes")
 
-    approved: bool
-    #: Required when turning one down. A refusal a vendor cannot act on
-    #: just produces a re-application identical to the first.
-    reason: str | None = Field(default=None, max_length=500)
+#: Where a provider application can stand. `changes_requested` is open and
+#: waiting on the vendor; `pending` is open and waiting on us.
+PROVIDER_VERIFICATIONS = ("unverified", "pending", "changes_requested", "verified")
+
+
+class ProviderApplicationDecision(BaseModel):
+    """An administrator's answer to one application.
+
+    Three outcomes, not two. Most incomplete applications are not bad ones --
+    an unreadable certificate or a three-image portfolio is a question, and
+    refusing it both reads as a verdict and costs the vendor their standing
+    while they fix a photograph.
+
+    `approved` is still accepted so existing clients keep working; it maps
+    onto `approve`/`reject`. New callers should send `decision`.
+    """
+
+    #: Preferred. Omitted only by clients written before `request_changes`
+    #: existed, which still send `approved`.
+    decision: str | None = None
+    approved: bool | None = None
+    #: Required for anything but an approval. A refusal or a request a vendor
+    #: cannot act on just produces an identical re-application.
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def known_decision(cls, value: str | None) -> str | None:
+        if value is not None and value not in APPLICATION_DECISIONS:
+            raise ValueError(
+                f"Decision must be one of: {', '.join(APPLICATION_DECISIONS)}."
+            )
+        return value
 
     @model_validator(mode="after")
-    def reason_required_when_refusing(self):
-        if not self.approved and not (self.reason or "").strip():
-            raise ValueError("Say why the application was turned down.")
+    def one_clear_decision(self):
+        if self.decision is None:
+            if self.approved is None:
+                raise ValueError("Say what the decision is.")
+            # Legacy shape: a boolean is still an unambiguous answer.
+            self.decision = "approve" if self.approved else "reject"
+        elif self.approved is not None:
+            expected = self.decision == "approve"
+            if self.approved != expected:
+                raise ValueError(
+                    "`decision` and `approved` disagree; send only `decision`."
+                )
+
+        if self.decision != "approve" and not (self.reason or "").strip():
+            if self.decision == "reject":
+                raise ValueError("Say why the application was turned down.")
+            raise ValueError("Say what the vendor still needs to provide.")
         return self
+
+    @property
+    def resolved_decision(self) -> str:
+        """The decision to act on, after the legacy shape is folded in."""
+        return self.decision or ("approve" if self.approved else "reject")
+
+
+class DisputeEvidenceRead(BaseModel):
+    """One file filed in support of a side's account of the work."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    file_url: str
+    file_kind: str
+    file_name: str | None = None
+    caption: str | None = None
+    created_at: datetime
+
+
+class DisputeOpenWrite(BaseModel):
+    """A customer opening a case against work they paid for."""
+
+    reason_code: str
+    #: Long enough to be investigable. A one-word complaint only produces a
+    #: support thread that asks these questions anyway.
+    description: str = Field(min_length=20, max_length=4000)
+    desired_outcome: str | None = None
+
+    @field_validator("reason_code")
+    @classmethod
+    def known_reason(cls, value: str) -> str:
+        if value not in DISPUTE_REASONS:
+            raise ValueError("Choose a reason for the dispute.")
+        return value
+
+    @field_validator("desired_outcome")
+    @classmethod
+    def known_outcome(cls, value: str | None) -> str | None:
+        if value is not None and value not in DISPUTE_OUTCOMES_SOUGHT:
+            raise ValueError("Choose what you would like done about it.")
+        return value
+
+
+class DisputeRespondWrite(BaseModel):
+    """The provider's account of the same work."""
+
+    statement: str = Field(min_length=20, max_length=4000)
+
+
+class DisputeRead(BaseModel):
+    """A dispute as either party reads it back.
+
+    Both sides see the same record -- the complaint, the reply, and every
+    file. Showing a provider an accusation without its evidence, or a customer
+    a resolution without its reasoning, is how a settled case still feels
+    arbitrary.
+
+    `resolution_note` is included deliberately: the parties are entitled to
+    know why it went the way it did.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    reference: str
+    booking_id: uuid.UUID
+    raised_by_role: str
+    reason_code: str
+    description: str
+    desired_outcome: str | None = None
+    respondent_statement: str | None = None
+    respondent_responded_at: datetime | None = None
+    status: str
+    resolution: str | None = None
+    resolution_note: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+    evidence: list[DisputeEvidenceRead] = []
+
+    @property
+    def awaiting_response(self) -> bool:
+        return self.status == "open" and self.respondent_statement is None
+
+
+class AdminDisputeRead(DisputeRead):
+    """The dispute desk's view: the case plus who and what it is about.
+
+    An administrator settling this needs the booking beside the argument.
+    Opening four screens to find out how much is held and who the provider is
+    is how the wrong number gets refunded.
+    """
+
+    booking_number: str | None = None
+    booking_status: str | None = None
+    service_title: str | None = None
+    store_id: str | None = None
+    store_name: str | None = None
+    customer_name: str | None = None
+    provider_name: str | None = None
+    currency: str = "GHS"
+    total_amount: float = 0.0
+    amount_paid: float = 0.0
+    #: What is still held against this booking. The figure the resolution
+    #: actually moves, so it is shown rather than recomputed by the client.
+    amount_held: float = 0.0
+    scheduled_start_at: datetime | None = None
+    work_completed_at: datetime | None = None
+    earnings_released_at: datetime | None = None
 
 
 class ServiceReviewWrite(BaseModel):
@@ -617,6 +1001,12 @@ class ServiceReviewWrite(BaseModel):
 
 
 class ServiceReviewRead(BaseModel):
+    """The author's own copy, returned when they post a review.
+
+    Carries no reviewer name because the reviewer is the person reading it.
+    The public listing shape is `ServiceReviewPublicRead`.
+    """
+
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
@@ -637,6 +1027,12 @@ class QuotationRequestWrite(BaseModel):
     preferred_date: date | None = None
     location_mode: str | None = None
     location_city: str | None = Field(default=None, max_length=120)
+    #: Optional, and deliberately not a cap on the quote. A provider who knows
+    #: the budget can propose the job that fits it instead of guessing high.
+    budget_amount: float | None = Field(default=None, ge=0)
+    #: The tier the customer was looking at when they asked. "Like your
+    #: Standard but for two rooms" is the commonest shape of enquiry there is.
+    package_id: uuid.UUID | None = None
 
     @field_validator("location_mode")
     @classmethod
@@ -649,7 +1045,13 @@ class QuotationRequestWrite(BaseModel):
 class QuotationSendWrite(BaseModel):
     """The provider's answer. The one price a human legitimately sets."""
 
-    amount: float = Field(ge=0)
+    # Capped at what the payment row can hold. Without it a typo-sized quote was accepted,
+    # became a booking, and crashed checkout with a 500 -- see MAX_AMOUNT.
+    # And above zero: a GHS 0 quote became a booking that could never be paid
+    # or confirmed and held its slot for good (BIZ-033).
+    # PriceIn: Decimal-parsed, more than 2 dp refused with 422 -- 0.001 was
+    # rounded to 0.00 after the > 0 check and could never be accepted (BIZ-043).
+    amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0)
     validity_days: int | None = Field(default=None, ge=1, le=90)
@@ -659,6 +1061,49 @@ class QuotationAcceptWrite(BaseModel):
     start_at: datetime | None = None
     location_address: str | None = Field(default=None, max_length=500)
     customer_note: str | None = Field(default=None, max_length=2000)
+
+
+class QuotationOfferRead(BaseModel):
+    """One bid in the thread, as either side reads it back."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    amount: float
+    currency: str
+    message: str | None = None
+    estimated_duration_minutes: int | None = None
+    #: pending | accepted | rejected | withdrawn | superseded
+    status: str
+    created_at: datetime
+
+
+class QuotationOfferWrite(BaseModel):
+    """A counter, from whichever side is sending it.
+
+    No `actor_role`: the server knows who is asking, and letting a client
+    name its own side is how a customer posts an offer as the provider.
+    """
+
+    amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)  # 2 dp at most (BIZ-043)
+    message: str | None = Field(default=None, max_length=1000)
+    estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
+
+
+class QuotationAttachmentRead(BaseModel):
+    """One file on a quotation thread, as either side reads it back."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    actor_role: str
+    file_url: str
+    #: image | file — what to render versus what to offer as a download.
+    file_kind: str
+    file_name: str | None = None
+    caption: str | None = None
+    created_at: datetime
 
 
 class QuotationRead(BaseModel):
@@ -674,9 +1119,24 @@ class QuotationRead(BaseModel):
     location_mode: str | None = None
     location_city: str | None = None
     quoted_amount: float | None = None
+    budget_amount: float | None = None
+    package_id: uuid.UUID | None = None
+    #: Who is asking, and which tier they started from. The provider's queue
+    #: showed a brief with neither, so three enquiries were indistinguishable.
+    customer_name: str | None = None
+    package_title: str | None = None
     currency: str
     provider_message: str | None = None
     estimated_duration_minutes: int | None = None
     expires_at: datetime | None = None
     booking_id: uuid.UUID | None = None
     created_at: datetime
+    #: The whole back-and-forth, oldest first, superseded offers included.
+    offers: list[QuotationOfferRead] = []
+    #: Photographs and documents from either side, oldest first. Usually the
+    #: pictures of the job the price is being argued over.
+    attachments: list[QuotationAttachmentRead] = []
+    #: Whether *this* reader may accept what is currently on the table.
+    #: Computed per-request because it depends on which side is asking --
+    #: nobody accepts their own offer.
+    can_accept: bool = False

@@ -491,12 +491,31 @@ def list_admin_vendors(
     )
 
 
+def _order_numbers_if_allowed(db: Session, current_user: User, open_orders) -> list[str]:
+    """Order numbers only for an admin who may read orders (SEC-005).
+
+    A vendors-only admin saw which orders a vendor had open, a view their role
+    does not grant. They still get the count.
+    """
+    from app.services.admin_rbac import has_permission
+
+    if not has_permission(db, current_user, "orders.view"):
+        return []
+    return [entry.order_number for entry in open_orders]
+
+
 def get_admin_vendor(db: Session, current_user: User, vendor_id: str) -> AdminVendorRead:
     require_admin(current_user)
     vendor = db.scalar(select(User).where(User.id == vendor_id))
     if not vendor or vendor.vendor_status not in {VendorStatus.APPROVED, VendorStatus.SUSPENDED}:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
-    return _serialize_vendor(db, vendor)
+    from app.services.vendor_suspension_service import open_orders_for_vendor
+
+    serialized = _serialize_vendor(db, vendor)
+    open_orders = open_orders_for_vendor(db, vendor.id)
+    serialized.open_orders = len(open_orders)
+    serialized.open_order_numbers = _order_numbers_if_allowed(db, current_user, open_orders)
+    return serialized
 
 
 def update_admin_vendor_status(
@@ -522,6 +541,10 @@ def update_admin_vendor_status(
         if payload.reason:
             vendor.vendor_suspension_reason = payload.reason
         for store in db.scalars(select(Store).where(Store.vendor_user_id == vendor.id)).all():
+            # A store an admin already suspended keeps that cause, so
+            # reinstating the vendor will not reopen it (BIZ-017).
+            if store.status != "suspended":
+                store.suspension_cause = "vendor_suspension"
             store.status = "suspended"
             store.is_active = False
     else:
@@ -531,9 +554,13 @@ def update_admin_vendor_status(
         if vendor.role != UserRole.ADMIN:
             vendor.role = UserRole.VENDOR
         for store in db.scalars(select(Store).where(Store.vendor_user_id == vendor.id)).all():
-            if store.status == "suspended":
+            # Only what the vendor suspension closed. A store an admin
+            # suspended separately stays closed until an admin reopens it --
+            # reinstating the vendor used to reopen it silently (BIZ-017).
+            if store.status == "suspended" and store.suspension_cause == "vendor_suspension":
                 store.status = "active"
                 store.is_active = True
+                store.suspension_cause = None
 
     db.commit()
     db.refresh(vendor)
@@ -544,7 +571,55 @@ def update_admin_vendor_status(
         before_status=before_status,
         after_status=vendor.vendor_status.value,
     )
-    return _serialize_vendor(db, vendor)
+    serialized = _serialize_vendor(db, vendor)
+    # Suspension locks the vendor out of fulfilment, so their paid orders
+    # would otherwise sit at "processing" with nobody told (BIZ-020).
+    from app.services.vendor_suspension_service import (
+        close_unpaid_orders_for_vendor,
+        notify_suspension_consequences,
+        open_orders_for_vendor,
+    )
+
+    if payload.status == "suspended" and before_status != VendorStatus.SUSPENDED.value:
+        # Unpaid orders can no longer be paid for (D13).
+        close_unpaid_orders_for_vendor(db, vendor)
+        open_orders = notify_suspension_consequences(db, vendor, serialized.business_name)
+    else:
+        open_orders = open_orders_for_vendor(db, vendor.id)
+    serialized.open_orders = len(open_orders)
+    serialized.open_order_numbers = _order_numbers_if_allowed(db, current_user, open_orders)
+    return serialized
+
+
+def cancel_suspended_vendor_open_orders(
+    db: Session,
+    current_user: User,
+    vendor_id: str,
+    note: str | None = None,
+) -> dict:
+    """Cancel and refund a suspended vendor's undispatched packages (BIZ-020).
+
+    Only for suspended vendors: for an active one this would be a way to
+    cancel a shop's orders out from under it.
+    """
+    require_admin(current_user)
+    vendor = db.scalar(select(User).where(User.id == vendor_id))
+    if not vendor:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
+    if vendor.vendor_status != VendorStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a suspended vendor's orders can be cancelled in bulk. Cancel single orders from the order page.",
+        )
+    from app.services.vendor_suspension_service import cancel_open_orders_for_vendor
+
+    outcome = cancel_open_orders_for_vendor(db, current_user, vendor.id, note=note)
+    return {
+        "cancelled": outcome.cancelled,
+        "refunds_opened": outcome.refunds_opened,
+        "left_in_transit": outcome.left_in_transit,
+        "failed": outcome.failed,
+    }
 
 
 def _count_super_admins(db: Session) -> int:

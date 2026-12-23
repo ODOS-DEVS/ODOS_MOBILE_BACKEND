@@ -8,7 +8,19 @@ import requests
 
 from app.core.config import settings
 
+#: The live endpoint, and the value `settings.brevo_base_url` defaults to. Kept as the
+#: fallback inside `_brevo_endpoint` so an explicitly blank BREVO_BASE_URL still sends
+#: somewhere real rather than to an empty URL.
 BREVO_TRANSACT_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+
+
+def _brevo_endpoint() -> str:
+    """Where a transactional send goes.
+
+    Read at call time rather than bound at import, so a test or a local stack can repoint it
+    through settings without depending on module import order.
+    """
+    return settings.brevo_base_url.strip() or BREVO_TRANSACT_ENDPOINT
 
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 
@@ -207,7 +219,7 @@ def send_transactional_email(
         raise RuntimeError("Brevo email sending is not configured.")
 
     response = requests.post(
-        BREVO_TRANSACT_ENDPOINT,
+        _brevo_endpoint(),
         headers={
             "accept": "application/json",
             "api-key": settings.brevo_api_key,
@@ -779,6 +791,45 @@ def send_admin_return_request_email(
             if admin_panel_url
             else None
         ),
+    )
+    send_transactional_email(
+        to_email=to_email,
+        to_name=to_name,
+        subject=subject,
+        html_content=html_content,
+        text_content=text_content,
+    )
+
+
+def send_admin_suspended_vendor_orders_email(
+    *,
+    to_email: str,
+    to_name: str | None,
+    store_name: str,
+    open_orders: int,
+    order_numbers: list[str],
+    vendor_id: str,
+    admin_panel_url: str,
+) -> None:
+    """A vendor was suspended while holding paid orders nobody can now fulfil (BIZ-020)."""
+    subject = f"{store_name} suspended with {open_orders} open order{'s' if open_orders != 1 else ''}"
+    shown = ", ".join(f"#{n}" for n in order_numbers[:10])
+    if len(order_numbers) > 10:
+        shown += f" and {len(order_numbers) - 10} more"
+    html_content, text_content = _render_admin_alert_email(
+        eyebrow="Suspended vendor",
+        heading=(
+            f"<strong>{escape(store_name)}</strong> was suspended with paid orders still open. "
+            "The vendor can no longer fulfil them — decide whether to cancel and refund."
+        ),
+        summary_title="Open orders",
+        summary_rows=[
+            ("Store", store_name),
+            ("Open orders", str(open_orders)),
+            ("Orders", shown or "—"),
+        ],
+        cta_label="Review vendor",
+        cta_url=f"{admin_panel_url.rstrip('/')}/vendors/{vendor_id}" if admin_panel_url else None,
     )
     send_transactional_email(
         to_email=to_email,

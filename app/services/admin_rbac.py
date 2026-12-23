@@ -206,9 +206,26 @@ def module_access(db: Session, user: User | None) -> frozenset[str]:
         from app.core.admin_permission_catalogue import MODULES
 
         return frozenset(MODULES)
-    return frozenset(
-        PERMISSIONS_BY_CODE[code].module for code in effective_permissions(db, user)
-    )
+
+    held = effective_permissions(db, user)
+    modules = {PERMISSIONS_BY_CODE[code].module for code in held}
+
+    # The dashboard is the way in, not a desk.
+    #
+    # Every band in the older `PERMISSION_FEATURES` scheme granted it --
+    # analyst through super admin, all seven. Under roles it is an ordinary
+    # permission, so a role built by ticking the desks someone needs and
+    # nothing else leaves them holding real access they cannot reach: the
+    # route guard sends them to "You don't have access to Dashboard" and the
+    # sidebar is the only way to anywhere.
+    #
+    # So anyone with any access at all keeps the landing page. This widens
+    # nothing: `dashboard.view` reads counts that every desk already exposes,
+    # and someone with no permissions at all still gets nothing.
+    if modules:
+        modules.add("dashboard")
+
+    return frozenset(modules)
 
 
 def permission_sources(db: Session, user: User) -> dict[str, list[str]]:

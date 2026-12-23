@@ -27,6 +27,7 @@ from app.models.negotiation import (
     NegotiationStatus,
     PriceNegotiation,
 )
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ def process_negotiation_agreement_reminders() -> None:
                 negotiation_id=agreement.negotiation_id,
                 kind="negotiation_agreement_expiring",
                 title="Your agreed price is about to expire",
-                body=f"{name} at GHS {agreement.agreed_unit_price:,} expires in about {hours}h. "
+                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours}h. "
                 "Check out to keep it.",
                 accent="warning",
             )
@@ -118,7 +119,7 @@ def process_negotiation_agreement_reminders() -> None:
                 negotiation_id=agreement.negotiation_id,
                 kind="negotiation_agreement_expiring",
                 title="An agreed price is about to expire",
-                body=f"{name} at GHS {agreement.agreed_unit_price:,} expires in about {hours}h "
+                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours}h "
                 "and has not been bought yet.",
             )
             db.commit()

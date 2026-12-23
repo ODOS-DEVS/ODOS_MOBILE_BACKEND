@@ -213,6 +213,12 @@ def resolve_effective_product_price(
 
     if flash_context:
         raw_flash_price = flash_context.get("flash_sale_price")
+        # A flash price only applies while it is a discount. A vendor who later
+        # drops the shelf price below it would otherwise have the "sale"
+        # charge MORE than the shelf, advertised as a percentage off (BIZ-010,
+        # decision D6). Same rule campaign pricing already follows below.
+        if raw_flash_price is not None and float(raw_flash_price) >= catalog_price:
+            raw_flash_price = None
         if raw_flash_price is not None:
             flash_price = float(raw_flash_price)
             flash_old_price = (
@@ -343,6 +349,10 @@ def get_negotiated_price_map(
     from app.services.negotiation_service import live_agreement_for
 
     resolved: dict[str, dict[str, object]] = {}
+    # Units already claimed against each agreement by earlier lines. The cap
+    # is per agreement, not per line: splitting 4 units into two lines of 2
+    # used to buy all four at a price agreed for 2 (BIZ-008).
+    claimed: dict[object, int] = {}
     for item in items:
         agreement = live_agreement_for(
             db,
@@ -353,7 +363,8 @@ def get_negotiated_price_map(
         )
         if agreement is None:
             continue
-        if item.quantity > agreement.quantity:
+        claimed[agreement.id] = claimed.get(agreement.id, 0) + int(item.quantity)
+        if claimed[agreement.id] > agreement.quantity:
             raise ValueError(
                 f"Your agreed price covers {agreement.quantity} of "
                 f"{item.title}. Reduce the quantity or negotiate again."
@@ -415,7 +426,9 @@ def compute_server_subtotal(
         pricing = resolved.get(item.product_id)
         if not pricing:
             raise ValueError(
-                f"Product {item.product_id} is no longer available for checkout."
+                # Named, not identified: the internal id means nothing to a
+                # shopper and should not be echoed back (BIZ-004 follow-up).
+                f"{(item.title or '').strip() or 'An item in your bag'} is no longer available."
             )
         subtotal += pricing.sale_price * item.quantity
     return round_money(subtotal), resolved

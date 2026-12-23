@@ -97,8 +97,15 @@ def quote_refund(
 
     # The discount this part of the basket earned, and therefore does not get
     # back in cash.
-    total_discount = float(order.discount_amount or 0)
-    discount_withheld = round_money(total_discount * share)
+    from app.services.discount_allocation import has_stored_allocation
+
+    if has_stored_allocation(order):
+        # The shares fixed at order creation (D11): a store voucher stays with
+        # its store instead of being spread by value over every vendor.
+        discount_withheld = round_money(sum(float(item.discount_allocated or 0) for item in scope))
+    else:
+        total_discount = float(order.discount_amount or 0)
+        discount_withheld = round_money(total_discount * share)
     items_amount = round_money(gross_scope - discount_withheld)
 
     delivery_amount = 0.0
@@ -112,8 +119,11 @@ def quote_refund(
                 (p for p in (order.packages or []) if p.vendor_user_id == vendor_user_id),
                 None,
             )
+            # The column is `delivery_fee`. This read a `shipping_amount`
+            # attribute packages never had, so a package cancelled before
+            # dispatch refunded its goods but never its delivery fee (BIZ-022).
             delivery_amount = round_money(
-                float(getattr(package, "shipping_amount", 0) or 0)
+                float(package.delivery_fee or 0)
                 if package is not None
                 else float(order.shipping_amount or 0) * share
             )

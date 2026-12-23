@@ -183,3 +183,45 @@ def latest_pending_offer(negotiation: PriceNegotiation):
         if offer.status == OfferStatus.PENDING.value:
             return offer
     return None
+
+
+def release_agreements_for_unpaid_order(db: Session, order) -> int:
+    """Give a shopper back the deal their failed payment spent. Returns how many.
+
+    `_consume_negotiated_agreements` marks an agreement `used` when the order is
+    created, which is what stops two checkouts spending the same one. Nothing
+    ever undid it, so an order that was never paid for kept the agreement
+    forever.
+
+    Reproduced end to end: a shopper negotiated a speaker from GH₵180 to GH₵150,
+    checked out, and their payment failed. The agreement stayed `used`, and
+    their next attempt was refused with "Some item prices changed. Refresh your
+    cart and try again." -- a message that is both unhelpful and untrue. The
+    price had not changed; their own agreement had been eaten by a declined
+    card. The vendor lost the sale too, and neither side did anything wrong.
+
+    Only for orders that were never paid. A paid order that is later cancelled
+    or refunded keeps its agreement spent: the deal was struck and honoured, and
+    whether a refund should also restore the negotiated price is a commercial
+    question, not a cleanup. Guarded on `order_id` as well as status so a
+    release can only ever return an agreement this order actually spent.
+    """
+    if getattr(order, "payment_status", None) == "paid":
+        return 0
+
+    from sqlalchemy import update
+
+    result = db.execute(
+        update(NegotiationAgreement)
+        .where(
+            NegotiationAgreement.order_id == str(order.id),
+            NegotiationAgreement.status == AgreementStatus.USED.value,
+        )
+        .values(
+            status=AgreementStatus.ACCEPTED.value,
+            order_id=None,
+            order_number=None,
+            used_at=None,
+        )
+    )
+    return int(result.rowcount or 0)

@@ -118,7 +118,7 @@ from app.models.user import (
 from app.models.user_behavior import UserBehaviorEvent
 from app.models.user_verified_phone import UserVerifiedPhone
 from app.models.vendor import VendorApplication
-from app.models.voucher import Voucher, VoucherAssignment, VoucherRedemption
+from app.models.voucher import OrderAppliedVoucher, Voucher, VoucherAssignment, VoucherRedemption
 from app.models.wallet import (
     CustomerWallet,
     CustomerWalletTopUp,
@@ -241,8 +241,19 @@ __all__ = [
     "VoucherAssignment",
     "Voucher",
     "VoucherRedemption",
+    "OrderAppliedVoucher",
     "LoyaltyAccount",
     "LoyaltyTransaction",
     "LoyaltyTierBenefit",
     "WishlistItem",
 ]
+
+# An ODOS delivery follows its order (D16): see app/services/delivery_order_sync.
+from app.services.delivery_order_sync import install as _install_delivery_order_sync  # noqa: E402
+
+_install_delivery_order_sync()
+
+# Every committed store change clears that store's caches (UX-029, D19).
+from app.core.cache import install_store_cache_invalidation  # noqa: E402
+
+install_store_cache_invalidation()

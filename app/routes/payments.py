@@ -1,6 +1,8 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,7 @@ from app.schemas.payment import (
 )
 
 router = APIRouter(prefix="/payments", tags=["payments"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/checkout", response_model=CheckoutSessionRead)
@@ -54,7 +57,10 @@ async def receive_paystack_webhook(
     x_paystack_signature: str | None = Header(default=None),
 ):
     raw_body = await request.body()
-    return handle_paystack_webhook(
+    # Settling a payment is blocking database work; off the event loop so a
+    # webhook burst doesn't stall every other request (INT-009).
+    return await run_in_threadpool(
+        handle_paystack_webhook,
         db,
         raw_body=raw_body,
         signature=x_paystack_signature,
@@ -94,7 +100,8 @@ async def receive_kutanapay_webhook(
     and whitespace and the comparison then always fails.
     """
     raw_body = await request.body()
-    return handle_kutanapay_webhook(
+    return await run_in_threadpool(
+        handle_kutanapay_webhook,
         db,
         raw_body=raw_body,
         signature=x_webhook_signature,
@@ -121,6 +128,16 @@ def simulated_checkout_page(reference: str):
     be in no doubt that no money is moving.
     """
     _require_simulation()
+    import html as _html
+
+    from app.core.config import settings as _settings
+
+    # The environment's own name, not a hard-coded "Staging": on the local
+    # stack it read Staging (UX-022, A5-R7).
+    environment = (_settings.sentry_environment or "").strip().lower()
+    label = "Local" if environment in {"local", "development", "dev"} else "Staging"
+    # The path parameter goes into the page, so it is escaped.
+    reference = _html.escape(reference, quote=True)
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -144,7 +161,7 @@ def simulated_checkout_page(reference: str):
   .no {{ background:transparent; border-color:currentColor; color:inherit; }}
 </style></head>
 <body><div class="card">
-  <span class="tag">Staging</span>
+  <span class="tag">{label}</span>
   <h1>Simulated payment</h1>
   <p>No money moves here. Choose an outcome and this order follows exactly the same
      path it would after a real one.</p>
@@ -162,8 +179,31 @@ def settle_simulated_checkout(
     outcome: Annotated[str, Form()],
     db: Session = Depends(get_db),
 ):
-    """Settle it, then send the customer where the real gateway would have."""
+    """Settle it, then send the customer where the real gateway would have.
+
+    A failure here is never allowed to end as a bare 500. The payment may
+    already have settled by the time anything goes wrong -- that is exactly
+    what happened when this raised a ValidationError after committing -- so
+    the shopper is still sent back to where they can see the truth, and the
+    error is logged with the reference rather than vanishing into a generic
+    response.
+    """
     _require_simulation()
-    _, landing = simulated_payment_outcome(db, reference=reference, outcome=outcome)
+    try:
+        _, landing = simulated_payment_outcome(db, reference=reference, outcome=outcome)
+    except HTTPException:
+        # Already a deliberate answer (unknown reference, wrong provider).
+        raise
+    except Exception:
+        logger.exception(
+            "Simulated payment settlement failed for reference=%s outcome=%s",
+            reference,
+            outcome,
+        )
+        # Send them somewhere that reads the real state rather than leaving
+        # them on a form with a stack trace behind it.
+        return RedirectResponse(
+            "/payment/return?settled=unknown", status_code=status.HTTP_303_SEE_OTHER
+        )
     # 303 so the browser follows with GET rather than re-posting the form.
     return RedirectResponse(landing or "/", status_code=status.HTTP_303_SEE_OTHER)

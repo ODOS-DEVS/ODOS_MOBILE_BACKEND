@@ -16,14 +16,24 @@ class Settings(BaseSettings):
     secret_key: str
     jwt_algorithm: str
     access_token_expire_minutes: int
+    #: Browser origins the API will answer. Local dev-server origins only.
+    #:
+    #: Every deployed environment sets CORS_ORIGINS explicitly, so this default is
+    #: what a laptop, a test run or a new environment gets — and listing a deployed
+    #: host here helps none of them. `https://odos-admin.onrender.com` used to be in
+    #: this list; that host now returns 404, so it granted access to nothing while
+    #: implying Render was still part of the deployment.
+    #:
+    #: 5173 is the admin dev server (Vite), 3000 the website (Next.js), 4173 a Vite
+    #: preview build. Both spellings of loopback, because a browser treats
+    #: localhost and 127.0.0.1 as different origins.
     cors_origins: str = (
         "http://localhost:5173,"
         "http://127.0.0.1:5173,"
         "http://localhost:3000,"
         "http://127.0.0.1:3000,"
         "http://localhost:4173,"
-        "http://127.0.0.1:4173,"
-        "https://odos-admin.onrender.com"
+        "http://127.0.0.1:4173"
     )
     # Coolify injects these into the running container. Absent everywhere else —
     # locally, in CI, and in any other host — which is why both default to empty
@@ -35,6 +45,21 @@ class Settings(BaseSettings):
     source_commit: str = ""
     coolify_branch: str = ""
     media_root: str = "uploads"
+    #: Minimum level for the application's own log records.
+    #:
+    #: WARNING by default, which is exactly what the app did before this setting
+    #: existed: nothing configures logging, so the root logger sits at WARNING
+    #: with no handlers and every `logger.info(...)` in the codebase is DISCARDED.
+    #: Errors still surface through Python's last-resort handler, so this has
+    #: been invisible.
+    #:
+    #: It stops one documented feature from working. sms_service says of phone
+    #: OTP: "Uses Arkesel OTP when configured; otherwise logs the code for
+    #: local/dev testing" -- and that log line has never been emitted anywhere,
+    #: so a box without Arkesel credentials cannot complete phone verification
+    #: at all. The code itself is stored hashed, so it cannot be read from the
+    #: database either. Set LOG_LEVEL=INFO to get it.
+    log_level: str = "WARNING"
     # GlitchTip / Sentry error reporting. Empty DSN = disabled (local, CI, tests).
     sentry_dsn: str = ""
     sentry_environment: str = "production"
@@ -65,6 +90,17 @@ class Settings(BaseSettings):
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
+    #: Brevo's transactional-send endpoint. Configurable for one reason: local
+    #: development could not otherwise complete a signup at all. Email goes over
+    #: Brevo's HTTP API rather than SMTP, so a mail catcher has nothing to
+    #: receive; with Brevo unconfigured the send raises and the caller logs it;
+    #: and the verification code is stored only as a hash, so it cannot be read
+    #: back out of the database. Pointing this at a local stub is the one way to
+    #: exercise the real email path without a real key.
+    #:
+    #: Defaults to the live endpoint, so every deployed environment behaves
+    #: exactly as before unless it deliberately sets this.
+    brevo_base_url: str = "https://api.brevo.com/v3/smtp/email"
     #: Where emails send people. Every link in a transactional email is built
     #: from this, so staging must set it or its emails will walk testers onto
     #: production -- which is how a test password reset ends up being a real one.
@@ -116,6 +152,13 @@ class Settings(BaseSettings):
     # vendor settlement is computed as if it did not exist (see
     # finance_math.vendor_funded_discount).
     loyalty_tier_discounts_enabled: bool = False
+    # "Request ODOS courier" (D16, BIZ-039). Off until courier onboarding,
+    # pickup/delivery verification and courier pay exist: the run cannot be
+    # finished today, and the vendor is still credited the delivery fee.
+    # Vendors deliver themselves meanwhile.
+    courier_dispatch_enabled: bool = False
+    # How many live deliveries one rider may hold at once (D16, BIZ-037).
+    courier_max_active_deliveries: int = 1
     # Per-order ceiling on the tier discount, in GHS. A gold customer placing a
     # GHS 5,000 order would otherwise take GHS 500 off a single basket.
     loyalty_tier_discount_cap: float = 50.0
@@ -171,9 +214,15 @@ class Settings(BaseSettings):
     # it as the sandbox one: it serves the dashboard and the customer-facing
     # checkout page, and answers API calls with an HTML 404.
     #
-    # The production host is not known -- KutanaPay publish no developer docs
-    # and it is not discoverable. Going live means setting this to whatever
-    # they say alongside the live key; neither works without the other.
+    # The production host IS now known: https://prod.api.kutanapay.com. It was
+    # recorded here as unknown and undiscoverable, which stopped being true once
+    # production went live on it -- read back from the running service with
+    # GET /api/health/payments, which reports `base_url`.
+    #
+    # The default below stays on the SANDBOX host deliberately. It is the value
+    # a laptop, a test run or a new environment should get, and going live is a
+    # pair of settings that have to be made together anyway: the live host is
+    # useless without the live key and vice versa.
     kutanapay_base_url: str = "https://api.kutanapay.com"
     #: Declares that KUTANAPAY_API_KEY is live credentials, which is what lets
     #: wallet top-ups run through KutanaPay -- see wallet_topups_are_allowed
@@ -344,6 +393,29 @@ class Settings(BaseSettings):
         if self.wallet_topups_allow_test_gateway:
             return True
         return self.wallet_topup_provider is not None
+
+    @property
+    def environment_is_production(self) -> bool:
+        """Whether this box is the one real customers use.
+
+        Two signals, because neither is reliable alone. `COOLIFY_BRANCH` is set
+        by the deployment and is the honest one -- staging reports "staging" --
+        but it is empty on a laptop. `SENTRY_ENVIRONMENT` defaults to
+        "production", so a box that declares nothing is treated as the careful
+        case rather than the chatty one.
+
+        A branch that is clearly not production therefore wins over the
+        default: staging says "staging" and should not be made to also set
+        SENTRY_ENVIRONMENT before it will tell a tester what is wrong.
+
+        Used only to decide how much an error message may say out loud -- a
+        shopper does not need to know which of our keys is missing; a tester
+        on staging does. Never used to gate access to anything.
+        """
+        branch = self.coolify_branch.strip().lower()
+        if branch and branch not in ("main", "master", "production"):
+            return False
+        return self.sentry_environment.strip().lower() == "production"
 
     @property
     def kutanapay_is_configured(self) -> bool:

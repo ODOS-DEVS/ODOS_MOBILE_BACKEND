@@ -124,11 +124,32 @@ def normalize_msisdn(raw_phone: str | None) -> str | None:
 
 
 def ensure_kutanapay_configured() -> None:
-    if not settings.kutanapay_is_configured:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Card and mobile money payments are temporarily unavailable.",
+    """Refuse early when this box has no payment credentials.
+
+    "Temporarily unavailable" was the only thing this ever said, which reads
+    as an outage someone should wait out. On an environment that simply has no
+    `KUTANAPAY_API_KEY` -- staging, every developer's laptop -- waiting does
+    not help, and a tester pressing Pay has no way to tell the two apart.
+
+    Production says the ambiguous thing on purpose: a shopper does not need to
+    know which of our keys is missing, only that they should try again. Every
+    other environment says what is actually wrong.
+    """
+
+    if settings.kutanapay_is_configured:
+        return
+
+    if settings.environment_is_production:
+        detail = "Card and mobile money payments are temporarily unavailable."
+    else:
+        detail = (
+            "Payments are not configured on this environment. "
+            "Set KUTANAPAY_API_KEY to enable them."
         )
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail
+    )
 
 
 def _headers() -> dict[str, str]:

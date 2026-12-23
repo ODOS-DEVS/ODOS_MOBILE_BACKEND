@@ -33,6 +33,7 @@ from app.services.refund_service import (
     refund_reference,
     refunded_total,
 )
+from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,9 @@ def _finalise_cancellation(
     order.cancellation_decided_by = order.cancellation_decided_by or decided_by.id
 
     _restore_inventory(db, order)
+    # After the release, not before: release skips packages already marked
+    # cancelled (their stock came back when they were cancelled on their own).
+    _cancel_live_packages(order, now=now)
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):
@@ -289,7 +293,7 @@ def _finalise_cancellation(
 
     body = f"Order #{order.order_number} has been cancelled."
     if refund is not None:
-        body += f" A refund of GHS {refund.amount:,.2f} is being processed."
+        body += f" A refund of {cedis(refund.amount)} is being processed."
     _notify(
         db,
         order.user_id,
@@ -307,7 +311,11 @@ def _finalise_cancellation(
     vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
     if refund is not None:
         vendor_body += " ODOS is refunding the customer — nothing is owed by you."
-    for vendor_id in _order_vendor_ids(db, order):
+    # Unpaid orders never reached a vendor, so they hear nothing about them
+    # (BIZ-002: vendors were told "Paid order cancelled" about orders they
+    # could not see).
+    vendors_to_tell = _order_vendor_ids(db, order) if st.refund_is_owed(order) else []
+    for vendor_id in vendors_to_tell:
         _notify(
             db,
             vendor_id,
@@ -322,40 +330,62 @@ def _finalise_cancellation(
     return order
 
 
-def _restore_inventory(db: Session, order: Order) -> None:
-    """Put stock back for an order that will never ship.
+def _cancel_live_packages(order: Order, *, now: datetime) -> None:
+    """Close every package that is still open, then re-derive the order.
 
-    Only for orders that have not left the vendor: once a parcel is out for
-    delivery the goods are not on a shelf, and adding them back would oversell.
+    Vendor screens read the package, not the order. A whole-order cancel used
+    to stop at the order row, so the vendor's list, detail and dashboard kept
+    saying "confirmed" for an order that was cancelled and refunded (INT-003).
+    Delivered packages are left alone -- a delivered bag is a return, not a
+    cancellation -- though whole-order cancellation is refused after dispatch
+    anyway.
     """
-    if st.vendor_stage(order) in st.AFTER_DISPATCH:
+    from app.services.order_package_service import recompute_order_rollup
+
+    packages = list(getattr(order, "packages", None) or [])
+    if not packages:
         return
-    for item in order.items:
-        if not item.product_id:
+    for package in packages:
+        stage = (package.vendor_status or "").strip().lower()
+        if stage in {"cancelled", "delivered"}:
             continue
-        product = db.get(Product, item.product_id)
-        if product is None:
-            continue
-        # Through the ledger, not a bare assignment: the vendor's stock history
-        # has to explain the jump, and this re-publishes anything the catalogue
-        # auto-hid when it sold out.
-        record_stock_change(
-            db,
-            product,
-            new_stock=int(product.stock or 0) + int(item.quantity or 0),
-            reason="return_restock",
-            reference_type="order",
-            reference_id=str(order.id),
-            note=f"Order #{order.order_number} cancelled",
-        )
+        package.vendor_status = "cancelled"
+        package.cancelled_at = package.cancelled_at or now
+        package.cancellation_reason = package.cancellation_reason or order.cancellation_reason
+    recompute_order_rollup(order)
+    # The roll-up derives status from packages; a cancelled order stays
+    # cancelled whatever a delivered straggler says.
+    order.status = st.ORDER_CANCELLED
+    order.cancelled_at = order.cancelled_at or now
 
 
-def _open_refund(db: Session, order: Order, *, initiated_by: User, vendor_user_id=None) -> OrderRefund:
+def _restore_inventory(db: Session, order: Order) -> None:
+    """Give back exactly the stock this order holds, once (D1).
+
+    It used to add every line's quantity back whatever had been taken, so
+    cancelling an *unpaid* order -- which had taken nothing -- created stock
+    (BIZ-001). `release_order_inventory` knows what the order holds and
+    refuses to give it back twice; goods already dispatched come back through
+    a return instead.
+    """
+    from app.services.order_reservation_service import release_order_inventory
+
+    release_order_inventory(db, order, note=f"Order #{order.order_number} cancelled")
+
+
+def _open_refund(
+    db: Session,
+    order: Order,
+    *,
+    initiated_by: User,
+    vendor_user_id=None,
+    include_delivery: bool = True,
+) -> OrderRefund:
     existing = open_refund_for(db, order, vendor_user_id)
     if existing is not None:
         return existing
 
-    quote = quote_refund(db, order, vendor_user_id=vendor_user_id)
+    quote = quote_refund(db, order, vendor_user_id=vendor_user_id, include_delivery=include_delivery)
     refund = OrderRefund(
         id=uuid.uuid4(),
         reference=refund_reference(),
@@ -433,6 +463,11 @@ def mark_refund_paid(
             actor_role="admin",
             note=f"{refund.reference} · {provider_reference}",
         )
+    # The treasury side of the refund (D26, BIZ-045): cash out and the
+    # release of what was reserved for the vendor. Never booked before.
+    from app.controllers.finance_controller import record_order_refund_adjustments
+
+    record_order_refund_adjustments(db, refund)
     db.commit()
     db.refresh(refund)
 
@@ -443,7 +478,7 @@ def mark_refund_paid(
             order=order,
             kind="order_refund_successful",
             title="Refund sent",
-            body=f"Your refund of GHS {refund.amount:,.2f} for #{order.order_number} has been paid out.",
+            body=f"Your refund of {cedis(refund.amount)} for #{order.order_number} has been paid out.",
             accent="success",
         )
         db.commit()
@@ -517,6 +552,10 @@ def settle_refund_to_wallet(
             actor_role=actor_role,
             note=f"{refund.reference} · paid into ODOS wallet",
         )
+    # The treasury side of the refund (D26, BIZ-045).
+    from app.controllers.finance_controller import record_order_refund_adjustments
+
+    record_order_refund_adjustments(db, refund)
     db.commit()
     db.refresh(refund)
     return refund
@@ -681,7 +720,12 @@ def settle_cancelled_package(
 
     # Only before dispatch. Once a parcel is in a van the goods are not on a
     # shelf, and adding them back would oversell.
-    if (previous_stage or "").strip().lower() not in st.AFTER_DISPATCH:
+    from app.services.order_reservation_service import order_holds_inventory
+
+    # And only if the order holds stock at all: an unpaid legacy order took
+    # none, so there is nothing to give back (BIZ-001). Lines restocked here are
+    # skipped by a later whole-order release (see release_order_inventory).
+    if (previous_stage or "").strip().lower() not in st.AFTER_DISPATCH and order_holds_inventory(order):
         for item in order.items:
             if vendor_user_id is not None and item.vendor_user_id != vendor_user_id:
                 continue
@@ -701,7 +745,16 @@ def settle_cancelled_package(
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):
-        refund = _open_refund(db, order, initiated_by=initiated_by, vendor_user_id=vendor_user_id)
+        # D12: before dispatch the shopper gets the package's delivery fee back
+        # too; once it has left with a courier that trip was made and is kept.
+        dispatched = (previous_stage or "").strip().lower() in st.AFTER_DISPATCH
+        refund = _open_refund(
+            db,
+            order,
+            initiated_by=initiated_by,
+            vendor_user_id=vendor_user_id,
+            include_delivery=not dispatched,
+        )
         order.refund_status = st.REFUND_PENDING
 
     # The parent order only closes when nothing is left to fulfil.
@@ -789,10 +842,20 @@ def cancel_vendor_package(
         order.user_id,
         order=order,
         kind="order_item_cancelled",
-        title="Part of your order was cancelled",
+        # When that seller's package was the whole order, say so; "part of
+        # your order" read wrong on a single-seller order (A5-R8, UX-034).
+        title=(
+            "Your order was cancelled"
+            if order.status == st.ORDER_CANCELLED
+            else "Part of your order was cancelled"
+        ),
         body=(
-            f"One seller on order #{order.order_number} cannot fulfil their items."
-            + (f" A refund of GHS {refund.amount:,.2f} is being processed." if refund else "")
+            (
+                f"The seller on order #{order.order_number} cannot fulfil it."
+                if order.status == st.ORDER_CANCELLED
+                else f"One seller on order #{order.order_number} cannot fulfil their items."
+            )
+            + (f" A refund of {cedis(refund.amount)} is being processed." if refund else "")
         ),
         accent="warning",
     )

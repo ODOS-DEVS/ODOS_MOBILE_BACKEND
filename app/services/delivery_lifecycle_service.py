@@ -759,7 +759,23 @@ def auto_release_package(db: Session, order_id, package_id) -> tuple[Order | Non
     return order, changed_wallet_vendor_ids
 
 
-def admin_override_deliver(db: Session, admin_user: User, order_id: str, *, reason: str) -> tuple[Order, set[uuid.UUID]]:
+def admin_override_deliver(
+    db: Session,
+    admin_user: User,
+    order_id: str,
+    *,
+    reason: str,
+    allow_undispatched: bool = False,
+) -> tuple[Order, set[uuid.UUID]]:
+    """Mark an order delivered for the shopper, as ODOS support.
+
+    D17: the ordinary admin status change obeys the fulfilment ladder, so it
+    may only complete an order that has left the shop. Marking an
+    undispatched order delivered skips the vendor entirely and starts
+    settlement for goods nobody shipped. That takes the explicit force-deliver
+    endpoint (`allow_undispatched=True`), which is permission-gated, needs a
+    reason and is audited.
+    """
     if not reason or not reason.strip():
         raise _err("ADMIN_REASON_REQUIRED", "An override reason is required to force-complete a delivery.")
 
@@ -770,6 +786,16 @@ def admin_override_deliver(db: Session, admin_user: User, order_id: str, *, reas
         raise _err("ORDER_NOT_READY_FOR_DISPATCH", "Only paid orders can be marked delivered.")
     if order.delivery_status == DELIVERED:
         return order, set()
+    if not allow_undispatched:
+        live = [p for p in (order.packages or []) if (p.vendor_status or "") != "cancelled"]
+        undispatched = [p for p in live if (p.vendor_status or "") not in ("out_for_delivery", "delivered")]
+        if (live and undispatched) or (not live and (order.vendor_status or "") not in ("out_for_delivery", "delivered")):
+            raise _err(
+                "ORDER_NOT_DISPATCHED",
+                "This order hasn't been dispatched, so it can't be marked delivered. "
+                "If it really reached the customer, use Force deliver with a reason.",
+                status.HTTP_409_CONFLICT,
+            )
 
     changed_wallet_vendor_ids = _complete_delivery(
         db,

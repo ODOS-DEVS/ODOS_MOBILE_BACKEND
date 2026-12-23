@@ -223,6 +223,33 @@ def require_admin_feature(feature: str):
     return dependency
 
 
+def require_signed_in_admin(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    """Any administrator, whatever their roles grant.
+
+    For endpoints that describe the caller to themselves and disclose nothing
+    about anyone else. There is exactly one today -- `/admin/me/permissions` --
+    and it should stay that way: anything that reads or changes a record belongs
+    behind `require_permission`.
+
+    It was guarded on `dashboard.view` before, with the stated intent that "every
+    administrator needs to know their own access". All eighteen built-in roles
+    carry that permission, so the two agreed in practice -- but a custom role
+    need not, and the role editor does not require it. An administrator on such
+    a role got 403 here, and the dashboard treats that as "permissions unknown"
+    and falls back to the legacy band: reproduced with a role holding only the
+    seven `admins.*` permissions, which rendered the ANALYST menu. The account
+    could not open the Administrators page its role exists for -- the route
+    redirected to the dashboard -- while Settings, which it cannot use, was
+    offered in the sidebar.
+
+    Needing a permission to find out which permissions you have is a circularity
+    worth not having at all.
+    """
+    return require_admin(current_user)
+
+
 def require_permission(*codes: str):
     """Action-level guard: the real security boundary for anything that writes.
 

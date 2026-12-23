@@ -73,7 +73,7 @@ async def initiate_payment(
     payment_request = PaymentInitiationRequest(
         order_id=order_id,
         user_id=str(current_user.id),
-        amount_subunit=int(order.total_amount * 100),
+        amount_subunit=int(round(float(order.total_amount) * 100)),
         currency="GHS",
         phone_number=phone_number,
         email=current_user.email,

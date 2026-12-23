@@ -642,6 +642,7 @@ from app.controllers.admin.people import (  # noqa: E402,F401  (re-exported)
     update_admin_user_permission,
     update_admin_user_status,
     update_admin_vendor_status,
+    cancel_suspended_vendor_open_orders,
 )
 from app.controllers.admin.products import (  # noqa: E402,F401  (re-exported)
     _generate_product_id,

@@ -16,7 +16,7 @@ router = APIRouter(prefix="/home-feed", tags=["home-feed"])
 
 
 @router.get("/")
-async def get_home_feed_endpoint(
+def get_home_feed_endpoint(
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
     full_products: bool = Query(default=False, description="Include full product details"),
@@ -32,16 +32,16 @@ async def get_home_feed_endpoint(
     - category_spotlight: Popular category this week
     """
     if full_products:
-        return await get_home_feed_full(
+        return get_home_feed_full(
             db,
             current_user,
             limit_per_section=limit_per_section,
         )
-    return await get_home_feed_structure(db, current_user)
+    return get_home_feed_structure(db, current_user)
 
 
 @router.get("/section/{section_key}")
-async def get_feed_section_endpoint(
+def get_feed_section_endpoint(
     section_key: str,
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
@@ -57,4 +57,4 @@ async def get_feed_section_endpoint(
     - wishlist
     - category_spotlight
     """
-    return await get_feed_section(db, current_user, section_key, limit=limit, offset=offset)
+    return get_feed_section(db, current_user, section_key, limit=limit, offset=offset)

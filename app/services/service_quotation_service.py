@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.service import Booking, Service, ServiceQuotation
+from app.models.service import Booking, Service, ServiceQuotation, ServiceQuotationOffer
 from app.services.finance_math import round_money
 from app.services.service_booking_service import _generate_booking_number
 
@@ -53,13 +53,22 @@ def request_quotation(
     preferred_date=None,
     location_mode: str | None = None,
     location_city: str | None = None,
+    budget_amount: float | None = None,
+    package_id=None,
 ) -> ServiceQuotation:
-    """A customer asks what a described job would cost."""
+    """A customer asks what a described job would cost.
+
+    Allowed on any active listing, not only the quote-first ones. Asking a
+    question is not the same act as booking: `booking_type` decides how the
+    work is *bought*, and letting it also decide whether a customer may
+    enquire is what sent every shopper on a bookable service into the bare
+    chat, where nothing was tracked, nothing reached the provider's enquiry
+    queue, and no price could be proposed. "Ask before you book" is a
+    pre-sales question and every listing should be able to receive one.
+    """
 
     if service.status != "active":
         raise QuotationError("This service is not currently available.")
-    if service.booking_type not in ("quote", "consultation"):
-        raise QuotationError("This service is booked directly, not by quotation.")
     if not brief or not brief.strip():
         raise QuotationError("Describe what you need so the provider can price it.")
 
@@ -88,11 +97,30 @@ def request_quotation(
         preferred_date=preferred_date,
         location_mode=location_mode,
         location_city=location_city,
+        budget_amount=budget_amount,
+        package_id=package_id,
         currency=service.currency,
     )
     db.add(quotation)
     db.flush()
     return quotation
+
+
+def _quote_amount(amount) -> float:
+    """A quote in cedis and pesewas: above 0, at most two decimal places (D24).
+
+    A GHS 0 quote made a booking nobody could pay (BIZ-033); 0.001 passed the
+    > 0 check and was then stored as 0.00 (BIZ-043). Never rounded here.
+    """
+    from app.schemas.money import parse_price
+
+    try:
+        parsed = parse_price(amount)
+    except ValueError as exc:
+        raise QuotationError(f"Check the amount: {exc}") from exc
+    if parsed is None or parsed <= 0:
+        raise QuotationError("Enter the amount you are quoting, above GH₵0.")
+    return parsed
 
 
 def send_quotation(
@@ -103,24 +131,122 @@ def send_quotation(
     message: str | None = None,
     estimated_duration_minutes: int | None = None,
     validity_days: int | None = None,
+    user_id=None,
     now: datetime | None = None,
 ) -> ServiceQuotation:
-    """The provider answers with a price."""
+    """The provider answers with a price.
+
+    `user_id` is who sent it, recorded on the offer. Optional because the
+    quotation itself has no store relationship to read it from, and because
+    the history stays readable from `actor_role` alone when it is absent.
+    """
 
     if quotation.status not in ("requested", "sent"):
         raise QuotationError("This request can no longer be quoted.")
-    if amount is None or amount < 0:
-        raise QuotationError("Enter the amount you are quoting.")
+    amount = _quote_amount(amount)
 
     moment = now or datetime.now(UTC)
     days = validity_days or DEFAULT_QUOTE_VALIDITY_DAYS
 
-    quotation.quoted_amount = round_money(amount)
-    quotation.provider_message = message
-    quotation.estimated_duration_minutes = estimated_duration_minutes
+    place_offer(
+        quotation,
+        actor_role="provider",
+        user_id=user_id,
+        amount=amount,
+        message=message,
+        estimated_duration_minutes=estimated_duration_minutes,
+        now=moment,
+    )
     quotation.expires_at = moment + timedelta(days=days)
     quotation.status = "sent"
     return quotation
+
+
+def place_offer(
+    quotation: ServiceQuotation,
+    *,
+    actor_role: str,
+    user_id,
+    amount: float,
+    message: str | None = None,
+    estimated_duration_minutes: int | None = None,
+    now: datetime | None = None,
+) -> ServiceQuotationOffer:
+    """Put a number on the table, from either side.
+
+    The customer counters as freely as the provider quotes. Anything less is
+    not how work is bought here -- a provider who says "GH₵1,400, two coats,
+    I supply the paint" expects "I'll buy the paint myself" back, and a system
+    that only allows take-it-or-leave-it turns that into a dead request.
+
+    Any live offer is superseded rather than deleted: the movement between
+    numbers is what makes the final one feel settled instead of imposed. The
+    partial unique index guarantees there is only ever one to supersede, so
+    "accept" can never be ambiguous about which price it meant.
+
+    `quoted_amount` on the quotation mirrors whichever offer is live, which is
+    what keeps every existing reader -- the accept path, the booking it
+    creates, the provider's list -- working without knowing offers exist.
+    """
+
+    if actor_role not in ("customer", "provider"):
+        raise QuotationError("An offer comes from the customer or the provider.")
+    amount = _quote_amount(amount)
+
+    moment = now or datetime.now(UTC)
+
+    if quotation.status in ("accepted", "declined", "withdrawn", "expired"):
+        raise QuotationError("This request is closed.")
+
+    for existing in quotation.offers:
+        if existing.status == "pending":
+            existing.status = "superseded"
+            existing.responded_at = moment
+
+    offer = ServiceQuotationOffer(
+        quotation_id=quotation.id,
+        created_by_user_id=user_id,
+        actor_role=actor_role,
+        amount=round_money(amount),
+        currency=quotation.currency or "GHS",
+        message=(message or "").strip() or None,
+        estimated_duration_minutes=estimated_duration_minutes,
+        status="pending",
+    )
+    # Appending to the cascading relationship is what persists this; an
+    # explicit `session.add` would be redundant and would make the function
+    # need a session it has no other use for.
+    quotation.offers.append(offer)
+
+    quotation.quoted_amount = offer.amount
+    if estimated_duration_minutes is not None:
+        quotation.estimated_duration_minutes = estimated_duration_minutes
+    # Only the provider's words belong in `provider_message`; a customer's
+    # counter would otherwise appear on the listing as the provider's terms.
+    if actor_role == "provider":
+        quotation.provider_message = offer.message
+
+    # A counter reopens a request the other side had let go quiet.
+    if quotation.status == "requested" and actor_role == "provider":
+        quotation.status = "sent"
+
+    return offer
+
+
+def live_offer(quotation: ServiceQuotation) -> ServiceQuotationOffer | None:
+    """The one offer that can still be accepted, if any."""
+    return next((o for o in quotation.offers if o.status == "pending"), None)
+
+
+def can_accept(quotation: ServiceQuotation, *, actor_role: str) -> bool:
+    """Whether this side may accept what is on the table.
+
+    You cannot accept your own offer. Allowing it would turn "I'll do it for
+    GH₵1,150" into a binding sale the other party never agreed to, which is
+    not a negotiation, it is a charge.
+    """
+    offer = live_offer(quotation)
+    return offer is not None and offer.actor_role != actor_role
 
 
 def _assert_acceptable(quotation: ServiceQuotation, now: datetime) -> None:
@@ -154,7 +280,18 @@ def accept_quotation(
     not depend on how the job was priced.
     """
 
+    from app.services.service_booking_service import (
+        BookingError,
+        assert_unpaid_hold_cap,
+        payment_deadline_from,
+        validate_booking_start,
+    )
+
     moment = now or datetime.now(UTC)
+    # Row-lock the quotation so parallel accepts serialise: the first makes
+    # the booking, the rest find it accepted. Five parallel accepts made five
+    # bookings for one quote (BIZ-032).
+    db.refresh(quotation, with_for_update=True)
     _assert_acceptable(quotation, moment)
 
     service = db.get(Service, quotation.service_id)
@@ -162,20 +299,59 @@ def accept_quotation(
         raise QuotationError("This service is no longer available.")
 
     total = round_money(quotation.quoted_amount or 0.0)
+    if total <= 0:
+        raise QuotationError("This quotation has no price to pay. Ask the provider to quote again.")
     commission_rate = float(settings.vendor_commission_rate)
     commission_amount = round_money(total * commission_rate)
 
-    duration = quotation.estimated_duration_minutes
-    scheduled_end = (
-        start_at + timedelta(minutes=duration) if start_at and duration else None
-    )
+    # The same checks a catalogue booking passes (D15): a real, future,
+    # bookable time and the unpaid-hold cap. Accepting used to take any
+    # start_at, three days in the past included, which let the provider mark
+    # the work complete at once (BIZ-011, BIZ-031). It also never set a
+    # payment deadline, so the hold never lapsed (BIZ-012).
+    # A booking needs a real time (D24, BIZ-042). A quote sent without a
+    # duration made the start optional, so the booking had none and the
+    # provider could complete it at once. The start is always required; the
+    # duration falls back to the service's.
+    if start_at is None:
+        raise QuotationError("Choose a date and time for the work.")
+    duration = int(quotation.estimated_duration_minutes or service.duration_minutes or 0)
+    try:
+        scheduled_end = validate_booking_start(
+            db, service, start_at=start_at, duration_minutes=duration, now=moment
+        )
+        assert_unpaid_hold_cap(
+            db,
+            customer_user_id=quotation.customer_user_id,
+            provider_user_id=service.vendor_user_id,
+            now=moment,
+        )
+    except BookingError as exc:
+        raise QuotationError(str(exc)) from exc
+    if scheduled_end is None and start_at and duration:
+        scheduled_end = start_at + timedelta(minutes=duration)
+    # The customer accepting is at checkout; a provider accepting a counter
+    # is the moment the customer is not watching.
+    accepted_offer = live_offer(quotation)
+    customer_present = accepted_offer is None or accepted_offer.actor_role != "customer"
 
     booking = Booking(
         booking_number=_generate_booking_number(db),
         service_id=service.id,
+        # The terms this booking is sold under, fixed now (D25, BIZ-046).
+        cancellation_free_hours=service.cancellation_free_hours,
+        cancellation_fee_percent=service.cancellation_fee_percent,
         store_id=service.store_id,
         provider_user_id=service.vendor_user_id,
         customer_user_id=quotation.customer_user_id,
+        # The tier the customer started the enquiry from, carried onto the
+        # booking. Without it a booking raised from a quote showed no package
+        # at all -- the provider had priced "like your Basic, but bigger" and
+        # the booking said only an amount.
+        #
+        # It does not set the price: `total` comes from `quoted_amount`, which
+        # is the whole point of quoting.
+        package_id=quotation.package_id,
         # Accepted quotes always need paying: the money is then held in
         # escrow like any other booking.
         status="pending_payment",
@@ -201,18 +377,33 @@ def accept_quotation(
             "commission_rate": commission_rate,
             "commission_amount": commission_amount,
         },
+        payment_deadline_at=payment_deadline_from(moment, customer_present=customer_present),
     )
     db.add(booking)
     db.flush()
 
+    # Close the thread with the accept. Leaving the offer `pending` would
+    # keep an acceptable price on a quotation that has already become a
+    # booking, and the partial unique index would then refuse the next
+    # counter on a request nobody can counter anyway.
+    accepted = live_offer(quotation)
+    if accepted is not None:
+        accepted.status = "accepted"
+        accepted.responded_at = datetime.now(UTC)
+
     quotation.status = "accepted"
     quotation.booking_id = booking.id
+    db.flush()
     return booking
 
 
 def decline_quotation(quotation: ServiceQuotation, *, by_provider: bool = False) -> None:
     if quotation.status in ("accepted", "declined", "withdrawn"):
         raise QuotationError("This quotation is already closed.")
+    offer = live_offer(quotation)
+    if offer is not None:
+        offer.status = "rejected"
+        offer.responded_at = datetime.now(UTC)
     quotation.status = "withdrawn" if by_provider else "declined"
 
 
