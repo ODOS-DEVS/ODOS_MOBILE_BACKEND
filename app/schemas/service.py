@@ -657,6 +657,10 @@ class ProviderServicesState(BaseModel):
     #: unverified | pending | changes_requested | verified.
     #: The gate, stated rather than inferred. Drafting is always allowed.
     can_submit_listings: bool = False
+    #: True when this shop is an approved, verified product vendor: completing
+    #: the provider profile activates services at once, with no second
+    #: review (decision D7, INT-008). Listings are still moderated.
+    profile_only: bool = False
     #: Why an application was turned down, so a refusal is actionable.
     rejection_reason: str | None = None
     #: What a reviewer still needs. Separate from `rejection_reason` so a

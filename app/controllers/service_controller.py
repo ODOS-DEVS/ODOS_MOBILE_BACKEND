@@ -632,6 +632,26 @@ def _owned_service(db: Session, service_id: str, user: User) -> Service:
     return service
 
 
+def _vetted_product_shop(store: Store | None, owner: User | None = None) -> bool:
+    """An approved, verified product vendor (decision D7).
+
+    Their identity, business documents and shop were already checked at intake
+    and verification, so offering services needs a profile, not a second
+    approval. A services-only applicant has had no such check and keeps the
+    full review.
+    """
+    from app.models.user import VendorStatus
+    from app.services.store_verification_service import is_verified
+
+    if store is None or "products" not in (store.offerings or ["products"]):
+        return False
+    if not is_verified(store):
+        return False
+    if owner is not None and getattr(owner, "vendor_status", None) != VendorStatus.APPROVED:
+        return False
+    return True
+
+
 def _provider_state(store: Store | None) -> dict:
     """One answer to "where does this vendor stand", used by every caller.
 
@@ -673,6 +693,7 @@ def _provider_state(store: Store | None) -> dict:
         # The gate. Drafting is always allowed; putting a listing in front of
         # the public is not, until a person has checked who this is.
         "can_submit_listings": verification == "verified",
+        "profile_only": _vetted_product_shop(store),
         "rejection_reason": store.provider_rejection_reason,
         # What a reviewer asked for, when the application is open but waiting
         # on the vendor. Kept apart from a refusal so the services page can
@@ -780,6 +801,11 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
             f"{len(missing)} of the {len(requested)} chosen are not service categories ODOS has."
         )
 
+    # A reviewer who has already looked at this shop's services (refused it,
+    # or asked for changes) stays in the loop: the D7 fast track is for the
+    # first application only.
+    never_reviewed = store.provider_reviewed_at is None
+
     store.provider_headline = payload.headline
     store.provider_bio = payload.bio
     store.provider_years_experience = payload.years_experience
@@ -795,7 +821,14 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
     # it. Leaving it would show the vendor a demand they have already met.
     store.provider_changes_requested = None
     if (store.provider_verification or "unverified") != "verified":
-        store.provider_verification = "pending"
+        if never_reviewed and _vetted_product_shop(store, current_user):
+            # D7 / INT-008: a vetted product vendor is not asked to be
+            # approved twice. The profile activates services; each listing
+            # still goes through moderation before it is public.
+            store.provider_verification = "verified"
+            store.provider_reviewed_at = datetime.now(UTC)
+        else:
+            store.provider_verification = "pending"
 
     db.commit()
     db.refresh(store)
