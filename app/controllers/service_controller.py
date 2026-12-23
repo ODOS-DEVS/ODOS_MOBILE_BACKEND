@@ -916,6 +916,15 @@ def _service_review_fingerprint(service: Service) -> tuple:
     return tuple(getattr(service, field, None) for field in SERVICE_REVIEW_FIELDS)
 
 
+def _offer_text(obj) -> tuple:
+    """The shopper-facing words on a package or add-on (D18)."""
+    return (
+        getattr(obj, "title", None),
+        getattr(obj, "description", None),
+        tuple(getattr(obj, "inclusions", None) or ()),
+    )
+
+
 def _return_to_review(service: Service) -> None:
     """An approved listing whose reviewed content changed goes back to review (BIZ-016).
 
@@ -956,6 +965,16 @@ def set_service_status(
         raise _bad_request("You cannot set that status.")
 
     service = _owned_service(db, service_id, current_user)
+
+    # Re-review means not live (D18, BIZ-016). A listing waiting on review
+    # could be paused and then "un-paused", and un-pausing goes straight to
+    # active, publishing the unreviewed edit. It is already offline while it
+    # waits, so pausing it adds nothing; refused.
+    if service.status == "pending_review" and new_status == "paused":
+        raise _bad_request(
+            "This listing is waiting for review, so it's already hidden from customers. "
+            "It goes live once ODOS approves it."
+        )
 
     # The provider gate. Drafting and editing are always open -- a vendor
     # waiting on review should be building, not blocked -- but asking for a
@@ -1052,6 +1071,9 @@ def create_service_package(
         sort_order=payload.sort_order,
     )
     db.add(package)
+    # Package and add-on text is shopper-facing and reviewed like the listing's
+    # own (D18). Packages carried "WhatsApp 024... pay cash" onto a live page.
+    _return_to_review(service)
     db.commit()
     db.refresh(package)
     return package
@@ -1065,6 +1087,7 @@ def update_service_package(
     if package is None:
         raise _not_found("Package not found.")
 
+    text_before = _offer_text(package)
     package.title = payload.title.strip()
     package.description = (payload.description or "").strip() or None
     package.price = payload.price
@@ -1073,6 +1096,8 @@ def update_service_package(
     package.min_quantity = payload.min_quantity
     package.is_active = payload.is_active
     package.sort_order = payload.sort_order
+    if _offer_text(package) != text_before:
+        _return_to_review(service)
     db.commit()
     db.refresh(package)
     return package
@@ -1126,6 +1151,7 @@ def create_service_addon(db: Session, service_id: str, payload, user: User) -> S
         sort_order=payload.sort_order,
     )
     db.add(addon)
+    _return_to_review(service)  # shopper-facing text, reviewed (D18)
     db.commit()
     db.refresh(addon)
     return addon
@@ -1139,6 +1165,7 @@ def update_service_addon(
     if addon is None:
         raise _not_found("Extra not found.")
 
+    text_before = _offer_text(addon)
     addon.title = payload.title.strip()
     addon.description = (payload.description or "").strip() or None
     addon.price = payload.price
@@ -1146,6 +1173,8 @@ def update_service_addon(
     addon.max_quantity = payload.max_quantity
     addon.is_active = payload.is_active
     addon.sort_order = addon.sort_order if payload.sort_order is None else payload.sort_order
+    if _offer_text(addon) != text_before:
+        _return_to_review(service)
     db.commit()
     db.refresh(addon)
     return addon

@@ -109,3 +109,50 @@ def test_a_draft_stays_a_draft_when_edited():
     db, service = _listing("draft")
     sc.update_provider_service(db, service.id, _Write(title="Deep cleaning"), None)
     assert service.status == "draft"
+
+
+# --- D18: re-review means not live (BIZ-016 bypasses) ---------------------------
+
+def test_a_listing_waiting_for_review_cannot_be_paused_into_going_live():
+    db, service = _listing("pending_review")
+    with pytest.raises(HTTPException):
+        sc.set_service_status(db, service.id, "paused", None)
+    assert service.status == "pending_review"
+
+
+class _ChildDb(_FakeDb):
+    def add(self, _obj):
+        pass
+
+
+@pytest.mark.parametrize("status", ["active", "paused"])
+def test_new_package_or_addon_text_goes_back_to_review(status):
+    from app.schemas.service import ServiceAddonWrite, ServicePackageWrite
+
+    db, service = _listing(status)
+    db.__class__ = _ChildDb
+    service.packages, service.addons = [], []
+    sc.create_service_package(db, service.id, ServicePackageWrite(title="R2 pkg - WhatsApp 0244000000", price=1), None)
+    assert service.status == "pending_review"
+
+    db, service = _listing(status)
+    db.__class__ = _ChildDb
+    service.packages, service.addons = [], []
+    sc.create_service_addon(db, service.id, ServiceAddonWrite(title="pay me direct 0244000000", price=1), None)
+    assert service.status == "pending_review"
+
+
+def test_a_price_only_package_edit_keeps_the_listing_live():
+    from app.models.service import ServicePackage
+    from app.schemas.service import ServicePackageWrite
+
+    db, service = _listing("active")
+    package = ServicePackage(id="pkg1", service_id=service.id, slug="basic", title="Basic", description=None,
+                             price=100, inclusions=[], min_quantity=1, is_active=True, sort_order=0)
+    service.packages = [package]
+    sc.update_service_package(db, service.id, "pkg1",
+                              ServicePackageWrite(title="Basic", price=120), None)
+    assert service.status == "active"
+    sc.update_service_package(db, service.id, "pkg1",
+                              ServicePackageWrite(title="Basic - call 0244000000", price=120), None)
+    assert service.status == "pending_review"
