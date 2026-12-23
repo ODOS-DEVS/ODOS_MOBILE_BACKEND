@@ -861,6 +861,41 @@ def create_provider_service(db: Session, payload, current_user: User) -> Service
     return service
 
 
+#: What a moderator reviews on a listing: the words a shopper reads and where
+#: it is filed. Price, duration, scheduling and coverage are the provider's
+#: commercial choices and, as with products (`_review_fingerprint`), changing
+#: them does not cost the listing its approval.
+SERVICE_REVIEW_FIELDS = (
+    "title",
+    "summary",
+    "description",
+    "category_id",
+    "subcategory_id",
+    "requirements_note",
+    "cancellation_policy",
+)
+
+#: Statuses a listing reaches only through an approval.
+_APPROVED_SERVICE_STATUSES = frozenset({"active", "paused"})
+
+
+def _service_review_fingerprint(service: Service) -> tuple:
+    return tuple(getattr(service, field, None) for field in SERVICE_REVIEW_FIELDS)
+
+
+def _return_to_review(service: Service) -> None:
+    """An approved listing whose reviewed content changed goes back to review (BIZ-016).
+
+    Editing a live listing used to publish the edit immediately, and pausing,
+    editing and un-pausing skipped review altogether -- a listing approved as
+    "House cleaning" could become "WhatsApp 024... to pay cash" with nobody
+    looking. Same rule as products: content changes need a moderator; the
+    listing is offline until one has looked.
+    """
+    if service.status in _APPROVED_SERVICE_STATUSES:
+        service.status = "pending_review"
+
+
 def update_provider_service(
     db: Session, service_id: str, payload, current_user: User
 ) -> Service:
@@ -868,8 +903,11 @@ def update_provider_service(
     changes = payload.model_dump(exclude_unset=True)
     if "category_id" in changes:
         _require_known_category(db, changes["category_id"])
+    reviewed_before = _service_review_fingerprint(service)
     for field, value in changes.items():
         setattr(service, field, value)
+    if _service_review_fingerprint(service) != reviewed_before:
+        _return_to_review(service)
     db.commit()
     db.refresh(service)
     return service
@@ -905,7 +943,9 @@ def set_service_status(
             )
 
     # Paused listings go straight back to active: they were approved once and
-    # pausing is a provider's own business, not a re-review trigger.
+    # pausing is a provider's own business, not a re-review trigger. Safe now
+    # that an edit to reviewed content moves a paused listing to
+    # pending_review (BIZ-016) -- "paused" here means paused *as approved*.
     if new_status == "pending_review" and service.status == "paused":
         new_status = "active"
 
@@ -1138,6 +1178,8 @@ async def add_service_images(
         raise _bad_request("No photo was received.")
 
     start = max((image.sort_order for image in service.images or []), default=-1) + 1
+    # New photos are reviewed content, like a product's imagery (BIZ-016).
+    _return_to_review(service)
     created: list[ServiceImage] = []
     for offset, url in enumerate(urls):
         image = ServiceImage(

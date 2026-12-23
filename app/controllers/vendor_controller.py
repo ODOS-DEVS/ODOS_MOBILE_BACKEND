@@ -1190,6 +1190,25 @@ def list_vendor_products(
     ]
 
 
+def _require_product_offering(store) -> None:
+    """Only a shop approved to sell products may list one (BIZ-015, decision D5).
+
+    A provider approved after a *services* review could create products, which
+    made them an unreviewed product seller. `offerings` is what the approval
+    granted; a store from before offerings existed (NULL) sold products, so it
+    still may -- matching how the store read treats it.
+    """
+    offerings = store.offerings if store.offerings is not None else ["products"]
+    if "products" not in offerings:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Your shop is approved for services only. Contact ODOS support to be "
+                "reviewed for selling products."
+            ),
+        )
+
+
 async def create_vendor_product(
     db: Session,
     user: User,
@@ -1203,6 +1222,7 @@ async def create_vendor_product(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This vendor account does not have a managed store yet.",
         )
+    _require_product_offering(store)
 
     image_urls = await save_image_uploads(images, folder="products")
     primary_image_url = image_urls[0] if image_urls else payload.image_url
