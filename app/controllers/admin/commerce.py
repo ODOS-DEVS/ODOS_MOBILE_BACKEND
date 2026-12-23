@@ -281,6 +281,10 @@ def moderate_admin_review(
     db.flush()
     recompute_product_review_metrics(db, review.product_id)
     db.commit()
+    # Hiding or restoring a review changes the public rating (INT-007).
+    from app.controllers.review_controller import invalidate_product_after_review
+
+    invalidate_product_after_review(review.product_id)
 
     refreshed_review = _get_admin_review(db, str(review.id))
     products, store_name_map = _resolve_review_context(db, [refreshed_review])
