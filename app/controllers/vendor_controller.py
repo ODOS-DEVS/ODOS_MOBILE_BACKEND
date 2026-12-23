@@ -398,6 +398,7 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         market_slug=store.market_slug,
         location=store.address,
         phone=store.phone,
+        contact_public=bool(store.contact_public),
         latitude=store.latitude,
         longitude=store.longitude,
         instagram_url=store.instagram_url,
@@ -2640,6 +2641,7 @@ async def update_vendor_store(
     vacation_message: str | None = None,
     business_hours: dict | None = None,
     business_hours_provided: bool = False,
+    contact_public: bool | None = None,
 ) -> VendorStoreRead:
     require_vendor_access(user)
     store = get_vendor_store(db, user)
@@ -2659,6 +2661,8 @@ async def update_vendor_store(
     store.market_slug = market.slug if market else None
     store.address = location.strip() if location else None
     store.phone = phone.strip() if phone else None
+    if contact_public is not None:
+        store.contact_public = contact_public
     store.latitude = latitude
     store.longitude = longitude
     store.instagram_url = instagram_url.strip() if instagram_url else None
@@ -2946,10 +2950,13 @@ def approve_vendor_application(
             facebook_url=application.store_facebook_url,
             tiktok_url=application.store_tiktok_url,
             twitter_url=application.store_twitter_url,
-            whatsapp_url=application.store_whatsapp_url or application.whatsapp_number,
+            # Only the business links the applicant chose to publish. Their
+            # login email and personal phone/WhatsApp used to be copied here
+            # and went straight onto the public storefront (UX-023, D10). The
+            # vendor adds public contact details in store settings; chat is
+            # the default contact channel.
+            whatsapp_url=application.store_whatsapp_url,
             website_url=application.store_website_url,
-            phone=application.phone_number,
-            email=applicant.email,
             city=application.city,
             region=application.region,
             description=_store_description_from(application),
@@ -2998,10 +3005,10 @@ def approve_vendor_application(
         store.facebook_url = application.store_facebook_url
         store.tiktok_url = application.store_tiktok_url
         store.twitter_url = application.store_twitter_url
-        store.whatsapp_url = application.store_whatsapp_url or application.whatsapp_number
+        # Contact details the vendor set in store settings are theirs to keep;
+        # re-approval no longer overwrites them with login details (UX-023).
+        store.whatsapp_url = application.store_whatsapp_url or store.whatsapp_url
         store.website_url = application.store_website_url
-        store.phone = application.phone_number
-        store.email = applicant.email
         store.city = application.city
         store.region = application.region
         store.description = _store_description_from(application)

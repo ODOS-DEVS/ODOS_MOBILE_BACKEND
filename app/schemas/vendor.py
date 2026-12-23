@@ -205,6 +205,8 @@ class VendorStoreRead(BaseModel):
     market_slug: str | None
     location: str | None
     phone: str | None = None
+    #: Whether phone/email show on the public storefront (D10).
+    contact_public: bool = False
     latitude: float | None = None
     longitude: float | None = None
     instagram_url: str | None = None

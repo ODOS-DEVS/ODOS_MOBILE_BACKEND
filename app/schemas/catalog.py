@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceOut
 
@@ -172,6 +172,10 @@ class StoreRead(BaseModel):
     whatsapp_url: str | None = None
     website_url: str | None = None
     email: str | None
+    #: The vendor chose to publish phone/email. When false both are returned
+    #: as null: approval used to copy the owner's login email and phone onto
+    #: the store, and they were shown to everyone (UX-023, decision D10).
+    contact_public: bool = False
     city: str | None
     region: str | None
     distance_km: str | None
@@ -231,6 +235,20 @@ class StoreRead(BaseModel):
     provider_service_areas: list[str] = Field(default_factory=list)
     provider_location_modes: list[str] = Field(default_factory=list)
     provider_portfolio_urls: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _hide_unpublished_contact(self) -> "StoreRead":
+        """Phone and email are public only when the vendor opted in (D10)."""
+        if not self.contact_public:
+            self.phone = None
+            self.email = None
+            # Approval also copied the applicant's personal WhatsApp number
+            # into whatsapp_url. A bare number is a phone number and follows
+            # the same rule; a link the vendor set (wa.me/...) stays.
+            raw = (self.whatsapp_url or "").strip()
+            if raw and all(ch.isdigit() or ch in "+ -()" for ch in raw):
+                self.whatsapp_url = None
+        return self
 
     @field_validator(
         "provider_credentials",

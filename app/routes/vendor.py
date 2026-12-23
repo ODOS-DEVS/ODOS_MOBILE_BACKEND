@@ -996,6 +996,7 @@ async def patch_vendor_store(
     audience_slugs: Annotated[str | None, Form(max_length=255)] = None,
     location: Annotated[str | None, Form(max_length=255)] = None,
     phone: Annotated[str | None, Form(max_length=30)] = None,
+    contact_public: Annotated[bool | None, Form()] = None,
     latitude: Annotated[str | None, Form(max_length=32)] = None,
     longitude: Annotated[str | None, Form(max_length=32)] = None,
     instagram_url: Annotated[str | None, Form(max_length=255)] = None,
@@ -1047,6 +1048,7 @@ async def patch_vendor_store(
         vacation_message=vacation_message,
         business_hours=parsed_business_hours,
         business_hours_provided=business_hours_provided,
+        contact_public=contact_public,
         logo_image=logo_image,
         banner_image=banner_image,
     )

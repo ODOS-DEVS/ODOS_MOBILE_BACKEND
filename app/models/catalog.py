@@ -203,6 +203,11 @@ class Store(Base):
     #: vendor is reinstated) or "admin" (stays closed until an admin reopens
     #: it). NULL when not suspended. BIZ-017.
     suspension_cause: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    #: Whether the store phone and email are shown publicly. Off until the
+    #: vendor turns it on in store settings (decision D10, UX-023).
+    contact_public: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     vendor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
