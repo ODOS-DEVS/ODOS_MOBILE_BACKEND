@@ -1015,7 +1015,14 @@ def create_return_request(
 
     refund_amount = None
     if payload.request_type == "refund":
-        refund_amount = round(order_item.unit_price * payload.quantity, 2)
+        # What was paid for these units, not their sticker price: a voucher
+        # order refunded at unit price paid out more than the shopper spent,
+        # straight into a spendable wallet (BIZ-005).
+        from app.services.finance_math import line_paid_amount, voucher_store_id_for
+
+        refund_amount = line_paid_amount(
+            order, order_item, payload.quantity, voucher_store_id=voucher_store_id_for(db, order)
+        )
 
     return_request = ReturnRequest(
         order_id=order.id,

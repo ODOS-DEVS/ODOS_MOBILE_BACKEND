@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.customer_wallet_controller import credit_customer_wallet_for_return
@@ -225,6 +225,32 @@ def _load_return_request_for_update(db: Session, request_id: str) -> ReturnReque
     )
 
 
+def _refund_ceiling(db: Session, request: ReturnRequest) -> float:
+    """Most this return may refund: paid-for value of the units, within what is left of the order."""
+    from app.services.finance_math import line_paid_amount, round_money, voucher_store_id_for
+    from app.services.refund_service import refunded_total
+
+    order = request.order
+    item = request.order_item
+    if order is None or item is None:
+        return round_money(float(item.unit_price) * request.quantity) if item is not None else 0.0
+    paid_for_units = line_paid_amount(
+        order, item, request.quantity, voucher_store_id=voucher_store_id_for(db, order)
+    )
+    already_returned = float(
+        db.scalar(
+            select(func.coalesce(func.sum(ReturnRequest.refund_amount), 0)).where(
+                ReturnRequest.order_id == order.id,
+                ReturnRequest.id != request.id,
+                ReturnRequest.status == "refunded",
+            )
+        )
+        or 0
+    )
+    left = float(order.total_amount or 0) - already_returned - refunded_total(db, order)
+    return round_money(max(min(paid_for_units, left), 0.0))
+
+
 def apply_return_request_status_change(
     db: Session,
     request_id: str,
@@ -282,17 +308,24 @@ def apply_return_request_status_change(
     request.reviewed_by_user_id = reviewed_by_user_id
     request.reviewed_at = datetime.now(UTC)
 
+    # The ceiling is what the shopper paid for these units, and never more
+    # than is left of the order's total after earlier refunds (BIZ-005). The
+    # caller's `max_refund_amount` (unit price x quantity) can only lower it.
+    paid_ceiling = _refund_ceiling(db, request)
+    if max_refund_amount is not None:
+        paid_ceiling = min(paid_ceiling, round(float(max_refund_amount), 2))
+
     if refund_amount is not None:
-        if max_refund_amount is not None and refund_amount > max_refund_amount:
+        if refund_amount > paid_ceiling:
             raise ReturnRequestError(
-                f"Refund amount can't exceed the item's value ({max_refund_amount})."
+                f"Refund amount can't exceed what was paid for the item ({paid_ceiling:.2f})."
             )
         request.refund_amount = round(refund_amount, 2)
     elif status == "refunded" and request.refund_amount is None:
-        fallback_amount = max_refund_amount
-        if fallback_amount is None:
-            fallback_amount = request.order_item.unit_price * request.quantity
-        request.refund_amount = round(fallback_amount, 2)
+        request.refund_amount = paid_ceiling
+    if is_new_refund and request.refund_amount is not None:
+        # Requests opened before this fix stored the sticker price.
+        request.refund_amount = min(round(float(request.refund_amount), 2), paid_ceiling)
 
     request.resolved_at = datetime.now(UTC) if status in TERMINAL_RETURN_STATUSES else None
 

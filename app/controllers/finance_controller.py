@@ -412,7 +412,12 @@ def record_refund_adjustments(
         return None
 
     account = get_or_create_platform_treasury_account(db)
-    breakdown = return_reversal_breakdown(order, order_item, request.quantity)
+    # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
+    from app.services.finance_math import voucher_store_id_for
+
+    breakdown = return_reversal_breakdown(
+        order, order_item, request.quantity, voucher_store_id=voucher_store_id_for(db, order)
+    )
     refund_amount = round_money(request.refund_amount or 0)
 
     if refund_amount > 0:
