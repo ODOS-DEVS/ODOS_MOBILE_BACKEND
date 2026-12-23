@@ -463,6 +463,11 @@ def mark_refund_paid(
             actor_role="admin",
             note=f"{refund.reference} · {provider_reference}",
         )
+    # The treasury side of the refund (D26, BIZ-045): cash out and the
+    # release of what was reserved for the vendor. Never booked before.
+    from app.controllers.finance_controller import record_order_refund_adjustments
+
+    record_order_refund_adjustments(db, refund)
     db.commit()
     db.refresh(refund)
 
@@ -547,6 +552,10 @@ def settle_refund_to_wallet(
             actor_role=actor_role,
             note=f"{refund.reference} · paid into ODOS wallet",
         )
+    # The treasury side of the refund (D26, BIZ-045).
+    from app.controllers.finance_controller import record_order_refund_adjustments
+
+    record_order_refund_adjustments(db, refund)
     db.commit()
     db.refresh(refund)
     return refund

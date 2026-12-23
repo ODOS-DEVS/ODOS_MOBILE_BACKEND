@@ -232,7 +232,7 @@ def _reverse_booking_collection(db: Session, booking: Booking, transaction, *, s
     Keyed on the payment transaction: ledger entries are unique per
     (payment_transaction_id, kind), so a replay cannot reverse twice.
     """
-    from app.controllers.finance_controller import _create_ledger_entry, get_or_create_platform_treasury_account
+    from app.controllers.finance_controller import book_refund_reversal, get_or_create_platform_treasury_account
     from app.models.payment import PlatformLedgerEntry
 
     entries = {
@@ -247,34 +247,18 @@ def _reverse_booking_collection(db: Session, booking: Booking, transaction, *, s
     if received is None:
         return
     account = get_or_create_platform_treasury_account(db, currency=transaction.currency)
-    label = f"booking #{booking.booking_number}"
     metadata = {"booking_id": str(booking.id), "booking_number": booking.booking_number,
                 "payment_reference": transaction.reference, "refunded_to": "customer_wallet"}
-
-    refund_amount = _round(received.amount * share)
-    account.current_balance = _round(account.current_balance - refund_amount)
-    account.refunded_total = _round(account.refunded_total + refund_amount)
-    _create_ledger_entry(
-        db, account, kind="refund_cash_out", direction="debit",
-        title=f"Refund to the customer's wallet for {label}",
-        description="Booking did not go ahead; the payment was returned.",
-        amount=refund_amount, payment_transaction_id=transaction.id, metadata=metadata,
-    )
     reserved = entries.get("vendor_liability_reserved")
-    if reserved is not None and reserved.amount > 0:
-        account.vendor_liability_balance = _round(account.vendor_liability_balance - reserved.amount * share)
-        _create_ledger_entry(
-            db, account, kind="vendor_liability_reversed", direction="debit",
-            title=f"Provider settlement released for {label}",
-            description="The held provider funds were returned to the customer.",
-            amount=_round(reserved.amount * share), payment_transaction_id=transaction.id, metadata=metadata,
-        )
     commission = entries.get("platform_commission_earned")
-    if commission is not None and commission.amount > 0:
-        account.commission_balance = _round(account.commission_balance - commission.amount * share)
-        _create_ledger_entry(
-            db, account, kind="platform_commission_reversed", direction="debit",
-            title=f"Commission reversed for {label}",
-            description="No commission on a booking that did not go ahead.",
-            amount=_round(commission.amount * share), payment_transaction_id=transaction.id, metadata=metadata,
-        )
+    # One writer for every refund's treasury side (D26).
+    book_refund_reversal(
+        db, account,
+        label=f"booking #{booking.booking_number}",
+        reason="Booking did not go ahead; the payment was returned.",
+        refund_amount=_round(received.amount * share),
+        vendor_liability=_round(reserved.amount * share) if reserved is not None else 0.0,
+        commission=_round(commission.amount * share) if commission is not None else 0.0,
+        refs={"payment_transaction_id": transaction.id},
+        metadata=metadata,
+    )
