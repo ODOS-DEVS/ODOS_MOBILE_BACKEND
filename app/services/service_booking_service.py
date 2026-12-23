@@ -194,6 +194,14 @@ def record_status_change(
     # services desk resolves disputes with a recorded reason.
     if to_status == "completed" and actor_role not in ("system", "admin"):
         start = booking.scheduled_start_at
+        # A quote booking with no start time has not started (D24, BIZ-042):
+        # it used to skip this check entirely. Catalogue bookings of a service
+        # with no appointment length may legitimately have no start.
+        if start is None and booking.booking_type == "quote":
+            raise BookingTransitionError(
+                "This booking has no scheduled time yet, so it can't be marked complete. "
+                "Agree a time with the customer first."
+            )
         if start is not None:
             if start.tzinfo is None:
                 start = start.replace(tzinfo=UTC)

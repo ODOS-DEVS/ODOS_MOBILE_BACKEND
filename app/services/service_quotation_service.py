@@ -106,6 +106,23 @@ def request_quotation(
     return quotation
 
 
+def _quote_amount(amount) -> float:
+    """A quote in cedis and pesewas: above 0, at most two decimal places (D24).
+
+    A GHS 0 quote made a booking nobody could pay (BIZ-033); 0.001 passed the
+    > 0 check and was then stored as 0.00 (BIZ-043). Never rounded here.
+    """
+    from app.schemas.money import parse_price
+
+    try:
+        parsed = parse_price(amount)
+    except ValueError as exc:
+        raise QuotationError(str(exc)) from exc
+    if parsed is None or parsed <= 0:
+        raise QuotationError("Enter the amount you are quoting, above GH₵0.")
+    return parsed
+
+
 def send_quotation(
     db: Session,
     quotation: ServiceQuotation,
@@ -126,9 +143,7 @@ def send_quotation(
 
     if quotation.status not in ("requested", "sent"):
         raise QuotationError("This request can no longer be quoted.")
-    if amount is None or amount <= 0:
-        # A GHS 0 quote made a booking nobody could pay or confirm (BIZ-033).
-        raise QuotationError("Enter the amount you are quoting, above GHS 0.")
+    amount = _quote_amount(amount)
 
     moment = now or datetime.now(UTC)
     days = validity_days or DEFAULT_QUOTE_VALIDITY_DAYS
@@ -176,8 +191,7 @@ def place_offer(
 
     if actor_role not in ("customer", "provider"):
         raise QuotationError("An offer comes from the customer or the provider.")
-    if amount is None or amount <= 0:
-        raise QuotationError("Enter an amount above GHS 0.")
+    amount = _quote_amount(amount)
 
     moment = now or datetime.now(UTC)
 
@@ -295,7 +309,13 @@ def accept_quotation(
     # start_at, three days in the past included, which let the provider mark
     # the work complete at once (BIZ-011, BIZ-031). It also never set a
     # payment deadline, so the hold never lapsed (BIZ-012).
-    duration = int(quotation.estimated_duration_minutes or 0)
+    # A booking needs a real time (D24, BIZ-042). A quote sent without a
+    # duration made the start optional, so the booking had none and the
+    # provider could complete it at once. The start is always required; the
+    # duration falls back to the service's.
+    if start_at is None:
+        raise QuotationError("Choose a date and time for the work.")
+    duration = int(quotation.estimated_duration_minutes or service.duration_minutes or 0)
     try:
         scheduled_end = validate_booking_start(
             db, service, start_at=start_at, duration_minutes=duration, now=moment

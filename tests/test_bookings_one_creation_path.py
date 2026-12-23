@@ -208,3 +208,48 @@ def test_first_vendor_wallet_is_created_once(db, make_user):
     second = _lock_vendor_wallet(db, vendor.id)
     assert first.id == second.id
     assert len(db.scalars(select(VendorWallet).where(VendorWallet.vendor_user_id == vendor.id)).all()) == 1
+
+
+# --- D24: bookings need a real time; quotes are cedis and pesewas ---------------
+
+def test_a_quote_cannot_be_accepted_without_a_time(db, world):
+    _, customer, service = world
+    quotation = _quote(db, customer, service)
+    with pytest.raises(QuotationError):
+        accept_quotation(db, quotation, start_at=None)
+    assert quotation.status == "sent"
+
+
+@pytest.mark.parametrize("amount", [0.001, 0.004, 12.345])
+def test_a_quote_with_more_than_two_decimals_is_refused(db, world, amount):
+    _, customer, service = world
+    quotation = ServiceQuotation(reference=f"QTE-{uuid.uuid4().hex[:8]}", service_id=service.id,
+                                 store_id=service.store_id, customer_user_id=customer.id,
+                                 status="requested", customer_brief="Fix a socket")
+    db.add(quotation)
+    db.flush()
+    with pytest.raises(QuotationError):
+        send_quotation(db, quotation, amount=amount)
+
+
+def test_the_quote_schema_refuses_fractions_of_a_pesewa():
+    from pydantic import ValidationError
+
+    from app.schemas.service import QuotationOfferWrite, QuotationSendWrite
+
+    with pytest.raises(ValidationError):
+        QuotationSendWrite(amount=0.001)
+    with pytest.raises(ValidationError):
+        QuotationOfferWrite(amount="80.005")
+    assert QuotationSendWrite(amount="80.50").amount == 80.5
+
+
+def test_a_quote_booking_with_no_start_cannot_be_completed(db, world):
+    from app.services.service_booking_service import BookingTransitionError, record_status_change
+
+    _, customer, service = world
+    booking = _booking(db, service, customer, status="in_progress", paid=250.0, deadline_in=None)
+    booking.booking_type, booking.scheduled_start_at = "quote", None
+    with pytest.raises(BookingTransitionError):
+        record_status_change(db, booking, to_status="completed", actor_role="provider")
+

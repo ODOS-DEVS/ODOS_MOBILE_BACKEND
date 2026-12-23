@@ -12,6 +12,8 @@ from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.money import PriceIn
+
 from app.models.service import (
     BOOKING_TYPES,
     LOCATION_MODES,
@@ -1034,7 +1036,9 @@ class QuotationSendWrite(BaseModel):
     # became a booking, and crashed checkout with a 500 -- see MAX_AMOUNT.
     # And above zero: a GHS 0 quote became a booking that could never be paid
     # or confirmed and held its slot for good (BIZ-033).
-    amount: float = Field(gt=0, le=MAX_AMOUNT)
+    # PriceIn: Decimal-parsed, more than 2 dp refused with 422 -- 0.001 was
+    # rounded to 0.00 after the > 0 check and could never be accepted (BIZ-043).
+    amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0)
     validity_days: int | None = Field(default=None, ge=1, le=90)
@@ -1069,7 +1073,7 @@ class QuotationOfferWrite(BaseModel):
     name its own side is how a customer posts an offer as the provider.
     """
 
-    amount: float = Field(gt=0, le=MAX_AMOUNT)
+    amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)  # 2 dp at most (BIZ-043)
     message: str | None = Field(default=None, max_length=1000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
 
