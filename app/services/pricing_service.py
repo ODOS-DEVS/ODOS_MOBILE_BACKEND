@@ -213,6 +213,12 @@ def resolve_effective_product_price(
 
     if flash_context:
         raw_flash_price = flash_context.get("flash_sale_price")
+        # A flash price only applies while it is a discount. A vendor who later
+        # drops the shelf price below it would otherwise have the "sale"
+        # charge MORE than the shelf, advertised as a percentage off (BIZ-010,
+        # decision D6). Same rule campaign pricing already follows below.
+        if raw_flash_price is not None and float(raw_flash_price) >= catalog_price:
+            raw_flash_price = None
         if raw_flash_price is not None:
             flash_price = float(raw_flash_price)
             flash_old_price = (
