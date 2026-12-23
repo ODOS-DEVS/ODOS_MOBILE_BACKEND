@@ -111,7 +111,7 @@ outside:
 | Question | How to answer it |
 |---|---|
 | Which database is this? | `GET /api/catalog/stores` — staging returns the demo rows seeded by migration `9bc09934b1e8` (`zara-store`), production returns real vendors (`dimar-beauty-hub`). Identical responses mean one database. |
-| Can it take money? | `GET /api/health/payments` — check `ready_to_collect`, `wallet_topups_allowed`, `payouts_enabled`, and compare `api_key_fingerprint` between environments. Matching fingerprints mean the same key. |
+| Can it take money? | `GET /api/health/payments` — check `ready_to_collect`, `wallet_topups_allowed`; with a super-admin (`settings.view`) bearer token it also returns `payouts_enabled` and `api_key_fingerprint` — compare fingerprints between environments. Matching fingerprints mean the same key. |
 | Is Redis shared? | `GET /api/health` — `rate_limit` and `cache` read `active` only when `REDIS_URL` is set. |
 | Which origins are allowed? | `curl -s -D- -o /dev/null -H "Origin: https://example.com" <api>/api/health` and look for `access-control-allow-origin`. |
 

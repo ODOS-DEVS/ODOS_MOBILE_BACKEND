@@ -230,8 +230,12 @@ to forget because nothing about an order checkout touches it.
 ### Going live
 
 `GET /api/health/payments` reports what the running container is actually
-configured with, so each step below can be confirmed before the next. It
-returns no secret -- credentials appear as the first 8 hex of their SHA-256, so
+configured with, so each step below can be confirmed before the next.
+Anonymously it returns only the readiness booleans (`ready_to_collect`,
+`ready_to_confirm`, `wallet_topups_allowed`); the configuration behind them
+(which secrets are set, fingerprints, Paystack mode, `payouts_enabled`) is
+returned when the request carries an admin bearer token with `settings.view`
+(super admins have it). It returns no secret -- credentials appear as the first 8 hex of their SHA-256, so
 "is this the live key or still the test one" is answerable by comparison:
 
 ```
