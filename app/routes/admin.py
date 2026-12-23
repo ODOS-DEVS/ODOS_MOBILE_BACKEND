@@ -127,6 +127,7 @@ from app.controllers.order_cancellation_controller import (
     settle_refund_to_wallet,
 )
 from app.controllers.vendor_controller import (
+    admin_application_item,
     approve_vendor_application,
     list_vendor_applications,
     read_application_business_certificate,
@@ -619,27 +620,29 @@ async def get_application_business_certificate(
     )
 
 
-@router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationRead)
+@router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationListItem)
 def approve_application(
     application_id: str,
     current_user: RequireVendorApprove,
     db: Session = Depends(get_db),
 ):
-    return approve_vendor_application(db, current_user, application_id)
+    return admin_application_item(approve_vendor_application(db, current_user, application_id))
 
 
-@router.patch("/vendor-applications/{application_id}/reject", response_model=VendorApplicationRead)
+@router.patch("/vendor-applications/{application_id}/reject", response_model=VendorApplicationListItem)
 def reject_application(
     application_id: str,
     payload: VendorApplicationReviewPayload,
     current_user: RequireVendorReject,
     db: Session = Depends(get_db),
 ):
-    return reject_vendor_application(
-        db,
-        current_user,
-        application_id,
-        payload.rejection_reason,
+    return admin_application_item(
+        reject_vendor_application(
+            db,
+            current_user,
+            application_id,
+            payload.rejection_reason,
+        )
     )
 
 

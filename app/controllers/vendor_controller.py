@@ -2713,15 +2713,23 @@ def list_vendor_applications(
     )
     applications, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     return AdminPageRead(
-        items=[
-            VendorApplicationListItem(
-                **VendorApplicationRead.model_validate(application).model_dump(),
-                full_name=application.user.full_name,
-                email=application.user.email,
-            )
-            for application in applications
-        ],
+        items=[admin_application_item(application) for application in applications],
         has_more=has_more,
+    )
+
+
+def admin_application_item(application: VendorApplication) -> VendorApplicationListItem:
+    """The admin's view of one application, applicant name and email included.
+
+    Approve and reject return this too. They used to return the bare
+    application, and the admin app replaced its cached record with it, so the
+    page header fell back to "Unknown applicant / No email on file" straight
+    after a decision (UX-008).
+    """
+    return VendorApplicationListItem(
+        **VendorApplicationRead.model_validate(application).model_dump(),
+        full_name=application.user.full_name,
+        email=application.user.email,
     )
 
 
