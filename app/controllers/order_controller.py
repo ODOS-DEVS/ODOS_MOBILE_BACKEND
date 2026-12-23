@@ -1,5 +1,6 @@
 import logging
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
@@ -425,6 +426,26 @@ def _validate_order_totals(
     return computed_total
 
 
+def _applied_vouchers(db: Session, promo_result) -> list[tuple[object, object]]:
+    """(voucher, applied promotion) for every real voucher the engine applied."""
+    from app.models import Voucher
+
+    found = []
+    seen = set()
+    for promo in getattr(promo_result, "applied_promotions", None) or []:
+        raw = str(getattr(promo, "voucher_id", "") or "").strip()
+        if not raw or raw in seen:
+            continue
+        try:
+            voucher = db.get(Voucher, uuid.UUID(raw))
+        except ValueError:
+            voucher = None
+        if voucher is not None:
+            seen.add(raw)
+            found.append((voucher, promo))
+    return found
+
+
 def prepare_order_for_checkout(
     db: Session,
     user: User,
@@ -513,9 +534,14 @@ def prepare_order_for_checkout(
     computed_discount = round(promo_result.discount_amount, 2)
     primary_voucher = promo_result.primary_voucher
 
-    if primary_voucher is not None:
+    # Every applied voucher holds a use while the order is open, not only the
+    # primary: a stacked secondary used to be unlimited (BIZ-024, D11).
+    applied_vouchers = _applied_vouchers(db, promo_result)
+    if applied_vouchers:
         from app.services.promotion_service import reserve_voucher_usage
-        reserve_voucher_usage(db, user.id, primary_voucher)
+
+        for voucher, _promo in applied_vouchers:
+            reserve_voucher_usage(db, user.id, voucher)
 
     order = Order(
         order_number=_generate_order_number(db),
@@ -610,16 +636,32 @@ def prepare_order_for_checkout(
     db.add(order)
     db.flush()
 
+    # Split every discount over the lines once, in exact pesewas (D11).
+    # Settlement, refunds and reversals read these shares from now on.
+    from app.models import OrderAppliedVoucher
+    from app.services.discount_allocation import allocate_order_discounts
+
+    allocate_order_discounts(db, order)
+    for voucher, promo in applied_vouchers:
+        db.add(
+            OrderAppliedVoucher(
+                order_id=order.id,
+                voucher_id=voucher.id,
+                user_id=user.id,
+                voucher_code=(voucher.code or "")[:40],
+                discount_amount=round(float(promo.discount_amount or 0), 2),
+                funding=promo.funding or "vendor",
+            )
+        )
+    db.flush()
+
     # One package per vendor, priced by that vendor's own delivery terms. The
-    # discount split comes from vendor_allocation_map -- the same apportionment
-    # settlement will pay against later -- so the figure a package records and
-    # the figure a vendor is eventually paid can never disagree.
+    # discount split comes from vendor_allocation_map, which now reads the
+    # stored line shares, so the figure a package records and the figure a
+    # vendor is eventually paid can never disagree.
     from app.services.finance_math import vendor_allocation_map
 
-    voucher_store_id = None
-    if primary_voucher is not None and getattr(primary_voucher, "scope", None) == "store":
-        voucher_store_id = primary_voucher.store_id
-    allocations = vendor_allocation_map(order, voucher_store_id=voucher_store_id)
+    allocations = vendor_allocation_map(order)
     build_packages_for_order(
         db,
         order,
@@ -739,6 +781,79 @@ def _maybe_send_order_payment_confirmation_sms(
         )
 
 
+def _redeem_order_vouchers(db: Session, user: User, order: Order) -> None:
+    """Record a redemption for every voucher on this paid order (D11, BIZ-024).
+
+    Each use was reserved at checkout (reserve_voucher_usage counts open
+    orders), and the shopper has now paid the discounted total. Refusing here,
+    after the money is taken, is what left captured payments against stuck
+    orders (BIZ-004). A voucher disabled or over its limit since checkout is
+    logged, not enforced. Before D11 only the primary voucher was redeemed,
+    so a stacked secondary's limits never moved.
+    """
+    from app.models import OrderAppliedVoucher, Voucher
+    from app.services.promotion_service import voucher_status as compute_voucher_status
+
+    applied = list(
+        db.scalars(select(OrderAppliedVoucher).where(OrderAppliedVoucher.order_id == order.id)).all()
+    )
+    wanted: list[tuple[uuid.UUID, str, float]] = [
+        (row.voucher_id, row.voucher_code, float(row.discount_amount or 0)) for row in applied
+    ]
+    if not wanted and order.voucher_id:
+        wanted = [(order.voucher_id, order.voucher_code or "", float(order.discount_amount or 0))]
+
+    for voucher_id, code, amount in sorted(wanted, key=lambda entry: str(entry[0])):
+        already = db.scalar(
+            select(VoucherRedemption.id).where(
+                VoucherRedemption.order_id == order.id,
+                VoucherRedemption.voucher_id == voucher_id,
+            )
+        )
+        if already:
+            continue
+        # Lock the voucher row to prevent concurrent over-redemption races.
+        locked_voucher = db.scalar(select(Voucher).where(Voucher.id == voucher_id).with_for_update())
+        if locked_voucher is not None:
+            overall_count = int(
+                db.scalar(
+                    select(func.count(VoucherRedemption.id)).where(
+                        VoucherRedemption.voucher_id == locked_voucher.id
+                    )
+                )
+                or 0
+            )
+            user_count = int(
+                db.scalar(
+                    select(func.count(VoucherRedemption.id)).where(
+                        VoucherRedemption.voucher_id == locked_voucher.id,
+                        VoucherRedemption.user_id == user.id,
+                    )
+                )
+                or 0
+            )
+            current_status = compute_voucher_status(
+                locked_voucher, now=datetime.now(UTC), overall_count=overall_count
+            )
+            over_user_limit = (
+                locked_voucher.per_user_limit is not None and user_count >= locked_voucher.per_user_limit
+            )
+            if current_status in {"expired", "limit_reached", "disabled", "pending_review"} or over_user_limit:
+                logger.warning(
+                    "Order %s paid with voucher %s now %s (user uses %s); honouring the paid price.",
+                    order.order_number, locked_voucher.code, current_status, user_count,
+                )
+        db.add(
+            VoucherRedemption(
+                voucher_id=voucher_id,
+                user_id=user.id,
+                order_id=order.id,
+                voucher_code=code or "",
+                discount_amount=amount,
+            )
+        )
+
+
 def activate_order_after_payment(
     db: Session,
     user: User,
@@ -770,67 +885,7 @@ def activate_order_after_payment(
 
     take_inventory_for_legacy_paid_order(db, order)
 
-    existing_redemption = db.scalar(
-        select(VoucherRedemption.id).where(VoucherRedemption.order_id == order.id)
-    )
-    if order.voucher_id and not existing_redemption:
-        from app.models import Voucher
-        from app.services.promotion_service import (
-            voucher_status as compute_voucher_status,
-        )
-
-        # Lock the voucher row to prevent concurrent over-redemption races.
-        locked_voucher = db.scalar(
-            select(Voucher).where(Voucher.id == order.voucher_id).with_for_update()
-        )
-        if locked_voucher is not None:
-            overall_count = int(
-                db.scalar(
-                    select(func.count(VoucherRedemption.id)).where(
-                        VoucherRedemption.voucher_id == locked_voucher.id
-                    )
-                )
-                or 0
-            )
-            user_count = int(
-                db.scalar(
-                    select(func.count(VoucherRedemption.id)).where(
-                        VoucherRedemption.voucher_id == locked_voucher.id,
-                        VoucherRedemption.user_id == user.id,
-                    )
-                )
-                or 0
-            )
-            # The voucher use was reserved at checkout (reserve_voucher_usage
-            # counts open orders), and the shopper has now paid the discounted
-            # total. Refusing here -- after the money is taken -- is what left
-            # captured payments against stuck orders (BIZ-004). A voucher
-            # disabled or over-limit since checkout is logged, not enforced.
-            now = datetime.now(UTC)
-            current_status = compute_voucher_status(
-                locked_voucher,
-                now=now,
-                overall_count=overall_count,
-            )
-            over_user_limit = (
-                locked_voucher.per_user_limit is not None
-                and user_count >= locked_voucher.per_user_limit
-            )
-            if current_status in {"expired", "limit_reached", "disabled", "pending_review"} or over_user_limit:
-                logger.warning(
-                    "Order %s paid with voucher %s now %s (user uses %s); honouring the paid price.",
-                    order.order_number, locked_voucher.code, current_status, user_count,
-                )
-
-        db.add(
-            VoucherRedemption(
-                voucher_id=order.voucher_id,
-                user_id=user.id,
-                order_id=order.id,
-                voucher_code=order.voucher_code or "",
-                discount_amount=order.discount_amount,
-            )
-        )
+    _redeem_order_vouchers(db, user, order)
 
     if order.source == "cart":
         cart_items = list(

@@ -133,11 +133,21 @@ def vendor_allocation_map(
     commission_rate: float | None = None,
     voucher_store_id: str | None = None,
 ) -> dict[uuid.UUID, dict[str, float]]:
+    """Each vendor's subtotal, discount share, gross, commission and net.
+
+    Orders placed since D11 carry each line's discount share, fixed at
+    creation; the vendor's share is just the sum over their lines. Older
+    orders are apportioned here, always over *every* vendor first and only
+    then narrowed to `vendor_scope`. Apportioning within the scope gave the
+    one vendor in scope the whole order discount when a package settled on
+    its own (BIZ-023).
+    """
+    from app.services.discount_allocation import has_stored_allocation
+
+    # Every vendor's subtotal; the scope is applied to the result at the end.
     grouped_subtotals: dict[uuid.UUID, float] = defaultdict(float)
     for item in order.items:
         if not item.vendor_user_id:
-            continue
-        if vendor_scope and item.vendor_user_id not in vendor_scope:
             continue
         grouped_subtotals[item.vendor_user_id] += float(item.line_total)
 
@@ -171,14 +181,23 @@ def vendor_allocation_map(
         else:
             eligible_by_vendor[vendor_user_id] = subtotal
 
-    discount_shares = _apportion_discount(
-        eligible_by_vendor,
-        discount_pool=discount_pool,
-        eligible_subtotal=eligible_subtotal,
-    )
+    if has_stored_allocation(order):
+        stored: dict[uuid.UUID, int] = defaultdict(int)
+        for item in order.items:
+            if item.vendor_user_id:
+                stored[item.vendor_user_id] += int(round(float(getattr(item, "vendor_discount_allocated", 0) or 0) * 100))
+        discount_shares = {vendor_id: pesewas / 100 for vendor_id, pesewas in stored.items()}
+    else:
+        discount_shares = _apportion_discount(
+            eligible_by_vendor,
+            discount_pool=discount_pool,
+            eligible_subtotal=eligible_subtotal,
+        )
 
     allocations: dict[uuid.UUID, dict[str, float]] = {}
     for vendor_user_id, subtotal in grouped_subtotals.items():
+        if vendor_scope and vendor_user_id not in vendor_scope:
+            continue
         discount_share = discount_shares.get(vendor_user_id, 0.0)
         gross_amount = max(subtotal - discount_share, 0.0)
         commission_amount = gross_amount * effective_commission_rate
@@ -217,6 +236,9 @@ def _line_vendor_discount(order: Order, order_item: OrderItem, *, voucher_store_
     settlement, and is spread over that vendor's *eligible* lines by value: for
     a store-scoped voucher only lines from that store absorb any of it.
     """
+    stored_vendor_part = getattr(order_item, "vendor_discount_allocated", None)
+    if stored_vendor_part is not None:
+        return float(stored_vendor_part)
     vendor_id = order_item.vendor_user_id
     funded = vendor_funded_discount(order)
     if funded <= 0:

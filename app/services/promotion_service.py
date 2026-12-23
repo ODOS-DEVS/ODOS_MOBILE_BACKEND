@@ -98,9 +98,23 @@ def _counts_for_voucher(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) 
             VoucherRedemption.user_id == user_id,
         )
     )
+    from sqlalchemy import exists, or_
+
+    from app.models import OrderAppliedVoucher
+
+    # An open order holds a use of every voucher applied to it, stacked
+    # secondaries included (BIZ-024). `orders.voucher_id` covers orders
+    # placed before order_applied_vouchers existed.
+    uses_voucher = or_(
+        Order.voucher_id == voucher_id,
+        exists().where(
+            OrderAppliedVoucher.order_id == Order.id,
+            OrderAppliedVoucher.voucher_id == voucher_id,
+        ),
+    )
     pending_count = db.scalar(
         select(func.count(Order.id)).where(
-            Order.voucher_id == voucher_id,
+            uses_voucher,
             Order.user_id == user_id,
             Order.status == "pending_payment",
         )
@@ -111,7 +125,7 @@ def _counts_for_voucher(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) 
     # after capture (BIZ-004). Lapsed and cancelled orders stop holding one.
     pending_overall = db.scalar(
         select(func.count(Order.id)).where(
-            Order.voucher_id == voucher_id,
+            uses_voucher,
             Order.status == "pending_payment",
         )
     )
