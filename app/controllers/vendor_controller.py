@@ -1559,31 +1559,52 @@ def update_vendor_product_status(
             detail="Suspended products can't be updated from the app.",
         )
 
-    if normalized_status == "hidden":
-        if product.status not in {"active", "hidden", "out_of_stock"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only live or out-of-stock products can be hidden.",
-            )
-        product.status = "hidden"
-        product.is_active = False
-    else:
-        if product.status not in VENDOR_RELISTABLE_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only hidden or out-of-stock products can be republished.",
-            )
-        if product.stock <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Increase stock before republishing this product.",
-            )
-        product.status = "active"
-        product.is_active = True
+    _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     db.refresh(product)
     return _publish_vendor_product_change(db, user, product)
+
+
+def _apply_vendor_self_service_status(product: Product, normalized_status: str) -> None:
+    """The one rule for a vendor hiding or re-showing their own product.
+
+    Used by the single and the bulk endpoint alike. The bulk path used to
+    have its own copy that only checked stock, so `PATCH /vendor/products/bulk
+    {"status": "active"}` turned a `pending` product -- never reviewed, or
+    sent back for review by a content edit -- live (BIZ-014). A vendor may
+    only re-show what they themselves hid or what sold out; approval is the
+    admin's.
+    """
+    if product.status == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is suspended and can't be changed from the app.",
+        )
+    if normalized_status == "hidden":
+        if product.status not in {"active", "hidden", "out_of_stock"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Only live or out-of-stock products can be hidden ({product.title} is awaiting review).",
+            )
+        product.status = "hidden"
+        product.is_active = False
+        return
+    if product.status == "active":
+        product.is_active = True
+        return
+    if product.status not in VENDOR_RELISTABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is awaiting review and can't be published until it is approved.",
+        )
+    if int(product.stock or 0) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Increase stock before republishing {product.title}.",
+        )
+    product.status = "active"
+    product.is_active = True
 
 
 def patch_vendor_product_stock(
@@ -1707,17 +1728,9 @@ def bulk_update_vendor_products(
                 note="Bulk stock update",
                 actor=user,
             )
-        if normalized_status == "hidden":
-            product.status = "hidden"
-            product.is_active = False
-        elif normalized_status == "active":
-            if int(product.stock or 0) <= 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Increase stock before republishing {product.title}.",
-                )
-            product.status = "active"
-            product.is_active = True
+        if normalized_status:
+            # Same rule as the single-product route (BIZ-014).
+            _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     for product in products:
