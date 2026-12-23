@@ -143,3 +143,9 @@ def test_offer_expiry_is_scheduled():
 
     tasks = {entry["task"] for entry in celery_app.conf.beat_schedule.values()}
     assert "app.tasks.delivery_offer_expiry" in tasks
+
+
+def test_the_courier_flag_is_readable_by_clients():
+    from app.routes.delivery import get_delivery_features
+
+    assert get_delivery_features() == {"courier_dispatch_enabled": False}
