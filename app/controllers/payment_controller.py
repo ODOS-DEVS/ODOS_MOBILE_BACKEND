@@ -27,6 +27,11 @@ from app.controllers.wallet_controller import (
     reconcile_paystack_transfer_event,
 )
 from app.core.config import settings
+from app.core.return_urls import (
+    FORWARDED_GATEWAY_PARAMS,
+    client_return_url,
+    safe_return_url,
+)
 from app.core.event_types import CHECKOUT_STARTED, PAYMENT_ATTEMPT
 from app.helpers.event_context import request_ip, request_user_agent
 from app.models import Order, PaymentTransaction, PaymentWebhookEvent, User
@@ -546,11 +551,13 @@ def create_checkout_session(
         payment_reference=reference,
     )
     app_callback_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(payload.callback_url, "odosmobileexpo://payments/return"),
         orderId=str(order.id),
     )
     app_cancel_url = _append_query_params(
-        payload.cancel_url or payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(
+            payload.cancel_url or payload.callback_url, "odosmobileexpo://payments/return"
+        ),
         orderId=str(order.id),
         cancelled="1",
         reference=reference,
@@ -661,15 +668,22 @@ def paystack_checkout_redirect(
     *,
     return_url: str,
 ) -> HTMLResponse:
+    # SEC-003: only ever bounce back to ODOS (web origins this deployment
+    # trusts, or the app's own scheme), and forward only the parameters the
+    # gateway adds -- not whatever else a crafted link put on the query string.
     merged_return_url = _merge_query_params(
-        return_url,
-        {
-            key: value
-            for key, value in request.query_params.items()
-            if key != "return_url"
-        },
+        safe_return_url(return_url),
+        {key: request.query_params.get(key) for key in FORWARDED_GATEWAY_PARAMS},
     )
     escaped_return_url = html.escape(merged_return_url, quote=True)
+    # json.dumps does not escape `<`, so a path containing `</script>` would
+    # close the script element; \u003c-escape it like the web's JSON-LD does.
+    script_return_url = (
+        json.dumps(merged_return_url)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     html_body = f"""<!doctype html>
 <html lang="en">
   <head>
@@ -725,7 +739,7 @@ def paystack_checkout_redirect(
       <a href="{escaped_return_url}">Return to ODOS</a>
     </main>
     <script>
-      window.location.replace({json.dumps(merged_return_url)});
+      window.location.replace({script_return_url});
     </script>
   </body>
 </html>"""
@@ -1028,7 +1042,7 @@ def create_kutanapay_checkout_session(
     # its own origin, the app sends its deep link — and the reference rides
     # along so the landing screen can verify without guessing.
     redirect_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(payload.callback_url, "odosmobileexpo://payments/return"),
         reference=reference,
         orderId=str(order.id),
         # Named rather than inferred: the landing page may be opened on a

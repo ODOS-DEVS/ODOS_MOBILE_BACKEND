@@ -17,6 +17,7 @@ from app.controllers.order_controller import (
     prepare_order_for_checkout,
 )
 from app.core.config import settings
+from app.core.return_urls import client_return_url
 from app.models import (
     CustomerWallet,
     CustomerWalletTopUp,
@@ -487,11 +488,13 @@ def initialize_wallet_topup(
 
     reference = f"odos-wallet-{uuid.uuid4().hex}"
     callback_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://wallet/topup-return",
+        client_return_url(payload.callback_url, "odosmobileexpo://wallet/topup-return"),
         reference=reference,
     )
     cancel_url = _append_query_params(
-        payload.cancel_url or payload.callback_url or "odosmobileexpo://wallet/topup-return",
+        client_return_url(
+            payload.cancel_url or payload.callback_url, "odosmobileexpo://wallet/topup-return"
+        ),
         reference=reference,
         cancelled="1",
     )
@@ -586,7 +589,7 @@ def _initialize_kutanapay_topup(
     # back, and the reference travels with them so the wallet knows which
     # top-up to confirm.
     redirect_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://wallet/topup-return",
+        client_return_url(payload.callback_url, "odosmobileexpo://wallet/topup-return"),
         reference=reference,
         kind="topup",
     )

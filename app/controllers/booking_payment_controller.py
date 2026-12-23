@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.controllers.finance_controller import record_booking_payment_collection
 from app.controllers.payment_controller import simulated_checkout
 from app.core.config import settings
+from app.core.return_urls import client_return_url
 from app.models import User
 from app.models.payment import PaymentTransaction
 from app.models.service import Booking
@@ -118,7 +119,7 @@ def create_booking_checkout(
 
     reference = generate_kutanapay_reference()
 
-    redirect_url = (callback_url or "odosmobileexpo://payments/return")
+    redirect_url = client_return_url(callback_url, "odosmobileexpo://payments/return")
     separator = "&" if "?" in redirect_url else "?"
     # `kind` is explicit so the landing screen can verify without guessing;
     # it may be opened on a different device from the one that paid.
