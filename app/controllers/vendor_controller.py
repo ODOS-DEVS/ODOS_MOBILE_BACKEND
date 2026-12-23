@@ -2907,9 +2907,15 @@ def approve_vendor_application(
     # A shop going live in a dormant category would sit somewhere no shopper can
     # browse to. Done at approval rather than at submission so a pending or
     # rejected application never lights up an empty aisle.
-    activated_category = activate_business_category(db, application.business_category)
-    if activated_category is not None:
-        application.business_category = activated_category.title
+    #
+    # Only for a business that sells products. A services-only application's
+    # business_category is its first service trade ("Plumbers"), which lives
+    # in service categories; activating it here created an empty
+    # "Plumbers" aisle in the shopping catalogue (UX-001).
+    if "products" in _approved_offerings(application):
+        activated_category = activate_business_category(db, application.business_category)
+        if activated_category is not None:
+            application.business_category = activated_category.title
 
     # The certificate follows the application onto the shop, so a document
     # supplied at application time is the same one an admin reads later. Without
