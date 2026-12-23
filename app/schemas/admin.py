@@ -609,6 +609,8 @@ class AdminProductCreate(BaseModel):
 
 class AdminProductStatusUpdate(BaseModel):
     status: str = Field(min_length=1, max_length=30)
+    #: Told to the vendor when a pending product is rejected (A5-R5).
+    reason: str | None = Field(default=None, max_length=500)
 
     @field_validator("status", mode="before")
     @classmethod
