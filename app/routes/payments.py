@@ -123,6 +123,16 @@ def simulated_checkout_page(reference: str):
     be in no doubt that no money is moving.
     """
     _require_simulation()
+    import html as _html
+
+    from app.core.config import settings as _settings
+
+    # The environment's own name, not a hard-coded "Staging": on the local
+    # stack it read Staging (UX-022, A5-R7).
+    environment = (_settings.sentry_environment or "").strip().lower()
+    label = "Local" if environment in {"local", "development", "dev"} else "Staging"
+    # The path parameter goes into the page, so it is escaped.
+    reference = _html.escape(reference, quote=True)
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -146,7 +156,7 @@ def simulated_checkout_page(reference: str):
   .no {{ background:transparent; border-color:currentColor; color:inherit; }}
 </style></head>
 <body><div class="card">
-  <span class="tag">Staging</span>
+  <span class="tag">{label}</span>
   <h1>Simulated payment</h1>
   <p>No money moves here. Choose an outcome and this order follows exactly the same
      path it would after a real one.</p>
