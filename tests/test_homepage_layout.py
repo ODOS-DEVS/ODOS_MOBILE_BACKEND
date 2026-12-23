@@ -221,9 +221,32 @@ class TestThePermissionBand:
 
         from app.routes import admin_homepage
 
+        from app.main import app
+
+        guards = {
+            "RequirePromotionsAdmin",
+            "RequirePromotionsUpdate",
+            "RequirePromotionsPublish",
+        }
         src = inspect.getsource(admin_homepage)
-        assert src.count("RequirePromotionsAdmin") >= 5, "every endpoint must be banded"
-        assert "RequirePromotionsAdmin" in src
+        endpoints = src.count("@router.")
+        assert endpoints >= 4
+        assert sum(src.count(f"current_user: {g}") for g in guards) == endpoints, (
+            "every endpoint must be banded"
+        )
+        # Writes need the specific promotions action, not just any promotions
+        # permission (SEC-001 follow-up): `promotions.view` reads only.
+        for route in app.routes:
+            path = getattr(route, "path", "")
+            if not path.startswith("/api/admin/homepage") or route.methods <= {"GET", "HEAD"}:
+                continue
+            codes = set()
+            for dep in route.dependant.dependencies:
+                if getattr(dep.call, "__qualname__", "").startswith("require_permission"):
+                    for cell in dep.call.__closure__ or ():
+                        if isinstance(cell.cell_contents, tuple):
+                            codes.update(cell.cell_contents)
+            assert codes & {"promotions.update", "promotions.publish"}, path
 
     def test_only_publish_changes_what_shoppers_see(self):
         import inspect

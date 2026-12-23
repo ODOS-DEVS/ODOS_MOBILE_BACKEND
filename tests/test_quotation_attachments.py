@@ -47,6 +47,12 @@ class FakeDb:
             return self.attachment
         return self.store
 
+    def scalar(self, _stmt):
+        # The admin branch of `_load_quotation_for` asks RBAC whether the
+        # administrator holds `services.view` (SEC-001). No role rows here, so
+        # the administrator is answered from their legacy band.
+        return None
+
     def add(self, obj):
         self.added.append(obj)
 

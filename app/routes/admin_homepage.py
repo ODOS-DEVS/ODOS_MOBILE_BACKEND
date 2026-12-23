@@ -10,10 +10,14 @@ draft; publishing copies the draft live and archives what it replaced.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.admin_permissions import require_permission
 from app.core.database import get_db
+from app.models import User
 from app.routes.admin import RequirePromotionsAdmin
 from app.schemas.homepage import (
     AdminHomepageLayoutRead,
@@ -28,6 +32,12 @@ from app.services.homepage_layout_service import (
 )
 
 router = APIRouter(prefix="/admin/homepage", tags=["admin", "homepage"])
+
+# Editing and publishing the homepage need the matching promotions action
+# (SEC-001 follow-up); `promotions.view` alone -- the Content Manager's
+# grant -- reads the workspace but cannot change what shoppers see.
+RequirePromotionsUpdate = Annotated[User, Depends(require_permission("promotions.update"))]
+RequirePromotionsPublish = Annotated[User, Depends(require_permission("promotions.publish"))]
 
 
 def _serialise(layout) -> AdminHomepageLayoutRead:
@@ -69,7 +79,7 @@ def get_layout_workspace(
 
 @router.put("/layout/draft", response_model=AdminHomepageWorkspaceRead)
 def put_layout_draft(
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionsUpdate,
     payload: HomepageLayoutWrite = Body(...),
     db: Session = Depends(get_db),
 ):
@@ -82,7 +92,7 @@ def put_layout_draft(
 
 @router.post("/layout/publish", response_model=AdminHomepageWorkspaceRead)
 def post_layout_publish(
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionsPublish,
     db: Session = Depends(get_db),
 ):
     """Make the working copy live, archiving the arrangement it replaces."""
@@ -95,7 +105,7 @@ def post_layout_publish(
 @router.post("/layout/{layout_id}/restore", response_model=AdminHomepageWorkspaceRead)
 def post_layout_restore(
     layout_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionsPublish,
     db: Session = Depends(get_db),
 ):
     """Copy an earlier arrangement back into the draft, for review before publishing."""

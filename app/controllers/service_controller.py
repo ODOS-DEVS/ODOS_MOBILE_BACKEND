@@ -483,10 +483,8 @@ def _load_booking_for(db: Session, booking_id: uuid.UUID, user: User) -> tuple[B
     if booking is None:
         raise _not_found("Booking not found.")
 
-    from app.models.user import UserRole
-
-    if user.role == UserRole.ADMIN:
-        return booking, "admin"
+    # The parties first: an administrator who is also the customer (or runs the
+    # store) is acting as that party, not as staff.
     if booking.customer_user_id == user.id:
         return booking, "customer"
     if booking.provider_user_id and booking.provider_user_id == user.id:
@@ -502,9 +500,25 @@ def _load_booking_for(db: Session, booking_id: uuid.UUID, user: User) -> tuple[B
     store = db.get(Store, booking.store_id)
     if store is not None and store.vendor_user_id and store.vendor_user_id == user.id:
         return booking, "provider"
+    # Staff read access is a permission, not a role: `role == ADMIN` alone let
+    # every administrator -- a support agent with no services access included --
+    # read any customer's booking (SEC-001).
+    if _admin_may_read_services(db, user):
+        return booking, "admin"
     # Deliberately 404, not 403: confirming a booking exists to someone
     # unrelated to it leaks that it exists at all.
     raise _not_found("Booking not found.")
+
+
+def _admin_may_read_services(db: Session, user: User) -> bool:
+    """Whether `user` is an administrator whose RBAC grants `services.view`."""
+    from app.models.user import UserRole
+
+    if user.role != UserRole.ADMIN:
+        return False
+    from app.services.admin_rbac import has_permission
+
+    return has_permission(db, user, "services.view")
 
 
 def get_booking(db: Session, booking_id: uuid.UUID, current_user: User) -> tuple[Booking, str]:
@@ -515,6 +529,17 @@ def transition_booking(
     db: Session, booking_id: uuid.UUID, payload, current_user: User
 ) -> Booking:
     booking, actor_role = _load_booking_for(db, booking_id, current_user)
+
+    # This endpoint is for the two parties. Staff change bookings only through
+    # the admin services desk (`/admin/services/bookings/{id}/resolve-dispute`),
+    # which requires a reason, records it and moves the escrow correctly.
+    # Before SEC-001 any administrator could use this route to make any legal
+    # transition -- including `pending_payment -> confirmed`, i.e. skipping
+    # payment -- with no permission check and no audit note.
+    if actor_role == "admin":
+        raise _forbidden(
+            "Administrators change bookings from the services desk, not here."
+        )
 
     try:
         record_status_change(
@@ -1630,16 +1655,17 @@ def _load_quotation_for(
     if quotation is None:
         raise _not_found("Quotation not found.")
 
-    from app.models.user import UserRole
-
-    if user.role == UserRole.ADMIN:
-        return quotation, "admin"
     if quotation.customer_user_id == user.id:
         return quotation, "customer"
 
     store = db.get(Store, quotation.store_id)
     if store is not None and store.vendor_user_id == user.id:
         return quotation, "provider"
+
+    # Read-only staff access, gated on the RBAC permission rather than the bare
+    # admin role (SEC-001).
+    if _admin_may_read_services(db, user):
+        return quotation, "admin"
 
     # 404 rather than 403: confirming it exists to an unrelated party leaks
     # that this customer approached this provider.
@@ -1820,7 +1846,9 @@ def send_provider_quotation(
     db: Session, quotation_id: uuid.UUID, payload, current_user: User
 ) -> ServiceQuotation:
     quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
-    if actor_role not in ("provider", "admin"):
+    # Provider only. An administrator is not a party to the deal (see
+    # `counter_quotation`); letting staff set the price was a SEC-001 gap.
+    if actor_role != "provider":
         raise _forbidden("Only the provider can quote on this request.")
 
     try:

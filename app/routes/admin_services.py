@@ -30,7 +30,7 @@ from app.controllers.admin.services import (
     set_store_offerings,
     update_category,
 )
-from app.core.admin_permissions import require_admin_feature
+from app.core.admin_permissions import require_admin_feature, require_permission
 from app.core.database import get_db
 from app.models import User
 from app.schemas.service import (
@@ -54,6 +54,34 @@ router = APIRouter(prefix="/admin/services", tags=["admin-services"])
 RequireServicesAdmin = Annotated[User, Depends(require_admin_feature("services"))]
 RequireFinanceAdmin = Annotated[User, Depends(require_admin_feature("finance"))]
 RequireVendorsAdmin = Annotated[User, Depends(require_admin_feature("vendors"))]
+
+# Action-level guards for the writes (SEC-001 follow-up). The module guards
+# above answer "may this person open the services desk"; they let anyone with
+# *any* services permission -- e.g. the Review & Moderation Manager, who holds
+# only `services.view` -- create and delete categories, and let anyone with any
+# finance permission (the Treasury Officer included) settle a dispute and move
+# the held money, while the Services Manager role that the catalogue gives
+# `services.resolve_disputes` to was refused. These follow the catalogue.
+RequireServiceCategoriesManage = Annotated[
+    User, Depends(require_permission("services.manage_categories"))
+]
+RequireServicesModerate = Annotated[User, Depends(require_permission("services.moderate"))]
+RequireProviderDecision = Annotated[
+    User, Depends(require_permission("services.approve_providers", "vendors.approve"))
+]
+#: Reading the dispute desk: whoever settles disputes, and finance, which
+#: could read it before and still needs the held amounts for refunds.
+RequireDisputeDeskRead = Annotated[
+    User, Depends(require_permission("services.resolve_disputes", "finance.view_dashboard"))
+]
+#: Settling moves held money. Whoever the catalogue says settles disputes
+#: (`services.resolve_disputes`, the Services Manager), or finance's approver
+#: (`finance.approve_refunds`, the Finance Manager) -- but no longer the
+#: Treasury Officer, who sends money and must not also decide it is owed.
+RequireDisputeResolve = Annotated[
+    User,
+    Depends(require_permission("services.resolve_disputes", "finance.approve_refunds")),
+]
 
 
 # --- Overview -------------------------------------------------------------
@@ -81,7 +109,7 @@ def get_categories(_: RequireServicesAdmin, db: Session = Depends(get_db)):
 )
 def post_category(
     payload: ServiceCategoryWrite,
-    _: RequireServicesAdmin,
+    _: RequireServiceCategoriesManage,
     db: Session = Depends(get_db),
 ):
     return create_category(db, payload)
@@ -91,7 +119,7 @@ def post_category(
 def patch_category(
     category_id: str,
     payload: ServiceCategoryWrite,
-    _: RequireServicesAdmin,
+    _: RequireServiceCategoriesManage,
     db: Session = Depends(get_db),
 ):
     return update_category(db, category_id, payload)
@@ -100,7 +128,7 @@ def patch_category(
 @router.delete("/categories/{category_id}", response_model=ServiceCategoryRead)
 def delete_category(
     category_id: str,
-    _: RequireServicesAdmin,
+    _: RequireServiceCategoriesManage,
     db: Session = Depends(get_db),
 ):
     """Deactivates rather than deletes, so existing listings keep their home."""
@@ -126,7 +154,7 @@ def get_listings(
 @router.post("/listings/{service_id}/status", response_model=ServiceDetailRead)
 def post_listing_status(
     service_id: str,
-    _: RequireServicesAdmin,
+    _: RequireServicesModerate,
     new_status: Annotated[str, Query(alias="status")],
     reason: str | None = Query(default=None, max_length=500),
     db: Session = Depends(get_db),
@@ -160,7 +188,7 @@ def get_provider_applications(
 @router.post("/providers/{store_id}/decision", response_model=ProviderApplicationRead)
 def post_provider_decision(
     store_id: str,
-    _: RequireVendorsAdmin,
+    _: RequireProviderDecision,
     payload: ProviderApplicationDecision,
     db: Session = Depends(get_db),
 ):
@@ -182,7 +210,7 @@ def post_provider_decision(
 @router.post("/providers/{store_id}/verification")
 def post_provider_verification(
     store_id: str,
-    _: RequireVendorsAdmin,
+    _: RequireProviderDecision,
     verification: Annotated[str, Query()],
     db: Session = Depends(get_db),
 ):
@@ -193,7 +221,7 @@ def post_provider_verification(
 @router.post("/providers/{store_id}/offerings")
 def post_store_offerings(
     store_id: str,
-    _: RequireVendorsAdmin,
+    _: RequireProviderDecision,
     offerings: Annotated[list[str], Body(embed=True)],
     db: Session = Depends(get_db),
 ):
@@ -206,7 +234,7 @@ def post_store_offerings(
 
 @router.get("/bookings", response_model=list[BookingRead])
 def get_bookings(
-    _: RequireFinanceAdmin,
+    _: RequireDisputeDeskRead,
     status_filter: str | None = Query(default=None, alias="status"),
     store_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
@@ -221,7 +249,7 @@ def get_bookings(
 @router.post("/bookings/{booking_id}/resolve-dispute", response_model=BookingRead)
 def post_resolve_dispute(
     booking_id: uuid.UUID,
-    current_user: RequireFinanceAdmin,
+    current_user: RequireDisputeResolve,
     outcome: Annotated[str, Query()],
     note: Annotated[str, Query(max_length=500)],
     db: Session = Depends(get_db),
@@ -235,12 +263,15 @@ def post_resolve_dispute(
 
 # --- The dispute desk -----------------------------------------------------
 #
-# Behind `finance`, like resolution itself: a dispute record carries both
-# sides' accounts and the amount held, which is not general admin reading.
+# Read by whoever settles disputes (`services.resolve_disputes`) and by
+# finance; settled with `services.resolve_disputes` or `finance.approve_refunds`
+# (see RequireDisputeResolve). A dispute record
+# carries both sides' accounts and the amount held, which is not general
+# admin reading.
 
 @router.get("/disputes", response_model=list[AdminDisputeRead])
 def get_disputes(
-    _: RequireFinanceAdmin,
+    _: RequireDisputeDeskRead,
     status_filter: Annotated[str | None, Query(alias="status")] = "open",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -259,7 +290,7 @@ def get_disputes(
 @router.get("/disputes/{dispute_id}", response_model=AdminDisputeRead)
 def get_dispute_detail(
     dispute_id: uuid.UUID,
-    _: RequireFinanceAdmin,
+    _: RequireDisputeDeskRead,
     db: Session = Depends(get_db),
 ):
     """One case: both accounts, all evidence, and the booking it concerns."""
@@ -269,7 +300,7 @@ def get_dispute_detail(
 @router.post("/disputes/{dispute_id}/notes", response_model=AdminDisputeRead)
 def post_dispute_note(
     dispute_id: uuid.UUID,
-    admin_user: RequireFinanceAdmin,
+    admin_user: RequireDisputeResolve,
     note: Annotated[str, Body(embed=True)],
     db: Session = Depends(get_db),
 ):

@@ -114,15 +114,19 @@ def can_transition(
             False, f"A {current.replace('_', ' ')} booking cannot become {target.replace('_', ' ')}."
         )
 
-    # Admins may make any transition the machine itself permits. They cannot
-    # invent one: the legality check above still applies.
-    if actor_role == "admin":
-        return TransitionCheck(True)
-
+    # Checked before the admin shortcut: confirming a payment and expiring an
+    # unpaid booking belong to the backend's own verification and timers. An
+    # administrator "confirming" an unpaid booking would hand the provider a
+    # job nobody paid for (SEC-001).
     if (current, target) in SYSTEM_ONLY_TRANSITIONS and actor_role != "system":
         return TransitionCheck(
             False, "Only ODOS can make that change."
         )
+
+    # Admins may make any other transition the machine itself permits. They
+    # cannot invent one: the legality check above still applies.
+    if actor_role == "admin":
+        return TransitionCheck(True)
 
     permitted = ALLOWED_ACTORS.get((current, target), frozenset())
     if actor_role not in permitted:
