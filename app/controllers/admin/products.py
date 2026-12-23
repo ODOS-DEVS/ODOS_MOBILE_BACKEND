@@ -6,7 +6,7 @@ import logging
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import case, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.controllers.admin._shared import (
@@ -195,6 +195,23 @@ def list_admin_products(
         items=_serialize_admin_products(db, products),
         has_more=has_more,
     )
+
+
+def summarize_admin_products(db: Session, current_user: User) -> dict:
+    """Catalogue-wide counts for the admin products page.
+
+    The page used to count only the rows it had loaded, so with 15 loaded it
+    said "All 15, Active 1" over a catalogue of hundreds.
+    """
+    require_admin(current_user)
+    by_status = {
+        str(status_value): int(count)
+        for status_value, count in db.execute(
+            select(Product.status, func.count()).group_by(Product.status)
+        ).all()
+    }
+    out_of_stock = int(db.scalar(select(func.count()).select_from(Product).where(Product.stock <= 0)) or 0)
+    return {"total": sum(by_status.values()), "by_status": by_status, "out_of_stock": out_of_stock}
 
 
 def get_admin_product(db: Session, current_user: User, product_id: str) -> AdminProductRead:
