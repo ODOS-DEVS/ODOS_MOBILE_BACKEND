@@ -389,14 +389,22 @@ def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
     request racing a settlement) so `available_balance` can never be read,
     checked, and overwritten from two stale copies at once.
     """
-    wallet = db.scalar(
-        select(VendorWallet)
-        .where(VendorWallet.vendor_user_id == vendor_user_id)
-        .with_for_update()
-    )
+    lock = select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id).with_for_update()
+    wallet = db.scalar(lock)
     if wallet:
         return wallet
-    return get_or_create_vendor_wallet(db, vendor_user_id)
+    # First wallet for this vendor. Two requests could both see none and both
+    # insert; the loser hit the unique index and the request failed with a 500
+    # (four parallel booking confirmations: 200, 200, 500, 200 -- BIZ-034).
+    # Insert-or-nothing, then lock whichever row won.
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    db.execute(
+        pg_insert(VendorWallet)
+        .values(id=uuid.uuid4(), vendor_user_id=vendor_user_id)
+        .on_conflict_do_nothing(index_elements=["vendor_user_id"])
+    )
+    return db.scalar(lock.execution_options(populate_existing=True))
 
 
 def _lock_wallet_by_id(db: Session, wallet_id: uuid.UUID) -> VendorWallet:
