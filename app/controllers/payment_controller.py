@@ -439,7 +439,7 @@ def _apply_successful_payment(
         _dispatch_order_push(
             user=order.user,
             title="Payment confirmed",
-            body=f"Order #{order.order_number} is now being prepared.",
+            body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
             order=order,
             notification_event=payment_event,
         )

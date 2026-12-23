@@ -918,7 +918,7 @@ def activate_order_after_payment(
         user,
         kind="order_placed",
         title="Order placed successfully",
-        body=f"Order #{order.order_number} is now being prepared for delivery.",
+        body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
         icon="bag-handle-outline",
         accent="neutral",
         action_label="Track order",
