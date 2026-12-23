@@ -372,12 +372,19 @@ def _restore_inventory(db: Session, order: Order) -> None:
     release_order_inventory(db, order, note=f"Order #{order.order_number} cancelled")
 
 
-def _open_refund(db: Session, order: Order, *, initiated_by: User, vendor_user_id=None) -> OrderRefund:
+def _open_refund(
+    db: Session,
+    order: Order,
+    *,
+    initiated_by: User,
+    vendor_user_id=None,
+    include_delivery: bool = True,
+) -> OrderRefund:
     existing = open_refund_for(db, order, vendor_user_id)
     if existing is not None:
         return existing
 
-    quote = quote_refund(db, order, vendor_user_id=vendor_user_id)
+    quote = quote_refund(db, order, vendor_user_id=vendor_user_id, include_delivery=include_delivery)
     refund = OrderRefund(
         id=uuid.uuid4(),
         reference=refund_reference(),
@@ -728,7 +735,16 @@ def settle_cancelled_package(
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):
-        refund = _open_refund(db, order, initiated_by=initiated_by, vendor_user_id=vendor_user_id)
+        # D12: before dispatch the shopper gets the package's delivery fee back
+        # too; once it has left with a courier that trip was made and is kept.
+        dispatched = (previous_stage or "").strip().lower() in st.AFTER_DISPATCH
+        refund = _open_refund(
+            db,
+            order,
+            initiated_by=initiated_by,
+            vendor_user_id=vendor_user_id,
+            include_delivery=not dispatched,
+        )
         order.refund_status = st.REFUND_PENDING
 
     # The parent order only closes when nothing is left to fulfil.
