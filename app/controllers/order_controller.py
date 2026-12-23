@@ -322,7 +322,7 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         if not product.is_active or product.status != "active":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{item.title} is no longer available.",
+                detail=f"{product.title or item.title} is no longer available.",
             )
         # Deliberately the same wording as an unavailable product. Whose shop
         # was suspended, and why, is not a shopper's business -- and it is the
@@ -330,7 +330,7 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         if product.store_id not in sellable_store_ids:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{item.title} is no longer available.",
+                detail=f"{product.title or item.title} is no longer available.",
             )
         if product.stock < item.quantity:
             remaining = max(product.stock, 0)

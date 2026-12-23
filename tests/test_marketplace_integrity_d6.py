@@ -198,3 +198,14 @@ def test_vendor_campaign_no_longer_writes_a_missing_column():
     source = inspect.getsource(vc.create_vendor_campaign) + inspect.getsource(vc.update_vendor_campaign)
     assert "product_ids=payload" not in source
     assert "campaign.product_ids" not in source
+
+
+def test_an_unavailable_line_is_named_not_identified(db):
+    from app.services.pricing_service import compute_server_subtotal
+
+    line = SimpleNamespace(product_id="vendor-product-does-not-exist", quantity=1, title="Blue mug",
+                           selected_color=None, selected_size=None)
+    with pytest.raises(ValueError) as caught:
+        compute_server_subtotal(db, [line])
+    assert "Blue mug" in str(caught.value)
+    assert "vendor-product" not in str(caught.value)

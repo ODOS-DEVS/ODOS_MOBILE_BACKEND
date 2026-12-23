@@ -426,7 +426,9 @@ def compute_server_subtotal(
         pricing = resolved.get(item.product_id)
         if not pricing:
             raise ValueError(
-                f"Product {item.product_id} is no longer available for checkout."
+                # Named, not identified: the internal id means nothing to a
+                # shopper and should not be echoed back (BIZ-004 follow-up).
+                f"{(item.title or '').strip() or 'An item in your bag'} is no longer available."
             )
         subtotal += pricing.sale_price * item.quantity
     return round_money(subtotal), resolved
