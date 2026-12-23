@@ -371,7 +371,7 @@ def start_negotiation(db: Session, user: User, payload) -> NegotiationRead:
         customer_user_id=user.id,
         selected_color=payload.selected_color,
         selected_size=payload.selected_size,
-        listed_unit_price=int(product.price),
+        listed_unit_price=float(product.price),
         status=NegotiationStatus.OPEN.value,
     )
     db.add(negotiation)
@@ -564,7 +564,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
         selected_size=negotiation.selected_size,
         # Frozen against the shelf price *now*, not when haggling opened: that
         # is the price the shopper is actually being saved from.
-        listed_unit_price=int(product.price),
+        listed_unit_price=float(product.price),
         agreed_unit_price=pending.unit_price,
         quantity=pending.quantity,
         status=AgreementStatus.ACCEPTED.value,

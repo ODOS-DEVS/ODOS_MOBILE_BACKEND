@@ -171,6 +171,14 @@ def _parse_optional_int(value: str | None) -> int | None:
     return int(cleaned)
 
 
+def _blank_to_none(value: str | None) -> str | None:
+    """Pass a price through as text for the schema to parse; blank means absent."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def _parse_optional_float(value: str | None) -> float | None:
     if value is None:
         return None
@@ -489,7 +497,8 @@ async def add_vendor_product(
     name: Annotated[str, Form(min_length=1, max_length=255)],
     description: Annotated[str, Form(min_length=1, max_length=1000)],
     category: Annotated[str, Form(min_length=1, max_length=120)],
-    price: Annotated[int, Form(ge=0, le=MAX_PRICE)],
+    # Text, parsed by the schema with Decimal so 150.50 stays 150.50 (D9).
+    price: Annotated[str, Form(min_length=1, max_length=20)],
     stock: Annotated[int, Form(ge=0)],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
@@ -517,7 +526,7 @@ async def add_vendor_product(
         category_slug=category_slug,
         subcategory=subcategory,
         price=price,
-        old_price=_parse_optional_int(old_price),
+        old_price=_blank_to_none(old_price),
         stock=stock,
         image_key=image_key,
         image_url=image_url,
@@ -527,7 +536,7 @@ async def add_vendor_product(
         specifications=_split_multiline_values(specifications),
         is_returnable=is_returnable,
         is_negotiable=is_negotiable,
-        min_acceptable_price=_parse_optional_int(min_acceptable_price),
+        min_acceptable_price=_blank_to_none(min_acceptable_price),
         negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
         negotiation_note=negotiation_note,
     )
@@ -559,7 +568,7 @@ async def patch_vendor_product(
     category: Annotated[str | None, Form(min_length=1, max_length=120)] = None,
     category_slug: Annotated[str | None, Form(max_length=120)] = None,
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
-    price: Annotated[int | None, Form(ge=0)] = None,
+    price: Annotated[str | None, Form(max_length=20)] = None,
     old_price: Annotated[str | None, Form()] = None,
     stock: Annotated[int | None, Form(ge=0)] = None,
     image_key: Annotated[str | None, Form(min_length=1, max_length=100)] = None,
@@ -604,7 +613,7 @@ async def patch_vendor_product(
         "category_slug": category_slug,
         "subcategory": subcategory,
         "price": price,
-        "old_price": _parse_optional_int(old_price),
+        "old_price": _blank_to_none(old_price),
         "stock": stock,
         "image_key": image_key,
         "image_url": image_url,
@@ -615,7 +624,7 @@ async def patch_vendor_product(
         "specifications": _split_multiline_values(specifications),
         "is_returnable": is_returnable,
         "is_negotiable": is_negotiable,
-        "min_acceptable_price": _parse_optional_int(min_acceptable_price),
+        "min_acceptable_price": _blank_to_none(min_acceptable_price),
         "negotiation_max_quantity": _parse_optional_int(negotiation_max_quantity),
         "negotiation_note": negotiation_note,
         "status": status_value,

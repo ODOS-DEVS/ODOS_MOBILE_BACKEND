@@ -3,6 +3,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceOut
+
 
 class CategoryRead(BaseModel):
     id: str
@@ -27,8 +29,8 @@ class ProductRead(BaseModel):
     subcategory: str | None = None
     category_slugs: list[str] | None = None
     subcategory_slugs: list[str] | None = None
-    price: int
-    old_price: int | None
+    price: PriceOut
+    old_price: OptionalPriceOut
     discount: str | None
     #: Whether a shopper may haggle. The vendor's floor, their quantity cap and
     #: everything else private about negotiation is deliberately absent — this
@@ -354,9 +356,9 @@ class VendorCampaignSubmissionRead(BaseModel):
     product_title: str
     product_image_url: str | None = None
     #: The product's price today, for comparison against what was proposed.
-    current_price: int | None = None
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
+    current_price: OptionalPriceOut = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
     discount_percent: int | None = None
     vendor_note: str | None = None
     status: str
@@ -374,7 +376,7 @@ class VendorCampaignWorkspaceRead(BaseModel):
 
 class VendorCampaignSubmissionItem(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
-    proposed_price: int | None = Field(default=None, ge=1)
+    proposed_price: OptionalPriceIn = None
     vendor_note: str | None = Field(default=None, max_length=255)
 
 

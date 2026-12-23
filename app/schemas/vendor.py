@@ -4,6 +4,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import VendorStatus
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
 
 
@@ -373,8 +374,8 @@ class VendorVoucherRedemptionRead(BaseModel):
 class VendorFlashSaleNominationCreate(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
     event_id: uuid.UUID | None = None
-    proposed_price: int | None = Field(default=None, ge=1)
-    proposed_old_price: int | None = Field(default=None, ge=1)
+    proposed_price: OptionalPriceIn = None
+    proposed_old_price: OptionalPriceIn = None
     stock_limit: int | None = Field(default=None, ge=1)
     max_per_user: int | None = Field(default=None, ge=1)
     vendor_note: str | None = Field(default=None, max_length=255)
@@ -387,8 +388,8 @@ class VendorFlashSaleNominationRead(BaseModel):
     product_id: str
     product_title: str | None = None
     product_image_url: str | None = None
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
     stock_limit: int | None = None
     units_sold: int | None = None
     units_remaining: int | None = None
@@ -528,8 +529,8 @@ class VendorProductCreate(BaseModel):
     category: str = Field(min_length=1, max_length=120)
     category_slug: str | None = Field(default=None, max_length=120)
     subcategory: str | None = Field(default=None, max_length=120)
-    price: int = Field(ge=0)
-    old_price: int | None = Field(default=None, ge=0)
+    price: PriceIn
+    old_price: OptionalPriceIn = None
     stock: int = Field(ge=0)
     image_key: str = Field(default="bag", min_length=1, max_length=100)
     image_url: str | None = Field(default=None, max_length=500)
@@ -542,7 +543,7 @@ class VendorProductCreate(BaseModel):
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     is_negotiable: bool = False
-    min_acceptable_price: int | None = Field(default=None, ge=1)
+    min_acceptable_price: OptionalPriceIn = None
     negotiation_max_quantity: int | None = Field(default=None, ge=1, le=99)
     negotiation_note: str | None = Field(default=None, max_length=255)
 
@@ -590,8 +591,8 @@ class VendorProductUpdate(BaseModel):
     category: str | None = Field(default=None, min_length=1, max_length=120)
     category_slug: str | None = Field(default=None, max_length=120)
     subcategory: str | None = Field(default=None, max_length=120)
-    price: int | None = Field(default=None, ge=0)
-    old_price: int | None = Field(default=None, ge=0)
+    price: OptionalPriceIn = None
+    old_price: OptionalPriceIn = None
     stock: int | None = Field(default=None, ge=0)
     image_key: str | None = Field(default=None, min_length=1, max_length=100)
     image_url: str | None = Field(default=None, max_length=500)
@@ -615,7 +616,7 @@ class VendorProductUpdate(BaseModel):
     #: means "leave alone", matching every other field here; the column is
     #: NOT NULL, so the controller's non-nullable sweep drops it.
     is_negotiable: bool | None = None
-    min_acceptable_price: int | None = Field(default=None, ge=1)
+    min_acceptable_price: OptionalPriceIn = None
     negotiation_max_quantity: int | None = Field(default=None, ge=1, le=99)
     negotiation_note: str | None = Field(default=None, max_length=255)
     status: str | None = Field(default=None, min_length=1, max_length=30)
@@ -728,8 +729,8 @@ class VendorProductRead(BaseModel):
     category: str
     category_slug: str | None = None
     subcategory: str | None = None
-    price: int
-    old_price: int | None = None
+    price: PriceOut
+    old_price: OptionalPriceOut = None
     discount: str | None = None
     stock: int
     reserved_stock: int = 0
@@ -745,7 +746,7 @@ class VendorProductRead(BaseModel):
     #: Price negotiation. The floor appears here because this schema is only
     #: ever returned to the vendor who owns the product.
     is_negotiable: bool = False
-    min_acceptable_price: int | None = None
+    min_acceptable_price: OptionalPriceOut = None
     negotiation_max_quantity: int | None = None
     negotiation_note: str | None = None
     status: str

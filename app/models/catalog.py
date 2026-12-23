@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    Numeric,
     Boolean,
     DateTime,
     Float,
@@ -67,9 +68,9 @@ class Product(Base):
     subcategory: Mapped[str | None] = mapped_column(String(120), nullable=True)
     category_slugs: Mapped[list[str] | None] = mapped_column(ARRAY(String(80)), nullable=True)
     subcategory_slugs: Mapped[list[str] | None] = mapped_column(ARRAY(String(120)), nullable=True)
-    price: Mapped[int] = mapped_column(Integer, nullable=False)
-    old_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    regular_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
+    old_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
+    regular_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     sale_starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sale_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     discount: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -99,7 +100,7 @@ class Product(Base):
     )
     #: The vendor's private floor. Never named in a public schema, never sent to
     #: a shopper, and used only to judge offers on the server.
-    min_acceptable_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    min_acceptable_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     #: Cap on how many units one agreement may cover. Null means stock decides.
     negotiation_max_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: Vendor-written conditions shown to shoppers, e.g. "bulk orders only".
@@ -424,8 +425,8 @@ class FlashSaleEventProduct(Base):
         primary_key=True,
     )
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
-    flash_sale_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    flash_sale_old_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    flash_sale_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
+    flash_sale_old_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     stock_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     units_sold: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     #: Most flash-priced units one shopper may hold across their open and paid
@@ -489,8 +490,8 @@ class FlashSaleNomination(Base):
         nullable=False,
         index=True,
     )
-    proposed_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    proposed_old_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proposed_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
+    proposed_old_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     stock_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_per_user: Mapped[int | None] = mapped_column(Integer, nullable=True)
     vendor_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -771,10 +772,10 @@ class MerchandisingCampaignOptIn(Base):
     # What the vendor proposes the product should cost while the campaign runs. Kept here and
     # never written onto `products.price`: the shelf price must not move because a nomination
     # was submitted, only once an admin approves and the campaign is actually running.
-    proposed_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proposed_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     # The shelf price as it stood at submission, so the discount the admin reviews is the
     # discount that was offered even if the vendor reprices afterwards.
-    proposed_old_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proposed_old_price: Mapped[float | None] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
     vendor_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     review_notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reviewed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(

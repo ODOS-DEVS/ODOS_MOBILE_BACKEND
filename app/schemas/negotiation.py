@@ -11,12 +11,14 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
+
 
 class NegotiationOfferRead(BaseModel):
     id: uuid.UUID
     actor_role: str
     created_by_user_id: uuid.UUID
-    unit_price: int
+    unit_price: PriceOut
     quantity: int
     message: str | None = None
     status: str
@@ -31,8 +33,8 @@ class NegotiationAgreementRead(BaseModel):
     reference: str
     negotiation_id: uuid.UUID
     product_id: str
-    listed_unit_price: int
-    agreed_unit_price: int
+    listed_unit_price: PriceOut
+    agreed_unit_price: PriceOut
     quantity: int
     currency: str
     status: str
@@ -63,10 +65,10 @@ class NegotiationRead(BaseModel):
     thread_id: uuid.UUID | None = None
     selected_color: str | None = None
     selected_size: str | None = None
-    listed_unit_price: int
+    listed_unit_price: PriceOut
     #: Price the product is listed at *now*, which may differ from the price
     #: when haggling opened.
-    current_listed_price: int | None = None
+    current_listed_price: OptionalPriceOut = None
     status: str
     #: Whose move it is: "customer", "vendor", or null when nothing is pending.
     awaiting: str | None = None
@@ -81,7 +83,7 @@ class NegotiationRead(BaseModel):
 
 class NegotiationStartPayload(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
-    unit_price: int = Field(ge=1)
+    unit_price: PriceIn
     quantity: int = Field(default=1, ge=1, le=99)
     message: str | None = Field(default=None, max_length=500)
     selected_color: str | None = Field(default=None, max_length=60)
@@ -91,7 +93,7 @@ class NegotiationStartPayload(BaseModel):
 class NegotiationOfferPayload(BaseModel):
     """A counter, from either side."""
 
-    unit_price: int = Field(ge=1)
+    unit_price: PriceIn
     quantity: int | None = Field(default=None, ge=1, le=99)
     message: str | None = Field(default=None, max_length=500)
 
@@ -105,7 +107,7 @@ class VendorNegotiationSettings(BaseModel):
 
     is_negotiable: bool = False
     #: Private. Returned only on this vendor-authenticated schema.
-    min_acceptable_price: int | None = Field(default=None, ge=1)
+    min_acceptable_price: OptionalPriceIn = None
     negotiation_max_quantity: int | None = Field(default=None, ge=1, le=99)
     negotiation_note: str | None = Field(default=None, max_length=255)
 
@@ -129,9 +131,9 @@ class AdminNegotiationRead(BaseModel):
     vendor_name: str | None = None
     customer_user_id: uuid.UUID
     customer_name: str | None = None
-    listed_unit_price: int
-    latest_offer_price: int | None = None
-    agreed_unit_price: int | None = None
+    listed_unit_price: PriceOut
+    latest_offer_price: OptionalPriceOut = None
+    agreed_unit_price: OptionalPriceOut = None
     quantity: int | None = None
     agreement_reference: str | None = None
     agreement_status: str | None = None
@@ -145,7 +147,7 @@ class AdminNegotiationRead(BaseModel):
 class AdminNegotiationDetailRead(AdminNegotiationRead):
     """The dispute view: every offer in sequence, with the agreement it produced."""
 
-    current_listed_price: int | None = None
+    current_listed_price: OptionalPriceOut = None
     product_is_negotiable: bool = False
     selected_color: str | None = None
     selected_size: str | None = None

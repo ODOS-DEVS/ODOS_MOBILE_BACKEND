@@ -6,6 +6,7 @@ from datetime import date, datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models import VendorStatus
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
 from app.schemas.payment import AdminPaymentTransactionRead
 from app.services.image_host_policy import DisallowedImageHost, validate_image_url
@@ -337,8 +338,8 @@ class AdminStoreProductRead(BaseModel):
     id: str
     name: str
     status: str
-    price: int
-    old_price: int | None = None
+    price: PriceOut
+    old_price: OptionalPriceOut = None
     discount: str | None = None
     stock: int
     category: str
@@ -528,8 +529,8 @@ class AdminProductRead(BaseModel):
     audience_slug: str | None = None
     section: str | None = None
     placement_tags: list[str] | None = None
-    price: int
-    old_price: int | None = None
+    price: PriceOut
+    old_price: OptionalPriceOut = None
     discount: str | None = None
     rating: float | None = None
     reviews: str | None = None
@@ -552,8 +553,8 @@ class AdminProductCreate(BaseModel):
     store_id: str | None = Field(default=None, max_length=50)
     audience_slug: str | None = Field(default=None, max_length=50)
     section: str | None = Field(default=None, max_length=50)
-    price: int = Field(ge=0)
-    old_price: int | None = Field(default=None, ge=0)
+    price: PriceIn
+    old_price: OptionalPriceIn = None
     stock: int = Field(ge=0)
     rating: float | None = Field(default=None, ge=0, le=5)
     reviews: str | None = Field(default=None, max_length=50)
@@ -774,8 +775,8 @@ class AdminFlashSaleNominationRead(BaseModel):
     product_title: str | None = None
     vendor_user_id: uuid.UUID
     vendor_name: str | None = None
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
     stock_limit: int | None = None
     units_sold: int | None = None
     units_remaining: int | None = None
@@ -791,8 +792,8 @@ class AdminFlashSaleNominationReview(BaseModel):
     status: str = Field(min_length=1, max_length=20)
     review_notes: str | None = Field(default=None, max_length=255)
     event_id: uuid.UUID | None = None
-    flash_sale_price: int | None = Field(default=None, ge=1)
-    flash_sale_old_price: int | None = Field(default=None, ge=1)
+    flash_sale_price: OptionalPriceIn = None
+    flash_sale_old_price: OptionalPriceIn = None
     stock_limit: int | None = Field(default=None, ge=1)
 
     @field_validator("status", mode="before")
@@ -1321,9 +1322,9 @@ class AdminMerchandisingCampaignOptInRead(BaseModel):
     vendor_name: str | None = None
     #: What the vendor asked the product to cost during the campaign, and the shelf price
     #: at the moment they asked. Never written back onto the product itself.
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
-    current_price: int | None = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
+    current_price: OptionalPriceOut = None
     discount_percent: int | None = None
     vendor_note: str | None = None
     status: str
@@ -1338,7 +1339,7 @@ class AdminBelowFloorProductRead(BaseModel):
 
     id: str
     title: str
-    price: int
+    price: PriceOut
     store_id: str | None = None
     category: str
     min_price: int
