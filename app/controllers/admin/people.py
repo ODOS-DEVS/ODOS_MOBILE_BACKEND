@@ -491,6 +491,19 @@ def list_admin_vendors(
     )
 
 
+def _order_numbers_if_allowed(db: Session, current_user: User, open_orders) -> list[str]:
+    """Order numbers only for an admin who may read orders (SEC-005).
+
+    A vendors-only admin saw which orders a vendor had open, a view their role
+    does not grant. They still get the count.
+    """
+    from app.services.admin_rbac import has_permission
+
+    if not has_permission(db, current_user, "orders.view"):
+        return []
+    return [entry.order_number for entry in open_orders]
+
+
 def get_admin_vendor(db: Session, current_user: User, vendor_id: str) -> AdminVendorRead:
     require_admin(current_user)
     vendor = db.scalar(select(User).where(User.id == vendor_id))
@@ -501,7 +514,7 @@ def get_admin_vendor(db: Session, current_user: User, vendor_id: str) -> AdminVe
     serialized = _serialize_vendor(db, vendor)
     open_orders = open_orders_for_vendor(db, vendor.id)
     serialized.open_orders = len(open_orders)
-    serialized.open_order_numbers = [entry.order_number for entry in open_orders]
+    serialized.open_order_numbers = _order_numbers_if_allowed(db, current_user, open_orders)
     return serialized
 
 
@@ -574,7 +587,7 @@ def update_admin_vendor_status(
     else:
         open_orders = open_orders_for_vendor(db, vendor.id)
     serialized.open_orders = len(open_orders)
-    serialized.open_order_numbers = [entry.order_number for entry in open_orders]
+    serialized.open_order_numbers = _order_numbers_if_allowed(db, current_user, open_orders)
     return serialized
 
 
