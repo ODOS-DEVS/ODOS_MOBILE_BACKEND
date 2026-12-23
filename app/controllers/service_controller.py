@@ -330,6 +330,19 @@ def get_public_service_detail(db: Session, service_id: str) -> Service:
 
     service = get_public_service(db, service_id)
     service._public_projects = published_projects_for(db, service)
+    # Track record across the whole business, not just this listing: a
+    # provider's third service should not look brand new.
+    completed = db.scalar(
+        select(func.count(Booking.id)).where(
+            Booking.store_id == service.store_id, Booking.status == "completed"
+        )
+    )
+    reviews = db.scalar(
+        select(func.coalesce(func.sum(Service.review_count), 0)).where(
+            Service.store_id == service.store_id, Service.status == "active"
+        )
+    )
+    service._provider_stats = {"completed_jobs": int(completed or 0), "review_count": int(reviews or 0)}
     return service
 
 

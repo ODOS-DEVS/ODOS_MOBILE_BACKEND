@@ -276,6 +276,11 @@ class ServiceProviderRead(BaseModel):
     bio: str | None = None
     credentials: list[str] = []
     service_areas: list[str] = []
+    member_since: date | None = None
+    #: Bookings this provider has completed, across all their listings.
+    completed_jobs: int | None = None
+    #: Published reviews across all their listings.
+    review_count: int | None = None
 
 
 class ProjectImageRead(BaseModel):

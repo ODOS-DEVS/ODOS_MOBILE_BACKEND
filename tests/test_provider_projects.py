@@ -183,3 +183,17 @@ def test_delete_image_and_project_remove_files(db, setup, monkeypatch):
     projects.delete_project(db, vendor, str(project.id))
     assert len(removed) == 2
     assert db.get(ProviderProject, project.id) is None
+
+
+def test_detail_carries_the_providers_track_record_across_listings(db, setup):
+    _vendor, store, bathrooms, kitchens = setup
+    bathrooms.review_count = 3
+    kitchens.review_count = 4
+    db.flush()
+
+    provider = ServiceDetailRead.model_validate(get_public_service_detail(db, bathrooms.id)).provider
+
+    assert provider.review_count == 7
+    assert provider.completed_jobs == 0
+    assert provider.member_since is not None
+

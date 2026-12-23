@@ -387,6 +387,9 @@ class Service(Base):
             "bio": store.provider_bio,
             "credentials": list(store.provider_credentials or []),
             "service_areas": list(store.provider_service_areas or []),
+            "member_since": store.created_at.date() if store.created_at else None,
+            # Counted by the detail read (get_public_service_detail); absent elsewhere.
+            **getattr(self, "_provider_stats", {}),
         }
 
     @property
