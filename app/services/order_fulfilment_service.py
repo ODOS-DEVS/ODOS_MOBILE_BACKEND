@@ -30,6 +30,19 @@ def order_payment_is_settled(order: Order) -> bool:
     return (order.payment_status or "").strip().lower() in PAID_PAYMENT_STATUSES
 
 
+def order_was_paid_then_cancelled(order: Order) -> bool:
+    """A cancelled order that money had been taken for.
+
+    The vendor sees these in their order history: they may have started on it,
+    and a refund is going back out. An order cancelled before anyone paid was
+    never a job and stays out of their view. `paid_at` survives cancellation;
+    `payment_status` may not.
+    """
+    if (order.status or "").strip().lower() not in {"cancelled", "refunded"}:
+        return False
+    return getattr(order, "paid_at", None) is not None or order_payment_is_settled(order)
+
+
 def order_is_closed(order: Order) -> bool:
     return (order.status or "").strip().lower() in CLOSED_ORDER_STATUSES
 

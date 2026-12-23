@@ -85,6 +85,7 @@ from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
     order_is_fulfilment_eligible,
+    order_was_paid_then_cancelled,
 )
 from app.services.order_package_service import (
     VENDOR_STAGE_PROGRESS,
@@ -647,6 +648,7 @@ def list_vendor_orders_payloads(
     user: User,
     *,
     include_unfulfillable: bool = False,
+    include_paid_cancelled: bool = False,
 ) -> list[VendorOrderRead]:
     """Orders this vendor may work on.
 
@@ -682,7 +684,11 @@ def list_vendor_orders_payloads(
 
     payloads: list[VendorOrderRead] = []
     for order in orders:
-        if not include_unfulfillable and not order_is_fulfilment_eligible(order):
+        if (
+            not include_unfulfillable
+            and not order_is_fulfilment_eligible(order)
+            and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
+        ):
             continue
         payload = _serialize_vendor_order(db, user, order)
         if payload:
@@ -1961,7 +1967,10 @@ def list_vendor_orders(
     offset: int | None = None,
 ) -> list[VendorOrderRead]:
     require_vendor_access(user)
-    orders = list_vendor_orders_payloads(db, user)
+    # The Orders page also lists orders the shopper cancelled after paying, so
+    # the vendor can see what happened. Sales figures and reminders, which use
+    # list_vendor_orders_payloads directly, still leave them out.
+    orders = list_vendor_orders_payloads(db, user, include_paid_cancelled=True)
 
     cleaned_query = (q or "").strip().lower()
     if cleaned_query:
