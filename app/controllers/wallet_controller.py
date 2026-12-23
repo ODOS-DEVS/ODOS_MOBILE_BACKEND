@@ -307,6 +307,9 @@ def _serialize_vendor_wallet(
 
     session = object_session(wallet)
     held = held_vendor_earnings(session, wallet.vendor_user_id) if session is not None else 0.0
+    # Shown as the part of *this* balance that is held: earlier withdrawals
+    # can leave the ledger hold larger than what is left in the wallet.
+    held = _round_money(min(held, max(float(wallet.available_balance or 0), 0.0)))
     return VendorWalletRead(
         id=wallet.id,
         vendor_user_id=wallet.vendor_user_id,
