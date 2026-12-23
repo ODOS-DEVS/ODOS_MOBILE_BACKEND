@@ -457,6 +457,12 @@ class VendorWalletRead(BaseModel):
     vendor_user_id: uuid.UUID
     currency: str
     available_balance: float
+    #: Part of available_balance still inside the return window or under an
+    #: open return; not withdrawable yet (BIZ-007).
+    held_balance: float = 0.0
+    #: What a withdrawal may take now: available_balance - held_balance.
+    withdrawable_balance: float = 0.0
+    earnings_hold_days: int = 0
     pending_withdrawal_balance: float
     lifetime_earnings: float
     total_withdrawn: float

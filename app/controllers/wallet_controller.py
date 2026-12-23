@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select, union
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.finance_controller import record_vendor_payout_paid
@@ -236,6 +236,58 @@ def _recent_vendor_transactions(db: Session, wallet: VendorWallet):
     )
 
 
+#: Statuses a return request leaves behind once it is settled one way or the
+#: other. Mirrors return_request_service.TERMINAL_RETURN_STATUSES (imported
+#: lazily there would be circular: that module imports this one).
+_SETTLED_RETURN_STATUSES = ("rejected", "refunded", "exchanged")
+
+
+def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
+    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
+
+    Sales were credited to `available_balance` the moment an order was
+    delivered and could be withdrawn the same minute. A shopper who then
+    returned the item was refunded with money ODOS had already paid out, and
+    the vendor's wallet went negative with no way to recover it.
+
+    Derived from the ledger rather than kept as a second balance: for every
+    order whose settlement is younger than `settings.return_window_days`, or
+    that has a return still open, the *net* the vendor holds for it (credit
+    less any reversal already taken) is held back. Nothing about how earnings
+    are credited changes; only what may be withdrawn.
+    """
+    from app.models import ReturnRequest
+
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(days=int(settings.return_window_days))
+    recently_settled = select(VendorWalletTransaction.order_id).where(
+        VendorWalletTransaction.vendor_user_id == vendor_user_id,
+        VendorWalletTransaction.kind == "sale_settlement",
+        VendorWalletTransaction.order_id.is_not(None),
+        VendorWalletTransaction.created_at > cutoff,
+    )
+    under_return = select(ReturnRequest.order_id).where(
+        ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES),
+    )
+    held_orders = union(recently_settled, under_return).subquery()
+    per_order = (
+        select(func.sum(VendorWalletTransaction.amount).label("net"))
+        .where(
+            VendorWalletTransaction.vendor_user_id == vendor_user_id,
+            VendorWalletTransaction.order_id.in_(select(held_orders.c[0])),
+        )
+        .group_by(VendorWalletTransaction.order_id)
+        .subquery()
+    )
+    held = db.scalar(select(func.coalesce(func.sum(func.greatest(per_order.c.net, 0)), 0)))
+    return _round_money(float(held or 0))
+
+
+def withdrawable_balance(db: Session, wallet: VendorWallet) -> float:
+    held = held_vendor_earnings(db, wallet.vendor_user_id)
+    return _round_money(max(float(wallet.available_balance or 0) - held, 0.0))
+
+
 def _serialize_vendor_wallet(
     wallet: VendorWallet,
     recent_transactions=None,
@@ -251,11 +303,18 @@ def _serialize_vendor_wallet(
         key=lambda request: request.created_at,
         reverse=True,
     )[:VENDOR_WALLET_HISTORY_LIMIT]
+    from sqlalchemy.orm import object_session
+
+    session = object_session(wallet)
+    held = held_vendor_earnings(session, wallet.vendor_user_id) if session is not None else 0.0
     return VendorWalletRead(
         id=wallet.id,
         vendor_user_id=wallet.vendor_user_id,
         currency=wallet.currency,
         available_balance=_round_money(wallet.available_balance),
+        held_balance=held,
+        withdrawable_balance=_round_money(max(float(wallet.available_balance or 0) - held, 0.0)),
+        earnings_hold_days=int(settings.return_window_days),
         pending_withdrawal_balance=_round_money(wallet.pending_withdrawal_balance),
         lifetime_earnings=_round_money(wallet.lifetime_earnings),
         total_withdrawn=_round_money(wallet.total_withdrawn),
@@ -938,6 +997,18 @@ def create_vendor_withdrawal_request(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You do not have enough available balance for that withdrawal.",
+        )
+    # Earnings still inside the return window (or under an open return) stay
+    # put until it closes, so a refund is never paid from money already gone.
+    withdrawable = withdrawable_balance(db, wallet)
+    if amount > withdrawable:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"GHS {withdrawable:,.2f} is available to withdraw now. Earnings from recent "
+                f"orders are released {int(settings.return_window_days)} days after delivery, "
+                "once the return window has closed."
+            ),
         )
 
     if not (
