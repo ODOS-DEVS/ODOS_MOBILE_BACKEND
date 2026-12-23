@@ -472,14 +472,25 @@ def list_my_bookings(
     return list(db.scalars(stmt))
 
 
-def _load_booking_for(db: Session, booking_id: uuid.UUID, user: User) -> tuple[Booking, str]:
-    """Fetch a booking and work out what the caller is to it."""
+def _load_booking_for(
+    db: Session, booking_id: uuid.UUID, user: User, *, lock: bool = False
+) -> tuple[Booking, str]:
+    """Fetch a booking and work out what the caller is to it.
 
-    booking = db.scalar(
+    `lock=True` for anything that changes the booking or moves its money
+    (D22): the row is locked before the caller checks its state, so a second
+    parallel request waits and then sees the first one's result instead of
+    acting on the same stale state (BIZ-040, BIZ-041).
+    """
+
+    stmt = (
         select(Booking)
         .where(Booking.id == booking_id)
         .options(selectinload(Booking.addons), selectinload(Booking.service), selectinload(Booking.status_history))
     )
+    if lock:
+        stmt = stmt.with_for_update(of=Booking).execution_options(populate_existing=True)
+    booking = db.scalar(stmt)
     if booking is None:
         raise _not_found("Booking not found.")
 
@@ -528,7 +539,7 @@ def get_booking(db: Session, booking_id: uuid.UUID, current_user: User) -> tuple
 def transition_booking(
     db: Session, booking_id: uuid.UUID, payload, current_user: User
 ) -> Booking:
-    booking, actor_role = _load_booking_for(db, booking_id, current_user)
+    booking, actor_role = _load_booking_for(db, booking_id, current_user, lock=True)
 
     # This endpoint is for the two parties. Staff change bookings only through
     # the admin services desk (`/admin/services/bookings/{id}/resolve-dispute`),
@@ -1437,7 +1448,7 @@ def confirm_booking_work(
     can never confirm their own work -- that would make the hold decorative.
     """
 
-    booking, actor_role = _load_booking_for(db, booking_id, current_user)
+    booking, actor_role = _load_booking_for(db, booking_id, current_user, lock=True)
 
     if actor_role != "customer":
         raise _forbidden("Only the customer can confirm the work.")
@@ -1480,7 +1491,7 @@ def _dispute_party(db: Session, booking_id: uuid.UUID, user: User) -> tuple[Book
     *as* the customer would put words in a claimant's mouth.
     """
 
-    booking, actor_role = _load_booking_for(db, booking_id, user)
+    booking, actor_role = _load_booking_for(db, booking_id, user, lock=True)
     if actor_role not in ("customer", "provider"):
         raise _forbidden("Only the customer or the provider can do that.")
     return booking, actor_role

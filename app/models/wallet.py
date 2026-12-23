@@ -137,6 +137,8 @@ class VendorWalletTransaction(Base):
         index=True,
     )
     kind: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    #: One money event, one row (D22): unique when set. See wallet_idempotency.
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True, unique=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     gross_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -357,6 +359,8 @@ class CustomerWalletTransaction(Base):
         index=True,
     )
     kind: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    #: One money event, one row (D22): unique when set. See wallet_idempotency.
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True, unique=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     balance_after: Mapped[float] = mapped_column(Float, nullable=False)

@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.service import Booking
+from app.services import wallet_idempotency
 from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,17 @@ def refund_booking_to_wallet(db: Session, booking: Booking, *, reason: str) -> f
     amount = _round(booking.amount_paid)
     if amount <= 0 or booking.payment_status == "refunded":
         return 0.0
+
+    # Exactly once (D22, BIZ-040). Five parallel cancels each saw an unrefunded
+    # booking and each credited the wallet. Take the booking row lock (a no-op
+    # when the caller already holds it) and re-read the refund state the
+    # database has, not this session's copy.
+    current = db.execute(
+        select(Booking.payment_status).where(Booking.id == booking.id).with_for_update()
+    ).scalar_one_or_none()
+    if current == "refunded":
+        booking.payment_status = "refunded"
+        return 0.0
     if booking.earnings_released_at is not None:
         logger.warning(
             "Booking %s cancelled after its earnings were released; refund left to the services desk.",
@@ -53,21 +65,26 @@ def refund_booking_to_wallet(db: Session, booking: Booking, *, reason: str) -> f
         )
         return 0.0
 
+    customer = db.get(User, booking.customer_user_id)
+    if customer is None:
+        return 0.0
+
+    # Checked after the wallet lock, so a credit committed by a request we
+    # waited on is visible; the unique key is the floor under both locks.
+    wallet = get_or_create_customer_wallet_for_update(db, customer.id)
+    key = wallet_idempotency.booking_refund(booking.id)
     already = db.scalar(
         select(CustomerWalletTransaction.id).where(
-            CustomerWalletTransaction.kind == WALLET_KIND,
-            CustomerWalletTransaction.metadata_json["booking_id"].as_string() == str(booking.id),
+            (CustomerWalletTransaction.idempotency_key == key)
+            | (
+                (CustomerWalletTransaction.kind == WALLET_KIND)
+                & (CustomerWalletTransaction.metadata_json["booking_id"].as_string() == str(booking.id))
+            )
         )
     )
     if already:
         booking.payment_status = "refunded"
         return 0.0
-
-    customer = db.get(User, booking.customer_user_id)
-    if customer is None:
-        return 0.0
-
-    wallet = get_or_create_customer_wallet_for_update(db, customer.id)
     wallet.available_balance = _round(wallet.available_balance + amount)
     wallet.lifetime_refunds = _round(wallet.lifetime_refunds + amount)
     db.add(
@@ -75,6 +92,7 @@ def refund_booking_to_wallet(db: Session, booking: Booking, *, reason: str) -> f
             wallet_id=wallet.id,
             user_id=customer.id,
             kind=WALLET_KIND,
+            idempotency_key=key,
             title=f"Refund for booking {booking.booking_number}",
             amount=amount,
             balance_after=wallet.available_balance,
