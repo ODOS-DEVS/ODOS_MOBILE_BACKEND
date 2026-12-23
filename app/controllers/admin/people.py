@@ -562,11 +562,14 @@ def update_admin_vendor_status(
     # Suspension locks the vendor out of fulfilment, so their paid orders
     # would otherwise sit at "processing" with nobody told (BIZ-020).
     from app.services.vendor_suspension_service import (
+        close_unpaid_orders_for_vendor,
         notify_suspension_consequences,
         open_orders_for_vendor,
     )
 
     if payload.status == "suspended" and before_status != VendorStatus.SUSPENDED.value:
+        # Unpaid orders can no longer be paid for (D13).
+        close_unpaid_orders_for_vendor(db, vendor)
         open_orders = notify_suspension_consequences(db, vendor, serialized.business_name)
     else:
         open_orders = open_orders_for_vendor(db, vendor.id)

@@ -82,6 +82,89 @@ def open_orders_for_vendor(db: Session, vendor_id) -> list[OpenVendorOrder]:
     ]
 
 
+def close_unpaid_orders_for_vendor(db: Session, vendor: User) -> list[str]:
+    """Close the suspended vendor's unpaid orders so they can no longer be paid.
+
+    Decision D13, BIZ-020 reopen. An order placed before the suspension kept
+    its open checkout: the shopper paid it, it went to processing, and the
+    locked-out vendor got a "new order" alert. These orders are now cancelled
+    at suspension, their stock reservation goes back, and their payment
+    attempts are marked expired. If money lands anyway, the late-payment path
+    records it and refunds it (`_refund_payment_for_closed_order`). The
+    shopper is told the seller is unavailable. Returns the order numbers.
+    Never raises.
+    """
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from app.controllers.notification_controller import create_notification_event
+    from app.models import OrderItem
+    from app.models.payment import PaymentTransaction
+    from app.services.order_reservation_service import release_order_inventory
+
+    closed: list[str] = []
+    try:
+        order_ids = list(
+            db.scalars(
+                select(Order.id)
+                .join(OrderItem, OrderItem.order_id == Order.id)
+                .where(
+                    OrderItem.vendor_user_id == vendor.id,
+                    Order.status == st.ORDER_PENDING_PAYMENT,
+                    Order.payment_status != "paid",
+                )
+                .distinct()
+            ).all()
+        )
+        for order_id in order_ids:
+            order = db.scalar(
+                select(Order).where(Order.id == order_id).with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if order is None or order.status != st.ORDER_PENDING_PAYMENT or order.payment_status == "paid":
+                continue
+            order.status = "cancelled"
+            order.cancelled_at = datetime.now(UTC)
+            order.cancellation_reason_code = "vendor_issue"
+            order.cancellation_reason = "The seller is not taking orders at the moment."
+            release_order_inventory(db, order, note=f"Order #{order.order_number}: seller suspended")
+            db.execute(
+                update(PaymentTransaction)
+                .where(
+                    PaymentTransaction.order_id == order.id,
+                    PaymentTransaction.status.in_(("initialized", "pending")),
+                )
+                .values(status="expired", gateway_response="Seller suspended before payment.")
+            )
+            closed.append(order.order_number)
+            shopper = db.get(User, order.user_id)
+            if shopper is not None:
+                try:
+                    create_notification_event(
+                        db,
+                        shopper,
+                        kind="order_cancelled",
+                        title="Order cancelled",
+                        body=(
+                            f"Order #{order.order_number} was cancelled before payment because the "
+                            "seller is not taking orders at the moment. Nothing was charged."
+                        ),
+                        icon="close-circle-outline",
+                        accent="warning",
+                        action_label="View order",
+                        route_type="order",
+                        route_target_id=str(order.id),
+                    )
+                except Exception:
+                    logger.exception("Could not tell shopper about order %s", order.order_number)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not close unpaid orders for suspended vendor %s", vendor.id)
+    return closed
+
+
 def notify_suspension_consequences(db: Session, vendor: User, store_name: str) -> list[OpenVendorOrder]:
     """Tell shoppers and order admins. Never raises: suspension must not fail on a notice."""
     from app.controllers.notification_controller import create_notification_event
