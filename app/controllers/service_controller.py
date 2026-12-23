@@ -917,6 +917,9 @@ SERVICE_REVIEW_FIELDS = (
     "subcategory_id",
     "requirements_note",
     "cancellation_policy",
+    # Free text shown to shoppers ("Accra", or "PAY CASH ONLY - WhatsApp ..."),
+    # so reviewed like the rest (BIZ-016 round 3).
+    "service_areas",
 )
 
 #: Statuses a listing reaches only through an approval.
@@ -924,7 +927,11 @@ _APPROVED_SERVICE_STATUSES = frozenset({"active", "paused"})
 
 
 def _service_review_fingerprint(service: Service) -> tuple:
-    return tuple(getattr(service, field, None) for field in SERVICE_REVIEW_FIELDS)
+    def frozen(value):
+        # service_areas is a list; compare it by value, not identity.
+        return tuple(value) if isinstance(value, list) else value
+
+    return tuple(frozen(getattr(service, field, None)) for field in SERVICE_REVIEW_FIELDS)
 
 
 def _offer_text(obj) -> tuple:
@@ -985,6 +992,16 @@ def set_service_status(
         raise _bad_request(
             "This listing is waiting for review, so it's already hidden from customers. "
             "It goes live once ODOS approves it."
+        )
+    # Review is a one-way gate (D24). "Paused" means "paused as approved": it
+    # is the one status a vendor can turn straight back into active. So it
+    # may only be reached from active. Reaching it from draft or archived
+    # laundered unreviewed edits: pending_review -> draft -> paused -> active
+    # (BIZ-016 round 3).
+    if new_status == "paused" and service.status not in ("active", "paused"):
+        raise _bad_request(
+            "Only a live listing can be paused. Send this one for review and it "
+            "goes live once ODOS approves it."
         )
 
     # The provider gate. Drafting and editing are always open -- a vendor

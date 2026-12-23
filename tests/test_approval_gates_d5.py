@@ -156,3 +156,29 @@ def test_a_price_only_package_edit_keeps_the_listing_live():
     sc.update_service_package(db, service.id, "pkg1",
                               ServicePackageWrite(title="Basic - call 0244000000", price=120), None)
     assert service.status == "pending_review"
+
+
+# --- D24: review is a one-way gate (BIZ-016 round 3) ----------------------------
+
+@pytest.mark.parametrize("status", ["draft", "archived", "pending_review"])
+def test_only_a_live_listing_can_be_paused(status):
+    db, service = _listing(status)
+    with pytest.raises(HTTPException):
+        sc.set_service_status(db, service.id, "paused", None)
+    assert service.status == status
+
+
+def test_draft_laundering_never_reaches_active():
+    db, service = _listing("pending_review")
+    sc.set_service_status(db, service.id, "draft", None)
+    with pytest.raises(HTTPException):
+        sc.set_service_status(db, service.id, "paused", None)
+    sc.set_service_status(db, service.id, "pending_review", None)
+    assert service.status == "pending_review"
+
+
+def test_service_areas_are_reviewed():
+    db, service = _listing("active")
+    service.service_areas = ["Accra"]
+    sc.update_provider_service(db, service.id, _Write(service_areas=["Accra", "PAY CASH ONLY 0244000000"]), None)
+    assert service.status == "pending_review"
