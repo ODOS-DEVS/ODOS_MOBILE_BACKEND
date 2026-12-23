@@ -257,3 +257,4 @@ _install_delivery_order_sync()
 from app.core.cache import install_store_cache_invalidation  # noqa: E402
 
 install_store_cache_invalidation()
+from app.models.email_outbox import OutboxEmail  # noqa: E402,F401
