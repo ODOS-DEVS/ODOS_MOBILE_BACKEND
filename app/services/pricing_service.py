@@ -349,6 +349,10 @@ def get_negotiated_price_map(
     from app.services.negotiation_service import live_agreement_for
 
     resolved: dict[str, dict[str, object]] = {}
+    # Units already claimed against each agreement by earlier lines. The cap
+    # is per agreement, not per line: splitting 4 units into two lines of 2
+    # used to buy all four at a price agreed for 2 (BIZ-008).
+    claimed: dict[object, int] = {}
     for item in items:
         agreement = live_agreement_for(
             db,
@@ -359,7 +363,8 @@ def get_negotiated_price_map(
         )
         if agreement is None:
             continue
-        if item.quantity > agreement.quantity:
+        claimed[agreement.id] = claimed.get(agreement.id, 0) + int(item.quantity)
+        if claimed[agreement.id] > agreement.quantity:
             raise ValueError(
                 f"Your agreed price covers {agreement.quantity} of "
                 f"{item.title}. Reduce the quantity or negotiate again."
