@@ -152,6 +152,13 @@ class Settings(BaseSettings):
     # vendor settlement is computed as if it did not exist (see
     # finance_math.vendor_funded_discount).
     loyalty_tier_discounts_enabled: bool = False
+    # "Request ODOS courier" (D16, BIZ-039). Off until courier onboarding,
+    # pickup/delivery verification and courier pay exist: the run cannot be
+    # finished today, and the vendor is still credited the delivery fee.
+    # Vendors deliver themselves meanwhile.
+    courier_dispatch_enabled: bool = False
+    # How many live deliveries one rider may hold at once (D16, BIZ-037).
+    courier_max_active_deliveries: int = 1
     # Per-order ceiling on the tier discount, in GHS. A gold customer placing a
     # GHS 5,000 order would otherwise take GHS 500 off a single basket.
     loyalty_tier_discount_cap: float = 50.0

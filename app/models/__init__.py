@@ -247,3 +247,8 @@ __all__ = [
     "LoyaltyTierBenefit",
     "WishlistItem",
 ]
+
+# An ODOS delivery follows its order (D16): see app/services/delivery_order_sync.
+from app.services.delivery_order_sync import install as _install_delivery_order_sync  # noqa: E402
+
+_install_delivery_order_sync()

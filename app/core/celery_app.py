@@ -116,6 +116,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.delivery_sla_monitor",
         "schedule": float(DELIVERY_SLA_MONITOR_INTERVAL_SECONDS),
     },
+    "delivery-offer-expiry": {
+        "task": "app.tasks.delivery_offer_expiry",
+        "schedule": 60.0,
+    },
     "promo-expiry-reminders": {
         "task": "app.tasks.promo_expiry_reminders",
         "schedule": float(PROMO_REMINDER_INTERVAL_SECONDS),

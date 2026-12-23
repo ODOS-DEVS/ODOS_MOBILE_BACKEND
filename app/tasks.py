@@ -54,6 +54,14 @@ def delivery_sla_monitor() -> str:
     return _run("delivery_sla_monitor", process_delivery_sla_alerts)
 
 
+@celery_app.task(name="app.tasks.delivery_offer_expiry")
+def delivery_offer_expiry() -> str:
+    """Retire courier offers nobody claimed in time, escalating vendor-only ones to the pool."""
+    from app.services.delivery_dispatch_service import process_stale_offer_expiry
+
+    return _run("delivery_offer_expiry", process_stale_offer_expiry)
+
+
 @celery_app.task(name="app.tasks.promo_expiry_reminders")
 def promo_expiry_reminders() -> str:
     """Remind shoppers and vendors before a saved voucher expires."""

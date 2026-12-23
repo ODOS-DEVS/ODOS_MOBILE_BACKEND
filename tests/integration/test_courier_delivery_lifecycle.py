@@ -237,21 +237,27 @@ def test_a_released_delivery_can_be_offered_again(db):
 
     advance_delivery(db, user, delivery.id, "release")
     db.refresh(delivery)
-    assert delivery.status == "pending_assignment"
+    # Release now re-offers on its own (BIZ-038, D16): the delivery goes
+    # straight back into the pool with a fresh offer.
+    assert delivery.status == "offered"
     assert delivery.courier_id is None
     assert delivery.order.courier_id is None
 
+    reoffer = db.scalar(
+        select(DeliveryOffer).where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+    )
+    assert reoffer is not None and reoffer.id != first.id
+
     second = open_offer(db, delivery)
     db.flush()
-
-    assert second.id != first.id
+    assert second.id not in (first.id, reoffer.id)
     db.refresh(delivery)
     assert delivery.status == "offered"
 
     offers = db.scalars(
         select(DeliveryOffer).where(DeliveryOffer.delivery_id == delivery.id)
     ).all()
-    assert len(offers) == 2
+    assert len(offers) == 3  # first, the re-offer on release, and this one
     assert sum(1 for o in offers if o.status == "open") == 1
 
 

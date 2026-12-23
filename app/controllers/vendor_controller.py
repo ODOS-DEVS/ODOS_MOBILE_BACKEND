@@ -2136,6 +2136,15 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
     """
     require_vendor_access(user)
 
+    # Off until the courier product can finish a run (D16, BIZ-039): there is
+    # no courier onboarding, no pickup or delivery verification and no courier
+    # pay, and the vendor is still credited the delivery fee.
+    if not settings.courier_dispatch_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="ODOS couriers aren't available yet. Please deliver this order with your own rider.",
+        )
+
     order = db.scalar(
         select(Order)
         .options(selectinload(Order.items), selectinload(Order.packages))
@@ -2362,6 +2371,16 @@ def update_vendor_order_status(
             event_metadata={"package_id": str(package.id)},
         )
     elif next_status == "out_for_delivery":
+        # Not while an ODOS rider holds this order: two people would be
+        # carrying one parcel, and the rider stays blocked (BIZ-036, D16).
+        from app.services.delivery_dispatch_service import active_delivery_for_order
+
+        odos_run = active_delivery_for_order(db, order.id)
+        if odos_run is not None and odos_run.courier_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
+            )
         # Delivery sub-state (delivery_status, dispatched_at, auto-release
         # scheduling, SMS, the DISPATCHED/REDISPATCHED audit event) is fully
         # owned by delivery_lifecycle_service — this only owns the vendor's
