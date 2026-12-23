@@ -85,7 +85,7 @@ def _merge_with_defaults(stored: list[dict] | None) -> list[dict]:
     The storefront and this table are deployed separately. A section added to
     the storefront after a layout was published is absent from it, and the
     honest reading of absence is "nobody has expressed a preference" -- so it
-    appears, enabled, at the end, rather than vanishing because an older
+    appears, enabled, where it was designed to sit if its neighbours are still side by side and otherwise at the end, rather than vanishing because an older
     arrangement did not know about it.
 
     Unknown keys are dropped in the other direction: a section removed from
@@ -94,10 +94,25 @@ def _merge_with_defaults(stored: list[dict] | None) -> list[dict]:
     known = set(HOMEPAGE_SECTION_KEYS)
     rows = [row for row in (stored or []) if isinstance(row, dict) and row.get("key") in known]
 
-    seen = {row["key"] for row in rows}
-    for key in HOMEPAGE_SECTION_KEYS:
-        if key not in seen:
-            rows.append(HomepageSectionConfig(key=key).model_dump(mode="json"))
+    stored_keys = [row["key"] for row in rows]
+    seen = set(stored_keys)
+    for index, key in enumerate(HOMEPAGE_SECTION_KEYS):
+        if key in seen:
+            continue
+        row = HomepageSectionConfig(key=key).model_dump(mode="json")
+        # Where it was designed to sit, when that spot still exists: its
+        # built-in neighbours stored side by side (a layout published before
+        # "services" existed gets it between new arrivals and markets). In a
+        # layout rearranged by hand there is no such spot, so it goes last.
+        before = HOMEPAGE_SECTION_KEYS[index - 1] if index > 0 else None
+        after = HOMEPAGE_SECTION_KEYS[index + 1] if index + 1 < len(HOMEPAGE_SECTION_KEYS) else None
+        slot = None
+        if before in stored_keys:
+            following = stored_keys.index(before) + 1
+            if following < len(stored_keys) and stored_keys[following] == after:
+                slot = next(i for i, r in enumerate(rows) if r["key"] == before) + 1
+        rows.insert(len(rows) if slot is None else slot, row)
+        seen.add(key)
     return rows
 
 

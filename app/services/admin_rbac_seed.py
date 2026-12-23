@@ -67,7 +67,7 @@ LEGACY_BAND_MODULES: dict[str, tuple[str, ...]] = {
     "admin": (
         "dashboard", "analytics", "audit_log", "users", "vendors", "orders",
         "returns", "products", "stores", "markets", "categories", "guides",
-        "promotions", "reviews", "notifications", "support", "delivery",
+        "resources", "promotions", "reviews", "notifications", "support", "delivery",
         "finance", "payouts",
         # Not a reproduction of the old band but a correction of it: the
         # services desk was guarded by a feature no band held, making it
@@ -75,8 +75,8 @@ LEGACY_BAND_MODULES: dict[str, tuple[str, ...]] = {
         "services",
     ),
     "support": (
-        "dashboard", "audit_log", "guides", "users", "orders", "returns",
-        "notifications", "support",
+        "dashboard", "audit_log", "guides", "resources", "users", "orders",
+        "returns", "notifications", "support",
     ),
     "finance": ("dashboard", "analytics", "audit_log", "finance", "payouts", "orders"),
     "inventory": (
@@ -84,7 +84,7 @@ LEGACY_BAND_MODULES: dict[str, tuple[str, ...]] = {
         "promotions",
     ),
     "marketing": (
-        "dashboard", "analytics", "audit_log", "guides", "promotions",
+        "dashboard", "analytics", "audit_log", "guides", "resources", "promotions",
         "notifications", "products",
     ),
     "moderator": (
@@ -300,6 +300,7 @@ RECOMMENDED_ROLES: tuple[dict, ...] = (
         "pages can be built around them; Marketing owns the campaigns themselves.",
         "codes": lambda: {
             "dashboard.view", "guides.view", "guides.manage",
+            "resources.view", "resources.manage",
             "categories.view", "promotions.view",
         },
     },

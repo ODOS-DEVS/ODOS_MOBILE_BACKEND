@@ -90,6 +90,17 @@ from app.models.payment import (
     PlatformTreasuryAccount,
 )
 from app.models.promo_analytics import PromoAnalyticsEvent
+from app.models.resource import (
+    Resource,
+    ResourceBookmark,
+    ResourceCategory,
+    ResourceFeedback,
+    ResourcePlayEvent,
+    ResourceSearchMiss,
+    ResourceSection,
+    ResourceSuggestion,
+    ResourceView,
+)
 from app.models.service import (
     Booking,
     BookingAddon,
@@ -215,6 +226,15 @@ __all__ = [
     "Product",
     "PromoAnalyticsEvent",
     "GuideVideo",
+    "Resource",
+    "ResourceBookmark",
+    "ResourceCategory",
+    "ResourceFeedback",
+    "ResourcePlayEvent",
+    "ResourceSearchMiss",
+    "ResourceSection",
+    "ResourceSuggestion",
+    "ResourceView",
     "PromoBanner",
     "Review",
     "SavedAddress",

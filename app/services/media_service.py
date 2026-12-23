@@ -154,6 +154,8 @@ UPLOAD_TARGETS = {
     "vendors/applications/shop": {"asset_folder": "odos/vendors/applications/shop"},
     "chat/attachments": {"asset_folder": "odos/chat/attachments"},
     "guides/videos": {"asset_folder": "odos/guides/videos"},
+    "resources/videos": {"asset_folder": "odos/resources/videos"},
+    "resources/images": {"asset_folder": "odos/resources/images"},
 }
 
 GUIDE_VIDEO_FOLDER = "guides/videos"
@@ -1029,7 +1031,9 @@ def remove_media_file(file_url: str | None, resource_type: str = "image") -> Non
         return
 
 
-def build_video_upload_signature(folder: str = GUIDE_VIDEO_FOLDER) -> dict[str, str | int]:
+def build_video_upload_signature(
+    folder: str = GUIDE_VIDEO_FOLDER, resource_type: str = "video"
+) -> dict[str, str | int]:
     """Credentials for a browser to upload one video straight to Cloudinary.
 
     Tutorial videos are tens of megabytes. Streaming them through this API on
@@ -1055,7 +1059,7 @@ def build_video_upload_signature(folder: str = GUIDE_VIDEO_FOLDER) -> dict[str, 
         "signature": _sign_cloudinary_payload(payload),
         "upload_url": (
             f"https://api.cloudinary.com/v1_1/"
-            f"{settings.cloudinary_cloud_name.strip()}/video/upload"
+            f"{settings.cloudinary_cloud_name.strip()}/{resource_type}/upload"
         ),
     }
 

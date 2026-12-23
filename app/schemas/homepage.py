@@ -30,6 +30,7 @@ HOMEPAGE_SECTION_KEYS: tuple[str, ...] = (
     "feed",
     "recently_viewed",
     "new_arrivals",
+    "services",
     "markets",
     "how_it_works",
     "faq",
@@ -47,6 +48,7 @@ HOMEPAGE_SECTION_LABELS: dict[str, str] = {
     "feed": "Personalised rows",
     "recently_viewed": "Recently viewed",
     "new_arrivals": "New arrivals",
+    "services": "Services",
     "markets": "Shop by market",
     "how_it_works": "How it works",
     "faq": "FAQ",
@@ -56,7 +58,7 @@ HOMEPAGE_SECTION_LABELS: dict[str, str] = {
 #: shape -- a hero is one hero, an FAQ is its six questions -- and offering a
 #: number for them would be a control that does nothing.
 SECTIONS_WITH_LIMIT: frozenset[str] = frozenset(
-    {"categories", "deals", "stores", "campaigns", "feed", "recently_viewed", "new_arrivals", "markets"}
+    {"categories", "deals", "stores", "campaigns", "feed", "recently_viewed", "new_arrivals", "services", "markets"}
 )
 
 #: Sections that accept a hand-picked list, and what the list holds.

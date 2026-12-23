@@ -197,9 +197,18 @@ def test_the_migration_and_the_seed_describe_the_same_roles():
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
 
+    # Later migrations grant on top of this one; apply them in order so the
+    # comparison is with what a migrated database actually ends up holding.
+    later_path = Path("alembic/versions/x6y7z8_resources_hub.py")
+    later_spec = importlib.util.spec_from_file_location("_resources_migration", later_path)
+    assert later_spec and later_spec.loader
+    later = importlib.util.module_from_spec(later_spec)
+    later_spec.loader.exec_module(later)
+
     differences = {}
     for slug in sorted(set(ROLES) | set(migration.TARGET)):
-        seeded, migrated = ROLES.get(slug, set()), migration.TARGET.get(slug, set())
+        seeded = ROLES.get(slug, set())
+        migrated = later.granted_alongside_guides(migration.TARGET.get(slug, set()))
         if seeded != migrated:
             differences[slug] = {
                 "seed_only": sorted(seeded - migrated),

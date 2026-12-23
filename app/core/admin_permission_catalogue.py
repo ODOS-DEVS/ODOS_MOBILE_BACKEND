@@ -83,6 +83,7 @@ MODULE_LABELS: dict[str, str] = {
     "services": "Services marketplace",
     "notifications": "Notifications",
     "guides": "Guide videos",
+    "resources": "Resources hub",
     "settings": "Platform settings",
     "admins": "Administration",
     "audit_log": "Audit logs",
@@ -239,6 +240,15 @@ PERMISSIONS: tuple[Permission, ...] = (
     # --- Guides ----------------------------------------------------------
     _p("guides", "view", "View guide videos", "Browse guide and onboarding videos."),
     _p("guides", "manage", "Manage guide videos", "Add, edit and remove guide videos."),
+
+    # --- Resources hub ---------------------------------------------------
+    # The website's explore-and-learn library. Built on guided videos, so it is
+    # granted wherever `guides.*` is (see admin_rbac_seed and the migration).
+    _p("resources", "view", "View resources", "Browse Resources content, suggestions and engagement analytics."),
+    _p(
+        "resources", "manage", "Manage resources",
+        "Create, edit, publish, archive and arrange Resources guides, videos and categories.",
+    ),
 
     # --- Platform settings -----------------------------------------------
     _p("settings", "view", "View settings", "See platform configuration."),
