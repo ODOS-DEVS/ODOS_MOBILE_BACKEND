@@ -528,6 +528,10 @@ def update_admin_vendor_status(
         if payload.reason:
             vendor.vendor_suspension_reason = payload.reason
         for store in db.scalars(select(Store).where(Store.vendor_user_id == vendor.id)).all():
+            # A store an admin already suspended keeps that cause, so
+            # reinstating the vendor will not reopen it (BIZ-017).
+            if store.status != "suspended":
+                store.suspension_cause = "vendor_suspension"
             store.status = "suspended"
             store.is_active = False
     else:
@@ -537,9 +541,13 @@ def update_admin_vendor_status(
         if vendor.role != UserRole.ADMIN:
             vendor.role = UserRole.VENDOR
         for store in db.scalars(select(Store).where(Store.vendor_user_id == vendor.id)).all():
-            if store.status == "suspended":
+            # Only what the vendor suspension closed. A store an admin
+            # suspended separately stays closed until an admin reopens it --
+            # reinstating the vendor used to reopen it silently (BIZ-017).
+            if store.status == "suspended" and store.suspension_cause == "vendor_suspension":
                 store.status = "active"
                 store.is_active = True
+                store.suspension_cause = None
 
     db.commit()
     db.refresh(vendor)

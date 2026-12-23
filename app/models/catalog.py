@@ -198,6 +198,10 @@ class Store(Base):
     image_banner_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     image_banner_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="active", server_default="active", nullable=False)
+    #: Why a suspended store is closed: "vendor_suspension" (reopens when the
+    #: vendor is reinstated) or "admin" (stays closed until an admin reopens
+    #: it). NULL when not suspended. BIZ-017.
+    suspension_cause: Mapped[str | None] = mapped_column(String(30), nullable=True)
     vendor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

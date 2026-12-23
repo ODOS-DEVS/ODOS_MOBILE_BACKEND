@@ -270,6 +270,9 @@ def update_admin_store_status(
 
     store.status = payload.status
     store.is_active = payload.status == "active"
+    # An admin's own suspension is recorded as such so a later vendor
+    # reinstatement leaves it alone; any other status clears the cause.
+    store.suspension_cause = "admin" if payload.status == "suspended" else None
     db.commit()
     db.refresh(store)
     broadcast_catalog_store_change(store)
