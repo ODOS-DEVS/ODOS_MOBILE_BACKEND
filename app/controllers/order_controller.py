@@ -475,7 +475,7 @@ def prepare_order_for_checkout(
         if pricing and abs(pricing.sale_price - item.unit_price) > 0.01:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Some item prices changed. Refresh your cart and try again.",
+                detail=_why_the_price_differs(db, user, item, pricing),
             )
 
     # Delivery is priced before the promotion engine runs, not after. The
@@ -921,6 +921,44 @@ def activate_order_after_payment(
         wallet_balance_after=wallet_balance_after,
     )
     return event
+
+
+def _why_the_price_differs(db: Session, user: User, item, pricing) -> str:
+    """Say why a cart price is refused when the cause is a negotiated price (A5-R2).
+
+    A shopper paying an agreed price they can't use was told "prices changed,
+    refresh your cart", and refreshing changed nothing for them. When an
+    agreement at exactly this cart price exists, it names what is wrong with
+    it. The generic sentence stays for a real list-price change.
+    """
+    from app.models.negotiation import AgreementStatus, NegotiationAgreement
+    from app.models.catalog import Product
+
+    generic = "Some item prices changed. Refresh your cart and try again."
+    try:
+        rows = list(db.scalars(
+            select(NegotiationAgreement)
+            .where(NegotiationAgreement.product_id == item.product_id)
+            .order_by(NegotiationAgreement.created_at.desc())
+            .limit(20)
+        ).all())
+    except Exception:
+        return generic
+    matching = [r for r in rows if abs(float(r.agreed_unit_price or 0) - float(item.unit_price)) <= 0.01]
+    if not matching:
+        return generic
+    product = db.get(Product, item.product_id)
+    title = (product.title if product else None) or "this item"
+    mine = [r for r in matching if r.customer_user_id == user.id]
+    if not mine:
+        return (f"The agreed price for {title} isn't available to this account. "
+                "Remove it from your cart and add it again at the current price.")
+    latest = mine[0]
+    if latest.status == AgreementStatus.USED.value:
+        return f"The agreed price for {title} has already been used on another order."
+    if latest.status in (AgreementStatus.EXPIRED.value, AgreementStatus.ACCEPTED.value):
+        return f"The agreed price for {title} has expired. Remove it from your cart and add it again."
+    return f"The agreed price for {title} is no longer available."
 
 
 def create_order(db: Session, user: User, payload: OrderCreate) -> Order:
