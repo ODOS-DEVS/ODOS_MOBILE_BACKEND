@@ -353,14 +353,39 @@ def list_stores(
 #: to an empty shelf, and a shopper who taps through to nothing does not conclude
 #: the shop is new -- they conclude ODOS is.
 def _sellable_product_counts(db: Session, store_ids: list[str]) -> dict[str, int]:
+    """Things a shopper can buy *or book* from each store.
+
+    Counted products only, so a services-only provider had "nothing to sell"
+    and was dropped from /catalog/stores -- the storefront a service listing
+    links to never appeared in discovery (INT-002). Live service listings, by
+    the same rule the public services catalogue uses, count too.
+    """
     if not store_ids:
         return {}
+    from app.models.service import Service
+
+    counts: dict[str, int] = {}
     rows = db.execute(
         select(Product.store_id, func.count(Product.id))
         .where(Product.store_id.in_(store_ids), customer_visible_product_filters())
         .group_by(Product.store_id)
     ).all()
-    return {store_id: int(count) for store_id, count in rows}
+    for store_id, count in rows:
+        counts[store_id] = counts.get(store_id, 0) + int(count)
+    service_rows = db.execute(
+        select(Service.store_id, func.count(Service.id))
+        .join(Store, Store.id == Service.store_id)
+        .where(
+            Service.store_id.in_(store_ids),
+            Service.status == "active",
+            Store.is_active.is_(True),
+            Store.offerings.any("services"),
+        )
+        .group_by(Service.store_id)
+    ).all()
+    for store_id, count in service_rows:
+        counts[store_id] = counts.get(store_id, 0) + int(count)
+    return counts
 
 
 def _store_discovery_score(store: Store, product_count: int) -> float:

@@ -210,6 +210,11 @@ def set_service_admin_status(
     service.status = new_status
     service.rejection_reason = reason if new_status == "rejected" else None
     db.commit()
+    # A listing going live or coming down changes whether its store has
+    # anything to show in /catalog/stores (INT-002); don't wait out the cache.
+    from app.core.cache import invalidate_catalog_stores
+
+    invalidate_catalog_stores()
     db.refresh(service)
     return service
 
