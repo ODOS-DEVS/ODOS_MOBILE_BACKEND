@@ -392,7 +392,9 @@ class CustomerWalletTransaction(Base):
             "order_id",
             "kind",
             unique=True,
-            postgresql_where=text("kind != 'credit_return'"),
+            # credit_order_refund is deduped per refund by idempotency_key:
+            # two sellers cancelling on one order are two refunds.
+            postgresql_where=text("kind NOT IN ('credit_return', 'credit_order_refund')"),
         ),
         UniqueConstraint(
             "user_id",
