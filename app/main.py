@@ -48,6 +48,7 @@ from app.routes import (
     public_pages,
     realtime,
     recommendations,
+    resources,
     reviews,
     saved_stores,
     services,
@@ -104,6 +105,29 @@ FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
 
+def _field_errors(detail: object) -> list[dict[str, object]] | None:
+    """Field-located errors, kept alongside the flattened `detail` message.
+
+    `detail` stays one sentence for every client that shows it as-is (the
+    mobile app among them); `errors` is additive, for forms that want to put
+    each message next to its field. Only `loc`, `msg` and `type` are passed
+    on -- never the rejected input, which may be a password.
+    """
+    if not isinstance(detail, list):
+        return None
+    errors = []
+    for item in detail:
+        if isinstance(item, dict) and isinstance(item.get("msg"), str):
+            errors.append(
+                {
+                    "loc": [str(part) for part in item.get("loc") or []],
+                    "msg": item["msg"],
+                    "type": str(item.get("type") or "value_error"),
+                }
+            )
+    return errors or None
+
+
 def _detail_to_message(detail: object) -> str:
     if isinstance(detail, str) and detail.strip():
         return detail.strip()
@@ -124,6 +148,9 @@ def _detail_to_message(detail: object) -> str:
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(_: Request, exc: StarletteHTTPException):
     content: dict[str, object] = {"detail": _detail_to_message(exc.detail)}
+    errors = _field_errors(exc.detail)
+    if errors:
+        content["errors"] = errors
     # DeliveryError (and any future business-error subclass) carries a stable
     # machine-readable `code` alongside the human-readable detail, so clients
     # can branch on business-rule violations instead of string-matching.
@@ -139,10 +166,11 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError):
-    return JSONResponse(
-        status_code=422,
-        content={"detail": _detail_to_message(exc.errors())},
-    )
+    content: dict[str, object] = {"detail": _detail_to_message(exc.errors())}
+    errors = _field_errors(exc.errors())
+    if errors:
+        content["errors"] = errors
+    return JSONResponse(status_code=422, content=content)
 
 
 @app.exception_handler(DataError)
@@ -393,6 +421,8 @@ app.include_router(payment_methods.router, prefix="/api")
 app.include_router(loyalty.router, prefix="/api")
 app.include_router(guides.router, prefix="/api")
 app.include_router(guides.admin_router, prefix="/api")
+app.include_router(resources.router, prefix="/api")
+app.include_router(resources.admin_router, prefix="/api")
 app.include_router(home_feed.router, prefix="/api")
 app.include_router(services.router, prefix="/api")
 app.include_router(services.bookings_router, prefix="/api")

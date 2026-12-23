@@ -360,3 +360,21 @@ def limit_chat_message(user: User) -> None:
             RateLimitRule("chat:message:user:hour", user_id, 400, 3600),
         ]
     )
+
+
+def limit_resource_suggestion(request: Request, user: User | None) -> None:
+    """How often one person may suggest a Resources topic.
+
+    Open to signed-out visitors on purpose (a person deciding whether to join
+    Odos is exactly who has unanswered questions), so the ceiling is per
+    account when there is one and per address otherwise. Five an hour
+    is generous for a person; it stops a script filling the admin's queue.
+    The address is hashed into the key, never stored with the suggestion.
+    """
+    if user is not None:
+        identifier = f"user:{user.id}"
+    else:
+        identifier = "ip:" + hashlib.sha256(client_ip(request).encode("utf-8")).hexdigest()[:32]
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("resources:suggestion:hour", identifier, 5, 3600)]
+    )
