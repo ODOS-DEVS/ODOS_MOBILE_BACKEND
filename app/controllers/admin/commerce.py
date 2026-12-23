@@ -556,6 +556,46 @@ def update_admin_order_status(
         )
         return _serialize_order(db, order)
 
+    if payload.status == "cancelled":
+        # One cancellation path for every actor (BIZ-018). This route used to
+        # set status='cancelled' itself: no refund for a paid order, no
+        # restock, and -- because the fulfilment ladder lets "cancelled"
+        # through from anywhere -- a delivered, settled order could be
+        # "cancelled" with the vendor keeping the money and the shopper
+        # losing the right to return it. The cancellation service refunds
+        # what was paid, restores inventory, notifies both sides, and refuses
+        # dispatched/delivered orders (those are returns, not cancellations).
+        from app.controllers.order_cancellation_controller import request_cancellation
+        from app.services.admin_rbac import has_permission
+
+        if not has_permission(db, current_user, "orders.cancel"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to perform this action.",
+            )
+        order = request_cancellation(
+            db,
+            current_user,
+            order_id,
+            reason_code="other",
+            note=(payload.note or "").strip() or "Cancelled by ODOS support",
+            actor_role="admin",
+        )
+        db.refresh(order)
+
+        from app.controllers.order_controller import _broadcast_order_realtime
+
+        _broadcast_order_realtime(db, order)
+        log_admin_order_status_change(
+            db,
+            admin_user=current_user,
+            order_id=str(order.id),
+            order_number=order.order_number,
+            before_status=before_status,
+            after_status="cancelled",
+        )
+        return _serialize_order(db, order)
+
     # Held to the same rules as a vendor and a courier. This route assigned
     # whatever it was given, so an admin could move an order to any stage — or
     # fulfil one whose payment had never settled. "Same everywhere" is the point:
@@ -570,13 +610,7 @@ def update_admin_order_status(
             )
 
     order.vendor_status = payload.status
-    if payload.status == "cancelled":
-        order.status = "cancelled"
-        order.cancelled_at = datetime.now(UTC)
-        order.cancellation_reason = "Cancelled by admin"
-        order.progress = 0
-        order.tracking_eta = None
-    elif payload.status == "out_for_delivery":
+    if payload.status == "out_for_delivery":
         dispatch_order(db, order, actor=current_user)
         order.status = "processing"
         order.progress = 0.9
