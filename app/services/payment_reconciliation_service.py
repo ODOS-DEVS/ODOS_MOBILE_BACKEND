@@ -39,7 +39,10 @@ logger = logging.getLogger(__name__)
 GRACE_WINDOW_MINUTES = 10
 GIVE_UP_AFTER_HOURS = 24
 
-PENDING_ORDER_PAYMENT_STATUSES = {"initialized", "pending"}
+#: `expired` is an attempt whose order lapsed (D13). The gateway is still asked
+#: about it for the usual 24 h, so a payment that lands late is refunded
+#: rather than lost.
+PENDING_ORDER_PAYMENT_STATUSES = {"initialized", "pending", "expired"}
 PENDING_TOPUP_STATUSES = {"pending"}
 
 # Providers this job knows how to ask. Anything else — notably the retired

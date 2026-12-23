@@ -181,11 +181,15 @@ def _mark_payment_as_unsuccessful(
         mapped_status = "failed"
     else:
         mapped_status = "pending"
+    if mapped_status == "pending" and payment_transaction.status == "expired":
+        # Still unanswered at the gateway, but its order already lapsed (D13):
+        # it stays expired rather than looking like a live checkout.
+        mapped_status = "expired"
     payment_transaction.status = mapped_status
     payment_transaction.gateway_response = gateway_response
     payment_transaction.verified_at = now
     payment_transaction.last_checked_at = now
-    if order.payment_status != "paid":
+    if order.payment_status != "paid" and (order.status or "").lower() not in _CLOSED_BEFORE_PAYMENT:
         order.payment_status = mapped_status
 
 

@@ -29,6 +29,12 @@ logger = logging.getLogger(__name__)
 
 ORDER_EXPIRY_INTERVAL_SECONDS = 300
 
+#: Attempts still waiting on the shopper when the window closes.
+OPEN_ATTEMPT_STATUSES = ("initialized", "pending")
+#: What they become. Reconciliation keeps asking the gateway about these, so
+#: money that lands late is still found and refunded.
+EXPIRED_ATTEMPT = "expired"
+
 #: Never sweep more than this in one pass, so a backlog cannot turn into a
 #: single enormous transaction.
 BATCH_LIMIT = 200
@@ -72,11 +78,14 @@ def _release_stock(db: Session, order: Order) -> None:
 def expire_unpaid_orders(db: Session | None = None) -> int:
     """Lapse unpaid orders past the payment window. Returns how many moved.
 
-    An order is only swept when its payment transaction is *not* still pending.
-    A mobile-money prompt sitting unanswered on someone's phone is slow, not
-    abandoned, and tearing the order away under it would either strand their
-    money or leave them paying for something that no longer exists. Those are
-    left for the reconciliation job, which asks the provider directly.
+    The window is the hold (decision D13, BIZ-026). Orders used to be skipped
+    while their payment transaction was pending, but every checkout creates a
+    pending transaction, so an abandoned checkout held its stock for good
+    (seen live: one unpaid order holding a product's entire stock). Now the
+    order lapses on time and its open attempts are marked `expired`. If money
+    does land later -- a slow mobile-money prompt -- reconciliation and the
+    webhook still see the attempt, and the late-payment path records it and
+    refunds it in full (`_refund_payment_for_closed_order`).
     """
     owns_session = db is None
     db = db or SessionLocal()
@@ -98,15 +107,6 @@ def expire_unpaid_orders(db: Session | None = None) -> int:
 
         expired = 0
         for order in candidates:
-            still_trying = db.scalar(
-                select(PaymentTransaction.id).where(
-                    PaymentTransaction.order_id == order.id,
-                    PaymentTransaction.status == "pending",
-                )
-            )
-            if still_trying is not None:
-                continue
-
             # Conditional update: another worker, or a payment landing this
             # instant, must not find the order swept out from under it.
             moved = db.execute(
@@ -122,6 +122,17 @@ def expire_unpaid_orders(db: Session | None = None) -> int:
             if moved.rowcount != 1:
                 continue
 
+            db.execute(
+                update(PaymentTransaction)
+                .where(
+                    PaymentTransaction.order_id == order.id,
+                    PaymentTransaction.status.in_(OPEN_ATTEMPT_STATUSES),
+                )
+                .values(
+                    status=EXPIRED_ATTEMPT,
+                    gateway_response="Payment window closed; the order expired.",
+                )
+            )
             _release_stock(db, order)
             record_order_status_event(
                 db,
