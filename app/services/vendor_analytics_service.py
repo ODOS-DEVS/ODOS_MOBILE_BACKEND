@@ -40,7 +40,7 @@ def _totals(rows: list[EntityPerformance]) -> dict:
     }
 
 
-async def get_vendor_voucher_analytics(
+def get_vendor_voucher_analytics(
     db: Session,
     vendor_store_id: str,
     days: int = 30,
@@ -81,7 +81,7 @@ async def get_vendor_voucher_analytics(
     }
 
 
-async def get_vendor_campaign_analytics(
+def get_vendor_campaign_analytics(
     db: Session,
     vendor_store_id: str,
     days: int = 30,

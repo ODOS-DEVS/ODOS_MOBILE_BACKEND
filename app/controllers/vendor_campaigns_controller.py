@@ -35,7 +35,7 @@ class VendorCampaignCreate:
     eligibility_rules: dict | None = None
 
 
-async def get_vendor_store(db: Session, vendor_user: User) -> Store:
+def get_vendor_store(db: Session, vendor_user: User) -> Store:
     """Get vendor's store. Verify vendor ownership.
 
     Security: Ensures user is a vendor with a store.
@@ -156,7 +156,7 @@ def _unique_slug(db: Session, title: str) -> str:
     return slug
 
 
-async def create_vendor_campaign(
+def create_vendor_campaign(
     db: Session,
     vendor_user: User,
     payload: VendorCampaignCreate,
@@ -166,7 +166,7 @@ async def create_vendor_campaign(
     Security: Campaign is automatically assigned to vendor's store only.
     Vendor cannot create campaigns for other stores.
     """
-    store = await get_vendor_store(db, vendor_user)
+    store = get_vendor_store(db, vendor_user)
 
     starts_at, ends_at = _parse_when(payload.starts_at), _parse_when(payload.ends_at)
     if starts_at and ends_at and ends_at < starts_at:
@@ -213,7 +213,7 @@ async def create_vendor_campaign(
     }
 
 
-async def list_vendor_campaigns(
+def list_vendor_campaigns(
     db: Session,
     vendor_user: User,
 ) -> list[dict]:
@@ -221,7 +221,7 @@ async def list_vendor_campaigns(
 
     Security: Only shows vendor's own campaigns.
     """
-    store = await get_vendor_store(db, vendor_user)
+    store = get_vendor_store(db, vendor_user)
 
     # Get campaigns assigned to this vendor's store
     campaigns = db.scalars(
@@ -250,7 +250,7 @@ async def list_vendor_campaigns(
     ]
 
 
-async def get_vendor_campaign(
+def get_vendor_campaign(
     db: Session,
     vendor_user: User,
     campaign_id: str,
@@ -259,7 +259,7 @@ async def get_vendor_campaign(
 
     Security: Vendor can only access their own campaign.
     """
-    store = await get_vendor_store(db, vendor_user)
+    store = get_vendor_store(db, vendor_user)
 
     campaign = db.scalar(
         select(MerchandisingCampaign)
@@ -296,7 +296,7 @@ async def get_vendor_campaign(
     }
 
 
-async def update_vendor_campaign(
+def update_vendor_campaign(
     db: Session,
     vendor_user: User,
     campaign_id: str,
@@ -307,7 +307,7 @@ async def update_vendor_campaign(
     Security: Vendor can only update their own campaign.
     Only draft campaigns can be edited.
     """
-    store = await get_vendor_store(db, vendor_user)
+    store = get_vendor_store(db, vendor_user)
 
     campaign = db.scalar(
         select(MerchandisingCampaign)

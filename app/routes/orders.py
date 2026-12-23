@@ -2,6 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, status
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.controllers.order_cancellation_controller import (
@@ -221,7 +222,8 @@ async def create_order_return_request(
     else:
         payload = validated_from(ReturnRequestCreate, await request.json())
 
-    return create_return_request(db, current_user, order_id, payload)
+    # Blocking database work: off the event loop (INT-009).
+    return await run_in_threadpool(create_return_request, db, current_user, order_id, payload)
 
 
 @router.delete("/{order_id}", response_model=MessageResponse)

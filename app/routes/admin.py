@@ -3,6 +3,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
@@ -418,8 +419,11 @@ async def admin_login(request: Request, db: Session = Depends(get_db)):
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
 
-    limit_login(request, credentials.email)
-    return login_admin_user(db, credentials, request=request)
+    # The body had to be awaited, which makes this an async route; the rest is
+    # blocking (Redis rate limit, the password hash, the database), so it runs
+    # in the threadpool rather than stalling every other request (INT-009).
+    await run_in_threadpool(limit_login, request, credentials.email)
+    return await run_in_threadpool(login_admin_user, db, credentials, request=request)
 
 
 @router.get("/auth/me", response_model=UserRead)

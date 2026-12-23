@@ -788,7 +788,7 @@ def list_flash_sale_event_products(db: Session, slug: str) -> list[ProductRead]:
     return serialize_catalog_products(db, ordered)
 
 
-async def search_products(
+def search_products(
     db: Session,
     query: str,
     user_id: str | None = None,
@@ -806,26 +806,30 @@ async def search_products(
         }
 
     # Use enhanced search service
-    search_results = await search_enhanced(db, query, limit=limit, user_id=user_id)
+    search_results = search_enhanced(db, query, limit=limit, user_id=user_id)
 
-    # Convert to response format with full product details
-    result_list = []
-    for search_result in search_results:
-        product = db.scalar(
+    # One load and one serialisation pass for the whole page of results
+    # (INT-009): this used to re-read and serialise each product on its own.
+    products = {
+        product.id: product
+        for product in db.scalars(
             select(Product).where(
-                Product.id == search_result.product_id,
+                Product.id.in_([r.product_id for r in search_results]),
                 Product.status == "active",
                 Product.stock > 0,
             )
         )
-
-        if product:
-            serialized = serialize_catalog_product(db, product)
-            result_list.append({
-                "product": serialized,
-                "relevance_score": search_result.relevance_score,
-                "reason": search_result.reason,
-            })
+    } if search_results else {}
+    kept = [r for r in search_results if r.product_id in products]
+    serialized = serialize_catalog_products(db, [products[r.product_id] for r in kept])
+    result_list = [
+        {
+            "product": product,
+            "relevance_score": search_result.relevance_score,
+            "reason": search_result.reason,
+        }
+        for search_result, product in zip(kept, serialized, strict=True)
+    ]
 
     return {
         "query": query,

@@ -2,6 +2,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -56,7 +57,10 @@ async def receive_paystack_webhook(
     x_paystack_signature: str | None = Header(default=None),
 ):
     raw_body = await request.body()
-    return handle_paystack_webhook(
+    # Settling a payment is blocking database work; off the event loop so a
+    # webhook burst doesn't stall every other request (INT-009).
+    return await run_in_threadpool(
+        handle_paystack_webhook,
         db,
         raw_body=raw_body,
         signature=x_paystack_signature,
@@ -96,7 +100,8 @@ async def receive_kutanapay_webhook(
     and whitespace and the comparison then always fails.
     """
     raw_body = await request.body()
-    return handle_kutanapay_webhook(
+    return await run_in_threadpool(
+        handle_kutanapay_webhook,
         db,
         raw_body=raw_body,
         signature=x_webhook_signature,
