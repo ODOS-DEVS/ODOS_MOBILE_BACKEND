@@ -424,6 +424,9 @@ class FlashSaleEventProduct(Base):
     flash_sale_old_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     stock_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     units_sold: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    #: Most flash-priced units one shopper may hold across their open and paid
+    #: orders for this event. Copied from the vendor's nomination (BIZ-009).
+    max_per_user: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class FlashSaleReminder(Base):

@@ -323,75 +323,6 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
             )
 
 
-def _decrement_order_inventory(db: Session, order: Order) -> None:
-    from app.controllers.vendor_controller import broadcast_catalog_product_change
-    from app.models import FlashSaleEventProduct
-    from app.services.inventory_service import record_stock_change
-
-    product_ids = [item.product_id for item in order.items if item.product_id]
-    if not product_ids:
-        return
-
-    products = {
-        product.id: product
-        for product in db.scalars(
-            select(Product).where(Product.id.in_(product_ids)).with_for_update()
-        ).all()
-    }
-
-    flash_items = [item for item in order.items if item.is_flash_sale and item.flash_sale_event_id]
-    flash_allocations: dict[tuple, FlashSaleEventProduct] = {}
-    if flash_items:
-        keys = {(item.flash_sale_event_id, item.product_id) for item in flash_items}
-        rows = db.scalars(
-            select(FlashSaleEventProduct)
-            .where(
-                FlashSaleEventProduct.event_id.in_({key[0] for key in keys}),
-                FlashSaleEventProduct.product_id.in_({key[1] for key in keys}),
-            )
-            .with_for_update()
-        ).all()
-        flash_allocations = {(row.event_id, row.product_id): row for row in rows}
-
-    for item in order.items:
-        if not item.product_id:
-            continue
-        product = products.get(item.product_id)
-        if not product:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"{item.title} is no longer available.",
-            )
-        if product.stock < item.quantity:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Not enough stock left for {item.title}.",
-            )
-
-        if item.is_flash_sale and item.flash_sale_event_id:
-            allocation = flash_allocations.get((item.flash_sale_event_id, item.product_id))
-            if allocation and allocation.stock_limit is not None:
-                if allocation.units_sold + item.quantity > allocation.stock_limit:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"This flash sale price for {item.title} just sold out.",
-                    )
-                allocation.units_sold += item.quantity
-
-        previous_stock = int(product.stock)
-        visibility_changed = record_stock_change(
-            db,
-            product,
-            new_stock=previous_stock - item.quantity,
-            reason="order_sale",
-            reference_type="order",
-            reference_id=str(order.id),
-            note=f"Sold on order #{order.order_number}",
-        )
-        if visibility_changed:
-            broadcast_catalog_product_change(product)
-
-
 def _load_product_snapshot_map(
     db: Session, payload: OrderCreate
 ) -> dict[str, dict[str, object | None]]:
@@ -677,6 +608,14 @@ def prepare_order_for_checkout(
     )
     db.flush()
 
+    # Take the stock, flash units and per-shopper flash allowance now, inside
+    # the transaction that creates the order (D1, BIZ-001/004/009). If a line
+    # cannot be had this raises 409 naming it and the order is never created --
+    # rather than the shopper paying first and the check failing afterwards.
+    from app.services.order_reservation_service import reserve_order_inventory
+
+    reserve_order_inventory(db, order)
+
     # Consume any negotiated agreements this order used. Done after the order
     # exists so the agreement records which order spent it, and inside the same
     # transaction so an order can never be created without its agreement being
@@ -802,7 +741,11 @@ def activate_order_after_payment(
         note="Payment confirmed — the seller has been notified",
     )
 
-    _decrement_order_inventory(db, order)
+    # Stock was reserved when the order was placed; payment only confirms it.
+    # Orders placed before reservations existed still take it here.
+    from app.services.order_reservation_service import take_inventory_for_legacy_paid_order
+
+    take_inventory_for_legacy_paid_order(db, order)
 
     existing_redemption = db.scalar(
         select(VoucherRedemption.id).where(VoucherRedemption.order_id == order.id)
@@ -835,29 +778,25 @@ def activate_order_after_payment(
                 )
                 or 0
             )
+            # The voucher use was reserved at checkout (reserve_voucher_usage
+            # counts open orders), and the shopper has now paid the discounted
+            # total. Refusing here -- after the money is taken -- is what left
+            # captured payments against stuck orders (BIZ-004). A voucher
+            # disabled or over-limit since checkout is logged, not enforced.
             now = datetime.now(UTC)
             current_status = compute_voucher_status(
                 locked_voucher,
                 now=now,
                 overall_count=overall_count,
             )
-            if current_status in {
-                "expired",
-                "limit_reached",
-                "disabled",
-                "pending_review",
-            }:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This voucher is no longer available for redemption.",
-                )
-            if (
+            over_user_limit = (
                 locked_voucher.per_user_limit is not None
                 and user_count >= locked_voucher.per_user_limit
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This voucher has already been used.",
+            )
+            if current_status in {"expired", "limit_reached", "disabled", "pending_review"} or over_user_limit:
+                logger.warning(
+                    "Order %s paid with voucher %s now %s (user uses %s); honouring the paid price.",
+                    order.order_number, locked_voucher.code, current_status, user_count,
                 )
 
         db.add(

@@ -20,10 +20,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models import Order, Product, User
+from app.models import Order, User
 from app.models.payment import PaymentTransaction
 from app.services import order_state_service as st
-from app.services.inventory_service import record_stock_change
 from app.services.order_timeline_service import record_order_status_event
 
 logger = logging.getLogger(__name__)
@@ -59,28 +58,15 @@ def _notify(db: Session, order: Order, *, kind: str, title: str, body: str) -> N
 
 
 def _release_stock(db: Session, order: Order) -> None:
-    """Put reserved units back.
+    """Give back what this lapsed order reserved -- exactly that, once.
 
-    Only for orders that never left the vendor. An order being swept here is
-    unpaid and therefore was never dispatched, but the check costs nothing and
-    protects against a future caller with looser assumptions.
+    Before reservations existed an unpaid order had taken nothing, yet this
+    added every line back, so each abandoned checkout created stock (BIZ-001).
+    The reservation service knows what the order holds.
     """
-    if st.vendor_stage(order) in st.AFTER_DISPATCH:
-        return
-    for item in order.items:
-        if not item.product_id:
-            continue
-        product = db.get(Product, item.product_id)
-        if product is not None:
-            record_stock_change(
-                db,
-                product,
-                new_stock=int(product.stock or 0) + int(item.quantity or 0),
-                reason="system",
-                reference_type="order",
-                reference_id=str(order.id),
-                note=f"Order #{order.order_number} expired unpaid",
-            )
+    from app.services.order_reservation_service import release_order_inventory
+
+    release_order_inventory(db, order, note=f"Order #{order.order_number} expired unpaid")
 
 
 def expire_unpaid_orders(db: Session | None = None) -> int:

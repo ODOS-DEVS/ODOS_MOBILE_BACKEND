@@ -183,15 +183,14 @@ def can_request_cancellation(
     if actor_role == "admin":
         return ALLOWED
 
-    if payment_is_in_flight(order, attempt_open=payment_attempt_open):
-        # Recorded, not resolved. The reconciliation job finishes this once the
-        # provider says something definite.
-        return Decision(
-            True,
-            "Your payment is still being confirmed. We'll finish the cancellation as soon as "
-            "we know the outcome.",
-            requires_review=True,
-        )
+    # A payment still in flight no longer holds the cancellation for review
+    # (BIZ-002). Holding it routed an unpaid order to the vendor as a request
+    # to "respond" to, for an order they could not even see. Cancelling now is
+    # safe: if the payment does land afterwards, it is recorded and refunded in
+    # full and the order stays cancelled (payment_controller
+    # `_refund_payment_for_closed_order`, BIZ-003). `payment_attempt_open` is
+    # kept in the signature for callers; it no longer changes the answer.
+    del payment_attempt_open
 
     if not payment_is_settled(order):
         return ALLOWED

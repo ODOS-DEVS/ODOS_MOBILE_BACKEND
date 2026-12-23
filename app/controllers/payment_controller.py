@@ -216,6 +216,71 @@ def _unsuccessful_payment_message(
     return formatted_gateway_response or "This payment did not complete successfully."
 
 
+#: An order in one of these states was closed before its payment landed.
+_CLOSED_BEFORE_PAYMENT = frozenset({"cancelled", "expired", "payment_failed"})
+
+
+def _refund_payment_for_closed_order(
+    db: Session,
+    order: Order,
+    payment_transaction: PaymentTransaction,
+) -> PaymentVerificationRead:
+    """Money arrived for an order that was already cancelled or had lapsed.
+
+    It used to be activated as if nothing had happened: status back to
+    processing, stock taken again, the vendor alerted to ship an order they had
+    been told to drop -- while `cancellation_status` still said completed
+    (BIZ-003). Now the payment is recorded (the ledger must show the money
+    came in), the order stays closed, a refund for the full amount is opened,
+    and only the shopper is told. The vendor never hears of it.
+    """
+    from app.controllers.order_cancellation_controller import _notify, _open_refund
+    from app.services import order_state_service as st
+
+    order.payment_reference = payment_transaction.reference
+    order.payment_provider = payment_transaction.provider
+    order.payment_status = "paid"
+    order.paid_at = payment_transaction.paid_at
+    record_payment_collection(
+        db,
+        order,
+        payment_transaction,
+        processor_fee_amount=amount_from_subunit(payment_transaction.processor_fee_subunit),
+    )
+    refund = _open_refund(db, order, initiated_by=order.user)
+    order.refund_status = st.REFUND_PENDING
+    from app.services.order_timeline_service import record_order_status_event
+
+    record_order_status_event(
+        db,
+        order,
+        status="late_payment_refund",
+        actor_role="system",
+        note=f"Payment {payment_transaction.reference} arrived after the order was {order.status}; refund {refund.reference} opened.",
+    )
+    db.commit()
+    db.refresh(order)
+    _notify(
+        db,
+        order.user_id,
+        order=order,
+        kind="order_refund_pending",
+        title="We're refunding your payment",
+        body=(
+            f"Your payment for #{order.order_number} arrived after the order was "
+            f"{order.status}. We're refunding GHS {float(refund.amount or 0):,.2f}."
+        ),
+        accent="warning",
+    )
+    db.commit()
+    return _serialize_payment_verification(
+        order,
+        payment_transaction,
+        provider_status="success",
+        message="This order was already closed, so your payment is being refunded.",
+    )
+
+
 def _apply_successful_payment(
     db: Session,
     payment_transaction: PaymentTransaction,
@@ -271,6 +336,8 @@ def _apply_successful_payment(
     payment_transaction.last_checked_at = now
 
     first_time_payment = order.payment_status != "paid"
+    if first_time_payment and (order.status or "").lower() in _CLOSED_BEFORE_PAYMENT:
+        return _refund_payment_for_closed_order(db, order, payment_transaction)
     if first_time_payment:
         payment_event = activate_order_after_payment(db, order.user, order)
         order.payment_reference = payment_transaction.reference

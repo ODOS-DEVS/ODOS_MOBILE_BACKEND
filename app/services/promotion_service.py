@@ -105,7 +105,20 @@ def _counts_for_voucher(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) 
             Order.status == "pending_payment",
         )
     )
-    return int(overall or 0), int(user_count or 0) + int(pending_count or 0)
+    # Unpaid orders hold a use of the voucher against the *overall* limit too,
+    # not only the shopper's own. Counting them for the shopper alone let two
+    # people check out with the last use; the second paid and was then refused
+    # after capture (BIZ-004). Lapsed and cancelled orders stop holding one.
+    pending_overall = db.scalar(
+        select(func.count(Order.id)).where(
+            Order.voucher_id == voucher_id,
+            Order.status == "pending_payment",
+        )
+    )
+    return (
+        int(overall or 0) + int(pending_overall or 0),
+        int(user_count or 0) + int(pending_count or 0),
+    )
 
 
 def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> None:

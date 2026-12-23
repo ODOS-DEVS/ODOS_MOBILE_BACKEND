@@ -307,7 +307,11 @@ def _finalise_cancellation(
     vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
     if refund is not None:
         vendor_body += " ODOS is refunding the customer — nothing is owed by you."
-    for vendor_id in _order_vendor_ids(db, order):
+    # Unpaid orders never reached a vendor, so they hear nothing about them
+    # (BIZ-002: vendors were told "Paid order cancelled" about orders they
+    # could not see).
+    vendors_to_tell = _order_vendor_ids(db, order) if st.refund_is_owed(order) else []
+    for vendor_id in vendors_to_tell:
         _notify(
             db,
             vendor_id,
@@ -323,31 +327,17 @@ def _finalise_cancellation(
 
 
 def _restore_inventory(db: Session, order: Order) -> None:
-    """Put stock back for an order that will never ship.
+    """Give back exactly the stock this order holds, once (D1).
 
-    Only for orders that have not left the vendor: once a parcel is out for
-    delivery the goods are not on a shelf, and adding them back would oversell.
+    It used to add every line's quantity back whatever had been taken, so
+    cancelling an *unpaid* order -- which had taken nothing -- created stock
+    (BIZ-001). `release_order_inventory` knows what the order holds and
+    refuses to give it back twice; goods already dispatched come back through
+    a return instead.
     """
-    if st.vendor_stage(order) in st.AFTER_DISPATCH:
-        return
-    for item in order.items:
-        if not item.product_id:
-            continue
-        product = db.get(Product, item.product_id)
-        if product is None:
-            continue
-        # Through the ledger, not a bare assignment: the vendor's stock history
-        # has to explain the jump, and this re-publishes anything the catalogue
-        # auto-hid when it sold out.
-        record_stock_change(
-            db,
-            product,
-            new_stock=int(product.stock or 0) + int(item.quantity or 0),
-            reason="return_restock",
-            reference_type="order",
-            reference_id=str(order.id),
-            note=f"Order #{order.order_number} cancelled",
-        )
+    from app.services.order_reservation_service import release_order_inventory
+
+    release_order_inventory(db, order, note=f"Order #{order.order_number} cancelled")
 
 
 def _open_refund(db: Session, order: Order, *, initiated_by: User, vendor_user_id=None) -> OrderRefund:
@@ -681,7 +671,12 @@ def settle_cancelled_package(
 
     # Only before dispatch. Once a parcel is in a van the goods are not on a
     # shelf, and adding them back would oversell.
-    if (previous_stage or "").strip().lower() not in st.AFTER_DISPATCH:
+    from app.services.order_reservation_service import order_holds_inventory
+
+    # And only if the order holds stock at all: an unpaid legacy order took
+    # none, so there is nothing to give back (BIZ-001). Lines restocked here are
+    # skipped by a later whole-order release (see release_order_inventory).
+    if (previous_stage or "").strip().lower() not in st.AFTER_DISPATCH and order_holds_inventory(order):
         for item in order.items:
             if vendor_user_id is not None and item.vendor_user_id != vendor_user_id:
                 continue

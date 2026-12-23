@@ -325,6 +325,9 @@ def review_admin_flash_sale_nomination(
             # against this allocation and must never be reset by a re-review.
             if payload.stock_limit is not None:
                 existing.stock_limit = payload.stock_limit
+            # The vendor's per-shopper cap travels with the allocation; it was
+            # stored on the nomination and read by nothing (BIZ-009).
+            existing.max_per_user = nomination.max_per_user
         else:
             max_sort = db.scalar(
                 select(FlashSaleEventProduct.sort_order)
@@ -339,6 +342,7 @@ def review_admin_flash_sale_nomination(
                     flash_sale_price=flash_price,
                     flash_sale_old_price=flash_old_price,
                     stock_limit=stock_limit,
+                    max_per_user=nomination.max_per_user,
                 )
             )
 

@@ -173,6 +173,10 @@ class Order(Base):
         server_default="pending",
         index=True,
     )
+    #: What stock this order holds: None (placed before reservations existed;
+    #: stock was taken only when it was paid), "reserved" (taken at checkout),
+    #: "released" (given back). See app/services/order_reservation_service.py.
+    inventory_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     payment_provider: Mapped[str] = mapped_column(
         String(30),
         nullable=False,
