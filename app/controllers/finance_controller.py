@@ -234,6 +234,38 @@ def record_payment_collection(
             },
         )
 
+    # Delivery fees are paid on to the vendors who carry their own packages
+    # (wallet settlement adds them after commission), so they are vendor
+    # liability too. Never booked before: the ledger's liability fell short of
+    # what vendor wallets were credited by exactly the delivery fees, and the
+    # fees sat in the platform's own balance (BIZ-028, D11).
+    delivery_liability = round_money(
+        sum(
+            float(package.delivery_fee or 0)
+            for package in (getattr(order, "packages", None) or [])
+            if package.vendor_user_id
+        )
+    )
+    if delivery_liability > 0:
+        account.vendor_liability_balance = round_money(
+            account.vendor_liability_balance + delivery_liability
+        )
+        _create_ledger_entry(
+            db,
+            account,
+            kind="vendor_delivery_fee_reserved",
+            direction="credit",
+            title=f"Vendor delivery fees reserved for order #{order.order_number}",
+            description="Delivery fees owed to the vendors who deliver their own packages.",
+            amount=delivery_liability,
+            order_id=order.id,
+            payment_transaction_id=payment_transaction.id,
+            metadata={
+                "payment_reference": payment_transaction.reference,
+                "order_number": order.order_number,
+            },
+        )
+
     if commission_total > 0:
         account.commission_balance = round_money(
             account.commission_balance + commission_total

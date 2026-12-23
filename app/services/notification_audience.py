@@ -54,6 +54,7 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "platform_commission_reversed",
         "processor_fee_recorded",
         "vendor_liability_reserved",
+        "vendor_delivery_fee_reserved",
         "vendor_liability_reversed",
         "vendor_payout_paid",
         "withdrawal_requested",
