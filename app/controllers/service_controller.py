@@ -629,12 +629,23 @@ def _provider_store(db: Session, user: User, store_id: str | None = None) -> Sto
     return store
 
 
-def _owned_service(db: Session, service_id: str, user: User) -> Service:
-    service = db.scalar(
+def _owned_service(db: Session, service_id: str, user: User, *, lock: bool = False) -> Service:
+    """The caller's own listing.
+
+    `lock=True` for edits to reviewed content and status changes (D27,
+    BIZ-044): they serialise on the listing row, so the review check runs
+    against the status that is really there. A title edit and a pause sent
+    together each read "active". The edit wrote pending_review, then the pause
+    overwrote it with paused, which unpauses straight to active.
+    """
+    stmt = (
         select(Service)
         .where(Service.id == service_id)
         .options(selectinload(Service.packages), selectinload(Service.addons))
     )
+    if lock:
+        stmt = stmt.with_for_update(of=Service).execution_options(populate_existing=True)
+    service = db.scalar(stmt)
     if service is None:
         raise _not_found("Service not found.")
     store = db.get(Store, service.store_id)
@@ -959,7 +970,7 @@ def _return_to_review(service: Service) -> None:
 def update_provider_service(
     db: Session, service_id: str, payload, current_user: User
 ) -> Service:
-    service = _owned_service(db, service_id, current_user)
+    service = _owned_service(db, service_id, current_user, lock=True)
     changes = payload.model_dump(exclude_unset=True)
     if "category_id" in changes:
         _require_known_category(db, changes["category_id"])
@@ -982,7 +993,7 @@ def set_service_status(
     if new_status not in allowed:
         raise _bad_request("You cannot set that status.")
 
-    service = _owned_service(db, service_id, current_user)
+    service = _owned_service(db, service_id, current_user, lock=True)
 
     # Re-review means not live (D18, BIZ-016). A listing waiting on review
     # could be paused and then "un-paused", and un-pausing goes straight to
@@ -1085,7 +1096,7 @@ def list_service_packages(db: Session, service_id: str, user: User) -> list[Serv
 def create_service_package(
     db: Session, service_id: str, payload, user: User
 ) -> ServicePackage:
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     package = ServicePackage(
         service_id=service.id,
         slug=_unique_child_slug(service.packages, payload.title),
@@ -1110,7 +1121,7 @@ def create_service_package(
 def update_service_package(
     db: Session, service_id: str, package_id: str, payload, user: User
 ) -> ServicePackage:
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
     if package is None:
         raise _not_found("Package not found.")
@@ -1141,7 +1152,7 @@ def delete_service_package(
     in use is deactivated instead -- it stops being offered and stays
     readable.
     """
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     package = next((p for p in service.packages if str(p.id) == str(package_id)), None)
     if package is None:
         raise _not_found("Package not found.")
@@ -1166,7 +1177,7 @@ def list_service_addons(db: Session, service_id: str, user: User) -> list[Servic
 
 
 def create_service_addon(db: Session, service_id: str, payload, user: User) -> ServiceAddon:
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     addon = ServiceAddon(
         service_id=service.id,
         slug=_unique_child_slug(service.addons, payload.title),
@@ -1188,7 +1199,7 @@ def create_service_addon(db: Session, service_id: str, payload, user: User) -> S
 def update_service_addon(
     db: Session, service_id: str, addon_id: str, payload, user: User
 ) -> ServiceAddon:
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
     if addon is None:
         raise _not_found("Extra not found.")
@@ -1211,7 +1222,7 @@ def update_service_addon(
 def delete_service_addon(db: Session, service_id: str, addon_id: str, user: User) -> None:
     """Deactivated rather than deleted when a booking names it, for the same
     reason as a package: the booking's own record must stay readable."""
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
     addon = next((a for a in service.addons if str(a.id) == str(addon_id)), None)
     if addon is None:
         raise _not_found("Extra not found.")
@@ -1254,7 +1265,7 @@ async def add_service_images(
     job should not lose the other nine. Replacing is what the delete route is
     for.
     """
-    service = _owned_service(db, service_id, user)
+    service = _owned_service(db, service_id, user, lock=True)
 
     existing = len(service.images or [])
     room = MAX_SERVICE_IMAGES - existing

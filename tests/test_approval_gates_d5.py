@@ -73,7 +73,7 @@ class _Write(SimpleNamespace):
 
 @pytest.fixture(autouse=True)
 def _owned(monkeypatch):
-    monkeypatch.setattr(sc, "_owned_service", lambda db, _sid, _user: db.service)
+    monkeypatch.setattr(sc, "_owned_service", lambda db, _sid, _user, **_kw: db.service)
     monkeypatch.setattr(sc, "_require_known_category", lambda *_a, **_k: None)
 
 
@@ -182,3 +182,16 @@ def test_service_areas_are_reviewed():
     service.service_areas = ["Accra"]
     sc.update_provider_service(db, service.id, _Write(service_areas=["Accra", "PAY CASH ONLY 0244000000"]), None)
     assert service.status == "pending_review"
+
+
+# --- D27: listing edits and status changes serialise (BIZ-044) -----------------
+
+def test_reviewed_edits_and_status_changes_lock_the_listing():
+    import inspect
+
+    for fn in (sc.update_provider_service, sc.set_service_status, sc.create_service_package,
+               sc.update_service_package, sc.create_service_addon, sc.update_service_addon):
+        assert "lock=True" in inspect.getsource(fn), fn.__name__
+    # _owned_service is monkeypatched in this module; read the real source.
+    source = open(sc.__file__).read().split("def _owned_service", 1)[1].split("\ndef ", 1)[0]
+    assert "with_for_update" in source
