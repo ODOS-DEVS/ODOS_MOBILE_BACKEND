@@ -252,3 +252,8 @@ __all__ = [
 from app.services.delivery_order_sync import install as _install_delivery_order_sync  # noqa: E402
 
 _install_delivery_order_sync()
+
+# Every committed store change clears that store's caches (UX-029, D19).
+from app.core.cache import install_store_cache_invalidation  # noqa: E402
+
+install_store_cache_invalidation()
