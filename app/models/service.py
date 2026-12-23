@@ -383,7 +383,21 @@ class Service(Base):
             "years_experience": store.provider_years_experience,
             "rating": store.rating,
             "logo_url": store.image_url,
+            "cover_url": store.image_banner_url,
+            "bio": store.provider_bio,
+            "credentials": list(store.provider_credentials or []),
+            "service_areas": list(store.provider_service_areas or []),
         }
+
+    @property
+    def projects(self):
+        """Published past work for this listing, set by get_public_service.
+
+        Not a relationship: projects belong to the store and only optionally
+        to one listing, so the controller chooses which to show and in what
+        order.
+        """
+        return getattr(self, "_public_projects", [])
 
 
 class ProviderTeamMember(Base):
@@ -469,6 +483,86 @@ class ServiceImage(Base):
     )
 
     service: Mapped["Service"] = relationship(back_populates="images")
+
+
+class ProviderProject(Base):
+    """One piece of past work a provider shows off: a job, with its story.
+
+    A portfolio used to be loose photographs (`ServiceImage.is_portfolio`,
+    `Store.provider_portfolio_urls`) with at most a caption. A customer
+    deciding whether to let someone retile their bathroom wants the job: what
+    it was, where, how long it took, and the room before and after. Belongs to
+    the provider's store, and optionally to the listing it shows off, so one
+    project can appear on every listing it is relevant to.
+    """
+
+    __tablename__ = "provider_projects"
+    __table_args__ = (Index("ix_provider_projects_store_published", "store_id", "is_published"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    store_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("stores.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    service_id: Mapped[str | None] = mapped_column(
+        String(100), ForeignKey("services.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    summary: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    location: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    completed_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: Free text on purpose: "3 days", "two weekends", "6 weeks with a crew of four".
+    duration_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    tags: Mapped[list[str] | None] = mapped_column(ARRAY(String(40)), nullable=True)
+    is_published: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    images: Mapped[list["ProviderProjectImage"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="ProviderProjectImage.sort_order",
+    )
+
+    @property
+    def cover_url(self) -> str | None:
+        """The frame a card leads with: the finished result if there is one."""
+        frames = self.images or []
+        for kind in ("after", "gallery", "before"):
+            for image in frames:
+                if image.kind == kind and image.image_url:
+                    return image.image_url
+        return None
+
+
+class ProviderProjectImage(Base):
+    """A photograph of a project. `before` and `after` frames pair by order."""
+
+    __tablename__ = "provider_project_images"
+    __table_args__ = (
+        CheckConstraint("kind IN ('gallery', 'before', 'after')", name="ck_provider_project_images_kind"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("provider_projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    image_url: Mapped[str] = mapped_column(String(600), nullable=False)
+    caption: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False, default="gallery", server_default="gallery")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    project: Mapped["ProviderProject"] = relationship(back_populates="images")
 
 
 class ServicePackage(Base):

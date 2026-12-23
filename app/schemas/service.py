@@ -272,6 +272,75 @@ class ServiceProviderRead(BaseModel):
     years_experience: int | None = None
     rating: float | None = None
     logo_url: str | None = None
+    cover_url: str | None = None
+    bio: str | None = None
+    credentials: list[str] = []
+    service_areas: list[str] = []
+
+
+class ProjectImageRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    image_url: str
+    caption: str | None = None
+    #: gallery | before | after. Before and after frames pair by order.
+    kind: str = "gallery"
+    sort_order: int = 0
+
+
+class ProjectRead(BaseModel):
+    """One piece of past work, as the public page and the provider see it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    service_id: str | None = None
+    title: str
+    summary: str | None = None
+    description: str | None = None
+    location: str | None = None
+    completed_on: date | None = None
+    duration_label: str | None = None
+    tags: list[str] | None = None
+    is_published: bool = True
+    sort_order: int = 0
+    cover_url: str | None = None
+    images: list[ProjectImageRead] = []
+
+
+class ProjectWrite(BaseModel):
+    """What a provider sends to add or change a project. Photographs go separately."""
+
+    title: str = Field(min_length=2, max_length=160)
+    summary: str | None = Field(default=None, max_length=300)
+    description: str | None = Field(default=None, max_length=5000)
+    location: str | None = Field(default=None, max_length=160)
+    completed_on: date | None = None
+    duration_label: str | None = Field(default=None, max_length=80)
+    tags: list[str] = Field(default_factory=list, max_length=8)
+    #: The listing this shows off; null shows it on every listing of the store.
+    service_id: str | None = None
+    is_published: bool = True
+    sort_order: int = 0
+
+    @field_validator("title", "summary", "description", "location", "duration_label", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            return value or None
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def _clean_tags(cls, value: list[str]) -> list[str]:
+        seen: list[str] = []
+        for tag in value:
+            tag = (tag or "").strip()[:40]
+            if tag and tag.lower() not in {t.lower() for t in seen}:
+                seen.append(tag)
+        return seen
 
 
 class ServiceDetailRead(ServiceSummaryRead):
@@ -291,6 +360,8 @@ class ServiceDetailRead(ServiceSummaryRead):
     images: list[ServiceImageRead] = []
     #: Who is doing the work. See ServiceProviderRead.
     provider: ServiceProviderRead | None = None
+    #: Published past work: this listing's first, then the provider's general projects.
+    projects: list[ProjectRead] = []
 
 class ServiceWrite(BaseModel):
     """Provider-supplied listing fields.

@@ -324,6 +324,15 @@ def get_public_service(db: Session, service_id: str) -> Service:
     return service
 
 
+def get_public_service_detail(db: Session, service_id: str) -> Service:
+    """The listing plus its provider's published past work, for the detail page."""
+    from app.controllers.provider_projects import published_projects_for
+
+    service = get_public_service(db, service_id)
+    service._public_projects = published_projects_for(db, service)
+    return service
+
+
 def get_service_slots(
     db: Session,
     service_id: str,

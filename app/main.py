@@ -44,6 +44,7 @@ from app.routes import (
     payment_methods,
     payments,
     promo_analytics,
+    provider_projects,
     public_pages,
     realtime,
     recommendations,
@@ -397,6 +398,7 @@ app.include_router(services.router, prefix="/api")
 app.include_router(services.bookings_router, prefix="/api")
 app.include_router(services.vendor_router, prefix="/api")
 app.include_router(services.quotations_router, prefix="/api")
+app.include_router(provider_projects.router, prefix="/api")
 app.include_router(admin_services.router, prefix="/api")
 app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")

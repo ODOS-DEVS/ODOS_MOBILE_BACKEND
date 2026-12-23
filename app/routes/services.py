@@ -43,7 +43,7 @@ from app.controllers.service_controller import (
     get_booking_dispute,
     get_booking_hold,
     get_owned_service,
-    get_public_service,
+    get_public_service_detail,
     get_service_slots,
     list_availability_rules,
     list_categories,
@@ -244,7 +244,7 @@ def get_store_team(store_id: str, db: Session = Depends(get_db)):
 
 @router.get("/{service_id}", response_model=ServiceDetailRead)
 def get_service(service_id: str, db: Session = Depends(get_db)):
-    return get_public_service(db, service_id)
+    return get_public_service_detail(db, service_id)
 
 
 @router.get("/{service_id}/slots", response_model=list[SlotRead])
