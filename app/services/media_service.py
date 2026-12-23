@@ -789,19 +789,95 @@ async def save_chat_attachment_upload(
     )
 
 
+#: Hosts a social-sign-in avatar may be fetched from. Google serves profile
+#: photos from `lh3`..`lh6.googleusercontent.com`; anything else is refused.
+#: The URL reaches us partly from the client (`GoogleAuthRequest.picture_url`),
+#: and the server fetches it, so without this list a caller could point the
+#: API at an internal address -- `http://169.254.169.254/?googleusercontent.com`
+#: satisfied the old substring check (SSRF hardening, see
+#: docs/qa/security/fixes-round1.md).
+AVATAR_SOURCE_HOST_SUFFIXES: tuple[str, ...] = (".googleusercontent.com",)
+
+#: Connect and read timeouts for the avatar download, and a wall-clock cap
+#: on the whole transfer so a slow-drip response cannot hold a worker.
+AVATAR_FETCH_TIMEOUT = (4, 8)
+AVATAR_FETCH_MAX_SECONDS = 12
+
+
+def _is_allowed_avatar_host(host: str | None) -> bool:
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    return any(host.endswith(suffix) for suffix in AVATAR_SOURCE_HOST_SUFFIXES)
+
+
 def normalize_remote_avatar_url(url: str | None) -> str | None:
+    """A Google profile-photo URL, normalised to 256px, or None.
+
+    https only, an allow-listed host, no credentials and no port other than
+    the default -- every one of those is a way to make a URL that reads as
+    Google's resolve somewhere else.
+    """
     if not url or not isinstance(url, str):
         return None
 
     cleaned = url.strip()
-    if not cleaned.startswith("http://") and not cleaned.startswith("https://"):
+    if len(cleaned) > 2000 or any(ch in cleaned for ch in ("\\", "\r", "\n", "\t", "\x00", " ")):
+        return None
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if port not in (None, 443):
+        return None
+    if not _is_allowed_avatar_host(parsed.hostname):
         return None
 
-    if "googleusercontent.com" in cleaned and "=s" in cleaned:
+    if "=s" in cleaned:
         base = cleaned.split("=s", 1)[0]
         return f"{base}=s256-c"
 
     return cleaned
+
+
+def _resolves_to_public_addresses(host: str) -> bool:
+    """Every address `host` resolves to is a public unicast one.
+
+    Checked immediately before the fetch, on top of the host allow-list, so a
+    misconfigured or hostile DNS answer for an allow-listed name still cannot
+    send the request to loopback, the private ranges, link-local (cloud
+    metadata) or anything reserved.
+    """
+    import ipaddress
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if (
+            address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_multicast
+            or address.is_reserved
+            or address.is_unspecified
+            or not address.is_global
+        ):
+            return False
+    return True
 
 
 def is_google_avatar_url(url: str | None) -> bool:
@@ -827,16 +903,31 @@ def import_avatar_from_url(source_url: str | None) -> str | None:
     if not (settings.s3_is_configured or settings.cloudinary_is_configured):
         return normalized[:500]
 
+    if not _resolves_to_public_addresses(urlparse(normalized).hostname or ""):
+        logger.warning("avatar import refused: %s does not resolve to a public address", normalized[:120])
+        return None
+
     try:
-        with requests.get(normalized, timeout=12, stream=True) as download:
-            download.raise_for_status()
+        # No redirects: a 30x is a way to leave the allow-listed host after
+        # the checks above have passed.
+        with requests.get(
+            normalized, timeout=AVATAR_FETCH_TIMEOUT, stream=True, allow_redirects=False
+        ) as download:
+            if download.is_redirect or download.status_code != 200:
+                return normalized[:500]
             content_type = (
                 (download.headers.get("content-type") or "image/jpeg").split(";")[0].strip()
             )
+            declared_length = download.headers.get("content-length")
+            if declared_length and declared_length.isdigit() and int(declared_length) > MAX_IMAGE_UPLOAD_BYTES:
+                return normalized[:500]
+            started = time.monotonic()
             downloaded = bytearray()
             for chunk in download.iter_content(chunk_size=64 * 1024):
                 downloaded.extend(chunk)
                 if len(downloaded) > MAX_IMAGE_UPLOAD_BYTES:
+                    return normalized[:500]
+                if time.monotonic() - started > AVATAR_FETCH_MAX_SECONDS:
                     return normalized[:500]
     except requests.RequestException:
         return normalized[:500]
