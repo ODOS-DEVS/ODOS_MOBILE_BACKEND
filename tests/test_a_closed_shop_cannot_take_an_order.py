@@ -52,7 +52,7 @@ def test_a_shopper_is_not_told_whose_shop_was_suspended():
     source = inspect.getsource(_validate_checkout_items)
     messages = re.findall(r'detail=f?"([^"]+)"', source)
 
-    assert messages.count("{item.title} is no longer available.") == 2, (
+    assert messages.count("{product.title or item.title} is no longer available.") == 2, (
         "a closed shop and an inactive product read the same to a shopper"
     )
     for message in messages:

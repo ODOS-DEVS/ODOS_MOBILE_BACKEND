@@ -12,7 +12,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 # Keep in sync with app.services.inventory_service.record_stock_change callers.
-INVENTORY_MOVEMENT_REASONS = {"manual", "order_sale", "return_restock", "bulk", "system"}
+INVENTORY_MOVEMENT_REASONS = {
+    "manual",
+    "order_sale",
+    "return_restock",
+    "bulk",
+    "system",
+    # Checkout takes stock when the order is placed and gives back exactly that
+    # if it is cancelled or lapses unpaid (BIZ-001/004).
+    "order_reserve",
+    "order_release",
+}
 
 
 class InventoryMovement(Base):

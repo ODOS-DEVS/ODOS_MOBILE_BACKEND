@@ -3,7 +3,7 @@ import uuid
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -82,6 +82,7 @@ from app.controllers.wallet_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.helpers.request_models import validated
 from app.models import User
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
 from app.schemas.catalog import (
@@ -136,7 +137,13 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services.finance_math import MAX_AMOUNT
 from app.services.vendor_category_service import list_application_categories
+
+#: Whole-cedi ceiling on a price. Prices are integers and the payment row stores subunits in
+#: a Postgres `integer`, so anything above this overflows at CHECKOUT rather than being
+#: refused at entry -- a product priced 99,999,999 was accepted and then 500'd the order.
+MAX_PRICE = int(MAX_AMOUNT)
 
 router = APIRouter(prefix="/vendor", tags=["vendor"])
 
@@ -162,6 +169,14 @@ def _parse_optional_int(value: str | None) -> int | None:
     if not cleaned:
         return None
     return int(cleaned)
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    """Pass a price through as text for the schema to parse; blank means absent."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def _parse_optional_float(value: str | None) -> float | None:
@@ -476,12 +491,14 @@ def get_vendor_product_performance(
     return list_vendor_product_performance(db, current_user, days=days)
 
 
+
 @router.post("/products", response_model=VendorProductRead, status_code=status.HTTP_201_CREATED)
 async def add_vendor_product(
     name: Annotated[str, Form(min_length=1, max_length=255)],
     description: Annotated[str, Form(min_length=1, max_length=1000)],
     category: Annotated[str, Form(min_length=1, max_length=120)],
-    price: Annotated[int, Form(ge=0)],
+    # Text, parsed by the schema with Decimal so 150.50 stays 150.50 (D9).
+    price: Annotated[str, Form(min_length=1, max_length=20)],
     stock: Annotated[int, Form(ge=0)],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
@@ -500,15 +517,28 @@ async def add_vendor_product(
     negotiation_max_quantity: Annotated[str | None, Form()] = None,
     negotiation_note: Annotated[str | None, Form(max_length=255)] = None,
     images: list[UploadFile] | None = File(default=None),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    payload = VendorProductCreate(
+    # A retried create returns the product the first attempt made (A5-R6).
+    from app.core import idempotency
+
+    earlier = idempotency.claim("vendor-product", current_user.id, idempotency_key)
+    if earlier:
+        from app.controllers.vendor_controller import serialize_vendor_product
+        from app.models import Product
+
+        product = db.get(Product, earlier)
+        if product is not None and product.vendor_user_id == current_user.id:
+            return serialize_vendor_product(product)
+    payload = validated(
+        VendorProductCreate,
         name=name,
         description=description,
         category=category,
         category_slug=category_slug,
         subcategory=subcategory,
         price=price,
-        old_price=_parse_optional_int(old_price),
+        old_price=_blank_to_none(old_price),
         stock=stock,
         image_key=image_key,
         image_url=image_url,
@@ -518,11 +548,17 @@ async def add_vendor_product(
         specifications=_split_multiline_values(specifications),
         is_returnable=is_returnable,
         is_negotiable=is_negotiable,
-        min_acceptable_price=_parse_optional_int(min_acceptable_price),
+        min_acceptable_price=_blank_to_none(min_acceptable_price),
         negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
         negotiation_note=negotiation_note,
     )
-    return await create_vendor_product(db, current_user, payload, images)
+    try:
+        created = await create_vendor_product(db, current_user, payload, images)
+    except Exception:
+        idempotency.release("vendor-product", current_user.id, idempotency_key)
+        raise
+    idempotency.remember("vendor-product", current_user.id, idempotency_key, created.id)
+    return created
 
 
 @router.patch("/products/bulk", response_model=list[VendorProductRead])
@@ -550,7 +586,7 @@ async def patch_vendor_product(
     category: Annotated[str | None, Form(min_length=1, max_length=120)] = None,
     category_slug: Annotated[str | None, Form(max_length=120)] = None,
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
-    price: Annotated[int | None, Form(ge=0)] = None,
+    price: Annotated[str | None, Form(max_length=20)] = None,
     old_price: Annotated[str | None, Form()] = None,
     stock: Annotated[int | None, Form(ge=0)] = None,
     image_key: Annotated[str | None, Form(min_length=1, max_length=100)] = None,
@@ -568,28 +604,52 @@ async def patch_vendor_product(
     status_value: Annotated[str | None, Form(alias="status", max_length=30)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
-    payload = VendorProductUpdate(
-        name=name,
-        description=description,
-        category=category,
-        category_slug=category_slug,
-        subcategory=subcategory,
-        price=price,
-        old_price=_parse_optional_int(old_price),
-        stock=stock,
-        image_key=image_key,
-        image_url=image_url,
-        image_urls=_split_multiline_values(image_urls),
-        placement_tags=_split_csv_values(placement_tags),
-        color_options=_split_csv_values(color_options),
-        size_options=_split_csv_values(size_options),
-        specifications=_split_multiline_values(specifications),
-        is_returnable=is_returnable,
-        is_negotiable=is_negotiable,
-        min_acceptable_price=_parse_optional_int(min_acceptable_price),
-        negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
-        negotiation_note=negotiation_note,
-        status=status_value,
+    # Only the fields the client actually sent.
+    #
+    # This is a PATCH, and the controller relies on `model_dump(exclude_unset=True)` to apply
+    # just what changed. Passing every parameter here defeats that: an absent multipart field
+    # arrives as None, Pydantic records it as explicitly SET to None, and the controller
+    # faithfully writes NULL.
+    #
+    # The consequence was data loss on an everyday action. Editing only the price cleared
+    # `image_url`, so the product lost its main photograph and fell back to placeholder
+    # artwork on the storefront — with a 200 and no warning. Measured: price 249 -> 255 and
+    # image_url -> NULL in the same request.
+    #
+    # None means "absent", which is the only thing this filter decides. An empty string still
+    # gets through, and the SCHEMA normalises it to None — so "not mentioned" and "mentioned as
+    # empty" stay distinguishable here even though both end up null downstream.
+    #
+    # In practice the controller does not currently clear a column either way (sending
+    # `subcategory=` leaves the existing value), so clearing a field is not expressible through
+    # this endpoint. Noted rather than changed: that is a separate decision from stopping the
+    # data loss, and widening it here would risk the very thing this filter just fixed.
+    fields = {
+        "name": name,
+        "description": description,
+        "category": category,
+        "category_slug": category_slug,
+        "subcategory": subcategory,
+        "price": price,
+        "old_price": _blank_to_none(old_price),
+        "stock": stock,
+        "image_key": image_key,
+        "image_url": image_url,
+        "image_urls": _split_multiline_values(image_urls),
+        "placement_tags": _split_csv_values(placement_tags),
+        "color_options": _split_csv_values(color_options),
+        "size_options": _split_csv_values(size_options),
+        "specifications": _split_multiline_values(specifications),
+        "is_returnable": is_returnable,
+        "is_negotiable": is_negotiable,
+        "min_acceptable_price": _blank_to_none(min_acceptable_price),
+        "negotiation_max_quantity": _parse_optional_int(negotiation_max_quantity),
+        "negotiation_note": negotiation_note,
+        "status": status_value,
+    }
+    payload = validated(
+        VendorProductUpdate,
+        **{key: value for key, value in fields.items() if value is not None},
     )
     return await update_vendor_product(db, current_user, product_id, payload, images)
 
@@ -954,6 +1014,8 @@ async def patch_vendor_store(
     audience_slugs: Annotated[str | None, Form(max_length=255)] = None,
     location: Annotated[str | None, Form(max_length=255)] = None,
     phone: Annotated[str | None, Form(max_length=30)] = None,
+    contact_public: Annotated[bool | None, Form()] = None,
+    email: Annotated[str | None, Form(max_length=255)] = None,
     latitude: Annotated[str | None, Form(max_length=32)] = None,
     longitude: Annotated[str | None, Form(max_length=32)] = None,
     instagram_url: Annotated[str | None, Form(max_length=255)] = None,
@@ -1005,6 +1067,8 @@ async def patch_vendor_store(
         vacation_message=vacation_message,
         business_hours=parsed_business_hours,
         business_hours_provided=business_hours_provided,
+        contact_public=contact_public,
+        email=email,
         logo_image=logo_image,
         banner_image=banner_image,
     )

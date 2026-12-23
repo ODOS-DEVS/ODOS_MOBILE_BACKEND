@@ -192,6 +192,15 @@ def send_welcome_campaign(
     }
 
 
+#: What the loyalty endpoint says whatever happened. One answer for "sent",
+#: "no such user" and "delivery failed": distinct answers made the endpoint a
+#: user-id existence oracle (SEC-002). The outcome is logged server-side.
+LOYALTY_NOTIFICATION_ACCEPTED = {
+    "success": True,
+    "message": "Loyalty notification accepted for delivery.",
+}
+
+
 def send_loyalty_reward_notification(
     db: Session,
     current_user: User,
@@ -199,21 +208,37 @@ def send_loyalty_reward_notification(
     points_earned: int,
     tier: str,
 ) -> dict:
-    """Send loyalty reward notification."""
+    """Send loyalty reward notification.
+
+    Authorisation is the route's `notifications.send` dependency; the
+    `require_admin` below is a second line, matching the sibling functions --
+    this one was the only function in the module without any check (SEC-002).
+    """
+    require_admin(current_user)
+
+    import logging
+    import uuid as _uuid
+
     from app.models import User as UserModel
 
-    user = db.query(UserModel).filter(UserModel.id == user_id).first()
-    if not user:
-        return {
-            "success": False,
-            "message": "User not found",
-        }
+    log = logging.getLogger(__name__)
+
+    try:
+        target_id = _uuid.UUID(str(user_id))
+    except (TypeError, ValueError):
+        log.info("loyalty notification: malformed user id from admin %s", current_user.id)
+        return dict(LOYALTY_NOTIFICATION_ACCEPTED)
+
+    user = db.get(UserModel, target_id)
+    if not user or not user.email:
+        log.info("loyalty notification: no deliverable user %s (admin %s)", target_id, current_user.id)
+        return dict(LOYALTY_NOTIFICATION_ACCEPTED)
 
     email_service = SendGridEmailService()
     recipient = EmailRecipient(
         email=user.email,
         name=user.full_name or "Customer",
-        user_id=user_id,
+        user_id=str(target_id),
     )
 
     content = EmailContent(
@@ -231,11 +256,12 @@ def send_loyalty_reward_notification(
         content,
         EmailCampaignType.PROMOTIONAL,
     )
+    log.info(
+        "loyalty notification to %s by admin %s: %s",
+        target_id, current_user.id, "sent" if success else "delivery failed",
+    )
 
-    return {
-        "success": success,
-        "message": "Loyalty notification sent" if success else "Failed to send email",
-    }
+    return dict(LOYALTY_NOTIFICATION_ACCEPTED)
 
 
 def get_email_templates(db: Session, current_user: User) -> dict:

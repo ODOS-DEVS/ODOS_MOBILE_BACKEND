@@ -1,6 +1,8 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.core.ghana_regions import require_ghana_region
 
 DeliveryMethodId = Literal["economy", "express", "same_day"]
 
@@ -22,6 +24,19 @@ class DeliveryQuoteRequest(BaseModel):
     #: spread across three. Omitted, the quote falls back to the old
     #: single-package behaviour, which keeps existing clients working.
     items: list[DeliveryQuoteCartItem] | None = None
+
+    @field_validator("region", mode="before")
+    @classmethod
+    def blank_region_is_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+    @field_validator("region")
+    @classmethod
+    def validate_region(cls, value: str | None) -> str | None:
+        # BIZ-025: quoted against a real region, or none at all.
+        return require_ghana_region(value)
 
 
 class DeliveryPackageQuoteRead(BaseModel):

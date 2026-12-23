@@ -6,21 +6,21 @@ from app.models import User
 from app.services.home_feed_service import get_feed_section_products, get_home_feed
 
 
-async def get_home_feed_structure(
+def get_home_feed_structure(
     db: Session,
     current_user: User | None,
 ) -> dict:
     """Get home feed structure with section metadata."""
-    return await get_home_feed(db, current_user)
+    return get_home_feed(db, current_user)
 
 
-async def get_home_feed_full(
+def get_home_feed_full(
     db: Session,
     current_user: User | None,
     limit_per_section: int = 12,
 ) -> dict:
     """Get complete home feed with full product details."""
-    feed_structure = await get_home_feed(db, current_user)
+    feed_structure = get_home_feed(db, current_user)
 
     # Fetch full product details for each section
     sections_with_products = {}
@@ -29,7 +29,7 @@ async def get_home_feed_full(
         product_ids = [p["id"] for p in section.get("products", [])]
 
         if product_ids:
-            products = await get_feed_section_products(
+            products = get_feed_section_products(
                 db,
                 section_key,
                 product_ids,
@@ -51,7 +51,7 @@ async def get_home_feed_full(
     }
 
 
-async def get_feed_section(
+def get_feed_section(
     db: Session,
     current_user: User | None,
     section_key: str,
@@ -59,7 +59,7 @@ async def get_feed_section(
     offset: int = 0,
 ) -> dict:
     """Get products from a specific feed section."""
-    feed_structure = await get_home_feed(db, current_user)
+    feed_structure = get_home_feed(db, current_user)
 
     if section_key not in feed_structure["sections"]:
         return {
@@ -73,7 +73,7 @@ async def get_feed_section(
     # Apply offset and limit
     paginated_ids = product_ids[offset : offset + limit]
 
-    products = await get_feed_section_products(
+    products = get_feed_section_products(
         db,
         section_key,
         paginated_ids,

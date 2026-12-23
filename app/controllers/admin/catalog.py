@@ -94,6 +94,7 @@ def _serialize_store(store: Store) -> AdminStoreRead:
         banner_image=store.image_banner_url,
         logo_image=store.image_url,
         status=store.status,
+        suspension_cause=store.suspension_cause if store.status == "suspended" else None,
         created_at=store.created_at,
         verification_status=store.verification_status or "unverified",
         verified_at=store.verified_at,
@@ -270,6 +271,9 @@ def update_admin_store_status(
 
     store.status = payload.status
     store.is_active = payload.status == "active"
+    # An admin's own suspension is recorded as such so a later vendor
+    # reinstatement leaves it alone; any other status clears the cause.
+    store.suspension_cause = "admin" if payload.status == "suspended" else None
     db.commit()
     db.refresh(store)
     broadcast_catalog_store_change(store)

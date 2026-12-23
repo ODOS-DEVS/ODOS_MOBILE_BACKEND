@@ -1,5 +1,6 @@
 import logging
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
@@ -51,6 +52,7 @@ from app.services.email_service import (
     send_admin_return_request_email,
 )
 from app.services.inventory_service import SELLABLE_STORE_STATUSES, available_product_ids
+from app.services.money_text import cedis
 from app.services.order_package_service import (
     build_packages_for_order,
     ensure_packages,
@@ -180,7 +182,7 @@ def _dispatch_vendor_new_order_alerts(db: Session, order: Order) -> None:
             continue
 
         item_label = "item" if vendor_order.product_count == 1 else "items"
-        amount_label = f"GHS {vendor_order.total_amount:,.2f}"
+        amount_label = f"{cedis(vendor_order.total_amount)}"
         notification_body = (
             f"Order #{order.order_number} · {vendor_order.product_count} {item_label} · "
             f"{amount_label}. Tap to fulfil now."
@@ -257,6 +259,28 @@ def _dispatch_order_push(
     )
 
 
+def _refuse_own_products(db: Session, user: User, items: list[OrderItemCreate]) -> None:
+    """A vendor cannot buy from their own shop (BIZ-013, decision D6).
+
+    Nothing stopped it, and the order that resulted was a "verified purchase"
+    the vendor could then review -- buying their own five stars at the price of
+    the commission. Services already refuse this (`create_booking`).
+    """
+    product_ids = [item.product_id for item in items if item.product_id]
+    if not product_ids:
+        return
+    own = db.scalar(
+        select(Product.title)
+        .where(Product.id.in_(product_ids), Product.vendor_user_id == user.id)
+        .limit(1)
+    )
+    if own is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{own} is from your own shop, so it can't be bought from this account.",
+        )
+
+
 def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
     product_ids = [item.product_id for item in items]
     if not product_ids:
@@ -300,7 +324,7 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         if not product.is_active or product.status != "active":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{item.title} is no longer available.",
+                detail=f"{product.title or item.title} is no longer available.",
             )
         # Deliberately the same wording as an unavailable product. Whose shop
         # was suspended, and why, is not a shopper's business -- and it is the
@@ -308,7 +332,7 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         if product.store_id not in sellable_store_ids:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{item.title} is no longer available.",
+                detail=f"{product.title or item.title} is no longer available.",
             )
         if product.stock < item.quantity:
             remaining = max(product.stock, 0)
@@ -321,75 +345,6 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=detail,
             )
-
-
-def _decrement_order_inventory(db: Session, order: Order) -> None:
-    from app.controllers.vendor_controller import broadcast_catalog_product_change
-    from app.models import FlashSaleEventProduct
-    from app.services.inventory_service import record_stock_change
-
-    product_ids = [item.product_id for item in order.items if item.product_id]
-    if not product_ids:
-        return
-
-    products = {
-        product.id: product
-        for product in db.scalars(
-            select(Product).where(Product.id.in_(product_ids)).with_for_update()
-        ).all()
-    }
-
-    flash_items = [item for item in order.items if item.is_flash_sale and item.flash_sale_event_id]
-    flash_allocations: dict[tuple, FlashSaleEventProduct] = {}
-    if flash_items:
-        keys = {(item.flash_sale_event_id, item.product_id) for item in flash_items}
-        rows = db.scalars(
-            select(FlashSaleEventProduct)
-            .where(
-                FlashSaleEventProduct.event_id.in_({key[0] for key in keys}),
-                FlashSaleEventProduct.product_id.in_({key[1] for key in keys}),
-            )
-            .with_for_update()
-        ).all()
-        flash_allocations = {(row.event_id, row.product_id): row for row in rows}
-
-    for item in order.items:
-        if not item.product_id:
-            continue
-        product = products.get(item.product_id)
-        if not product:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"{item.title} is no longer available.",
-            )
-        if product.stock < item.quantity:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Not enough stock left for {item.title}.",
-            )
-
-        if item.is_flash_sale and item.flash_sale_event_id:
-            allocation = flash_allocations.get((item.flash_sale_event_id, item.product_id))
-            if allocation and allocation.stock_limit is not None:
-                if allocation.units_sold + item.quantity > allocation.stock_limit:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"This flash sale price for {item.title} just sold out.",
-                    )
-                allocation.units_sold += item.quantity
-
-        previous_stock = int(product.stock)
-        visibility_changed = record_stock_change(
-            db,
-            product,
-            new_stock=previous_stock - item.quantity,
-            reason="order_sale",
-            reference_type="order",
-            reference_id=str(order.id),
-            note=f"Sold on order #{order.order_number}",
-        )
-        if visibility_changed:
-            broadcast_catalog_product_change(product)
 
 
 def _load_product_snapshot_map(
@@ -441,16 +396,55 @@ def _validate_order_totals(
     computed_total = round(
         computed_subtotal + validated_shipping - computed_discount, 2
     )
-    if (
-        abs(computed_subtotal - payload.subtotal_amount) > 0.01
-        or abs(computed_discount - payload.discount_amount) > 0.01
-        or abs(computed_total - payload.total_amount) > 0.01
-    ):
+    subtotal_differs = abs(computed_subtotal - payload.subtotal_amount) > 0.01
+    discount_differs = abs(computed_discount - payload.discount_amount) > 0.01
+    total_differs = abs(computed_total - payload.total_amount) > 0.01
+
+    if subtotal_differs or discount_differs or total_differs:
+        # Name the promo code when it is the only thing that disagrees.
+        #
+        # The usual way this happens is not a broken client: a shopper applies a
+        # code, somebody else takes the last use of it, and the discount the
+        # server computes is now 0. They were told "The order totals didn't
+        # match the selected items", which describes a bug in the app rather
+        # than what happened, and suggests nothing they could do about it.
+        #
+        # Only when the discount is the sole difference. A subtotal or total
+        # that is also wrong is a different problem and must not be explained
+        # away as a promo code.
+        if discount_differs and not subtotal_differs and payload.voucher_code:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"The promo code {payload.voucher_code} is no longer valid for "
+                    "this order. Remove it and check the total before paying."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The order totals didn't match the selected items.",
         )
     return computed_total
+
+
+def _applied_vouchers(db: Session, promo_result) -> list[tuple[object, object]]:
+    """(voucher, applied promotion) for every real voucher the engine applied."""
+    from app.models import Voucher
+
+    found = []
+    seen = set()
+    for promo in getattr(promo_result, "applied_promotions", None) or []:
+        raw = str(getattr(promo, "voucher_id", "") or "").strip()
+        if not raw or raw in seen:
+            continue
+        try:
+            voucher = db.get(Voucher, uuid.UUID(raw))
+        except ValueError:
+            voucher = None
+        if voucher is not None:
+            seen.add(raw)
+            found.append((voucher, promo))
+    return found
 
 
 def prepare_order_for_checkout(
@@ -464,6 +458,7 @@ def prepare_order_for_checkout(
     computed_subtotal = 0.0
     promo_result = None
     _validate_checkout_items(db, payload.items)
+    _refuse_own_products(db, user, payload.items)
     product_snapshot_map = _load_product_snapshot_map(db, payload)
     try:
         server_subtotal, resolved_prices = compute_server_subtotal(
@@ -480,7 +475,7 @@ def prepare_order_for_checkout(
         if pricing and abs(pricing.sale_price - item.unit_price) > 0.01:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Some item prices changed. Refresh your cart and try again.",
+                detail=_why_the_price_differs(db, user, item, pricing),
             )
 
     # Delivery is priced before the promotion engine runs, not after. The
@@ -495,6 +490,19 @@ def prepare_order_for_checkout(
         city=payload.address_city,
         config=delivery_config,
     )
+    requested_option = next(
+        (option for option in delivery_options if option.id == payload.delivery_method), None
+    )
+    if requested_option is not None and not requested_option.available:
+        # Say why, rather than quietly pricing another method and then
+        # reporting that "the delivery fee changed" (BIZ-025).
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{requested_option.title} isn't available: "
+                f"{requested_option.unavailable_reason or 'choose another delivery option'}."
+            ),
+        )
     delivery_method = resolve_active_delivery_method(
         delivery_options, payload.delivery_method or "economy"
     )
@@ -540,9 +548,14 @@ def prepare_order_for_checkout(
     computed_discount = round(promo_result.discount_amount, 2)
     primary_voucher = promo_result.primary_voucher
 
-    if primary_voucher is not None:
+    # Every applied voucher holds a use while the order is open, not only the
+    # primary: a stacked secondary used to be unlimited (BIZ-024, D11).
+    applied_vouchers = _applied_vouchers(db, promo_result)
+    if applied_vouchers:
         from app.services.promotion_service import reserve_voucher_usage
-        reserve_voucher_usage(db, user.id, primary_voucher)
+
+        for voucher, _promo in applied_vouchers:
+            reserve_voucher_usage(db, user.id, voucher)
 
     order = Order(
         order_number=_generate_order_number(db),
@@ -637,16 +650,32 @@ def prepare_order_for_checkout(
     db.add(order)
     db.flush()
 
+    # Split every discount over the lines once, in exact pesewas (D11).
+    # Settlement, refunds and reversals read these shares from now on.
+    from app.models import OrderAppliedVoucher
+    from app.services.discount_allocation import allocate_order_discounts
+
+    allocate_order_discounts(db, order)
+    for voucher, promo in applied_vouchers:
+        db.add(
+            OrderAppliedVoucher(
+                order_id=order.id,
+                voucher_id=voucher.id,
+                user_id=user.id,
+                voucher_code=(voucher.code or "")[:40],
+                discount_amount=round(float(promo.discount_amount or 0), 2),
+                funding=promo.funding or "vendor",
+            )
+        )
+    db.flush()
+
     # One package per vendor, priced by that vendor's own delivery terms. The
-    # discount split comes from vendor_allocation_map -- the same apportionment
-    # settlement will pay against later -- so the figure a package records and
-    # the figure a vendor is eventually paid can never disagree.
+    # discount split comes from vendor_allocation_map, which now reads the
+    # stored line shares, so the figure a package records and the figure a
+    # vendor is eventually paid can never disagree.
     from app.services.finance_math import vendor_allocation_map
 
-    voucher_store_id = None
-    if primary_voucher is not None and getattr(primary_voucher, "scope", None) == "store":
-        voucher_store_id = primary_voucher.store_id
-    allocations = vendor_allocation_map(order, voucher_store_id=voucher_store_id)
+    allocations = vendor_allocation_map(order)
     build_packages_for_order(
         db,
         order,
@@ -657,6 +686,14 @@ def prepare_order_for_checkout(
         },
     )
     db.flush()
+
+    # Take the stock, flash units and per-shopper flash allowance now, inside
+    # the transaction that creates the order (D1, BIZ-001/004/009). If a line
+    # cannot be had this raises 409 naming it and the order is never created --
+    # rather than the shopper paying first and the check failing afterwards.
+    from app.services.order_reservation_service import reserve_order_inventory
+
+    reserve_order_inventory(db, order)
 
     # Consume any negotiated agreements this order used. Done after the order
     # exists so the agreement records which order spent it, and inside the same
@@ -758,6 +795,79 @@ def _maybe_send_order_payment_confirmation_sms(
         )
 
 
+def _redeem_order_vouchers(db: Session, user: User, order: Order) -> None:
+    """Record a redemption for every voucher on this paid order (D11, BIZ-024).
+
+    Each use was reserved at checkout (reserve_voucher_usage counts open
+    orders), and the shopper has now paid the discounted total. Refusing here,
+    after the money is taken, is what left captured payments against stuck
+    orders (BIZ-004). A voucher disabled or over its limit since checkout is
+    logged, not enforced. Before D11 only the primary voucher was redeemed,
+    so a stacked secondary's limits never moved.
+    """
+    from app.models import OrderAppliedVoucher, Voucher
+    from app.services.promotion_service import voucher_status as compute_voucher_status
+
+    applied = list(
+        db.scalars(select(OrderAppliedVoucher).where(OrderAppliedVoucher.order_id == order.id)).all()
+    )
+    wanted: list[tuple[uuid.UUID, str, float]] = [
+        (row.voucher_id, row.voucher_code, float(row.discount_amount or 0)) for row in applied
+    ]
+    if not wanted and order.voucher_id:
+        wanted = [(order.voucher_id, order.voucher_code or "", float(order.discount_amount or 0))]
+
+    for voucher_id, code, amount in sorted(wanted, key=lambda entry: str(entry[0])):
+        already = db.scalar(
+            select(VoucherRedemption.id).where(
+                VoucherRedemption.order_id == order.id,
+                VoucherRedemption.voucher_id == voucher_id,
+            )
+        )
+        if already:
+            continue
+        # Lock the voucher row to prevent concurrent over-redemption races.
+        locked_voucher = db.scalar(select(Voucher).where(Voucher.id == voucher_id).with_for_update())
+        if locked_voucher is not None:
+            overall_count = int(
+                db.scalar(
+                    select(func.count(VoucherRedemption.id)).where(
+                        VoucherRedemption.voucher_id == locked_voucher.id
+                    )
+                )
+                or 0
+            )
+            user_count = int(
+                db.scalar(
+                    select(func.count(VoucherRedemption.id)).where(
+                        VoucherRedemption.voucher_id == locked_voucher.id,
+                        VoucherRedemption.user_id == user.id,
+                    )
+                )
+                or 0
+            )
+            current_status = compute_voucher_status(
+                locked_voucher, now=datetime.now(UTC), overall_count=overall_count
+            )
+            over_user_limit = (
+                locked_voucher.per_user_limit is not None and user_count >= locked_voucher.per_user_limit
+            )
+            if current_status in {"expired", "limit_reached", "disabled", "pending_review"} or over_user_limit:
+                logger.warning(
+                    "Order %s paid with voucher %s now %s (user uses %s); honouring the paid price.",
+                    order.order_number, locked_voucher.code, current_status, user_count,
+                )
+        db.add(
+            VoucherRedemption(
+                voucher_id=voucher_id,
+                user_id=user.id,
+                order_id=order.id,
+                voucher_code=code or "",
+                discount_amount=amount,
+            )
+        )
+
+
 def activate_order_after_payment(
     db: Session,
     user: User,
@@ -783,73 +893,13 @@ def activate_order_after_payment(
         note="Payment confirmed — the seller has been notified",
     )
 
-    _decrement_order_inventory(db, order)
+    # Stock was reserved when the order was placed; payment only confirms it.
+    # Orders placed before reservations existed still take it here.
+    from app.services.order_reservation_service import take_inventory_for_legacy_paid_order
 
-    existing_redemption = db.scalar(
-        select(VoucherRedemption.id).where(VoucherRedemption.order_id == order.id)
-    )
-    if order.voucher_id and not existing_redemption:
-        from app.models import Voucher
-        from app.services.promotion_service import (
-            voucher_status as compute_voucher_status,
-        )
+    take_inventory_for_legacy_paid_order(db, order)
 
-        # Lock the voucher row to prevent concurrent over-redemption races.
-        locked_voucher = db.scalar(
-            select(Voucher).where(Voucher.id == order.voucher_id).with_for_update()
-        )
-        if locked_voucher is not None:
-            overall_count = int(
-                db.scalar(
-                    select(func.count(VoucherRedemption.id)).where(
-                        VoucherRedemption.voucher_id == locked_voucher.id
-                    )
-                )
-                or 0
-            )
-            user_count = int(
-                db.scalar(
-                    select(func.count(VoucherRedemption.id)).where(
-                        VoucherRedemption.voucher_id == locked_voucher.id,
-                        VoucherRedemption.user_id == user.id,
-                    )
-                )
-                or 0
-            )
-            now = datetime.now(UTC)
-            current_status = compute_voucher_status(
-                locked_voucher,
-                now=now,
-                overall_count=overall_count,
-            )
-            if current_status in {
-                "expired",
-                "limit_reached",
-                "disabled",
-                "pending_review",
-            }:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This voucher is no longer available for redemption.",
-                )
-            if (
-                locked_voucher.per_user_limit is not None
-                and user_count >= locked_voucher.per_user_limit
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This voucher has already been used.",
-                )
-
-        db.add(
-            VoucherRedemption(
-                voucher_id=order.voucher_id,
-                user_id=user.id,
-                order_id=order.id,
-                voucher_code=order.voucher_code or "",
-                discount_amount=order.discount_amount,
-            )
-        )
+    _redeem_order_vouchers(db, user, order)
 
     if order.source == "cart":
         cart_items = list(
@@ -884,6 +934,44 @@ def activate_order_after_payment(
         wallet_balance_after=wallet_balance_after,
     )
     return event
+
+
+def _why_the_price_differs(db: Session, user: User, item, pricing) -> str:
+    """Say why a cart price is refused when the cause is a negotiated price (A5-R2).
+
+    A shopper paying an agreed price they can't use was told "prices changed,
+    refresh your cart", and refreshing changed nothing for them. When an
+    agreement at exactly this cart price exists, it names what is wrong with
+    it. The generic sentence stays for a real list-price change.
+    """
+    from app.models.catalog import Product
+    from app.models.negotiation import AgreementStatus, NegotiationAgreement
+
+    generic = "Some item prices changed. Refresh your cart and try again."
+    try:
+        rows = list(db.scalars(
+            select(NegotiationAgreement)
+            .where(NegotiationAgreement.product_id == item.product_id)
+            .order_by(NegotiationAgreement.created_at.desc())
+            .limit(20)
+        ).all())
+    except Exception:
+        return generic
+    matching = [r for r in rows if abs(float(r.agreed_unit_price or 0) - float(item.unit_price)) <= 0.01]
+    if not matching:
+        return generic
+    product = db.get(Product, item.product_id)
+    title = (product.title if product else None) or "this item"
+    mine = [r for r in matching if r.customer_user_id == user.id]
+    if not mine:
+        return (f"The agreed price for {title} isn't available to this account. "
+                "Remove it from your cart and add it again at the current price.")
+    latest = mine[0]
+    if latest.status == AgreementStatus.USED.value:
+        return f"The agreed price for {title} has already been used on another order."
+    if latest.status in (AgreementStatus.EXPIRED.value, AgreementStatus.ACCEPTED.value):
+        return f"The agreed price for {title} has expired. Remove it from your cart and add it again."
+    return f"The agreed price for {title} is no longer available."
 
 
 def create_order(db: Session, user: User, payload: OrderCreate) -> Order:
@@ -1057,7 +1145,19 @@ def create_return_request(
 
     refund_amount = None
     if payload.request_type == "refund":
-        refund_amount = round(order_item.unit_price * payload.quantity, 2)
+        # What was paid for these units, not their sticker price: a voucher
+        # order refunded at unit price paid out more than the shopper spent,
+        # straight into a spendable wallet (BIZ-005).
+        from app.services.finance_math import line_paid_amount, voucher_store_id_for
+        from app.services.return_request_service import units_refunded_before
+
+        refund_amount = line_paid_amount(
+            order,
+            order_item,
+            payload.quantity,
+            voucher_store_id=voucher_store_id_for(db, order),
+            units_before=units_refunded_before(db, order_item.id),
+        )
 
     return_request = ReturnRequest(
         order_id=order.id,
@@ -1213,7 +1313,7 @@ def _notify_vendor_of_return_request(
     amount = return_request.refund_amount or (order_item.unit_price * return_request.quantity)
     title = "Refund requested" if is_refund else "Return requested"
     body = (
-        f"#{order.order_number} · {order_item.title} · GHS {float(amount):.2f}"
+        f"#{order.order_number} · {order_item.title} · {cedis(float(amount))}"
         if is_refund
         else f"#{order.order_number} · {order_item.title}"
     )

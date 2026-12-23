@@ -81,6 +81,7 @@ from app.services.media_service import (
     save_image_uploads,
     save_private_document_upload,
 )
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
     order_is_fulfilment_eligible,
@@ -397,6 +398,9 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         market_slug=store.market_slug,
         location=store.address,
         phone=store.phone,
+        email=store.email,
+        contact_public=bool(store.contact_public),
+        contact_confirmed_at=store.contact_confirmed_at,
         latitude=store.latitude,
         longitude=store.longitude,
         instagram_url=store.instagram_url,
@@ -1190,6 +1194,25 @@ def list_vendor_products(
     ]
 
 
+def _require_product_offering(store) -> None:
+    """Only a shop approved to sell products may list one (BIZ-015, decision D5).
+
+    A provider approved after a *services* review could create products, which
+    made them an unreviewed product seller. `offerings` is what the approval
+    granted; a store from before offerings existed (NULL) sold products, so it
+    still may -- matching how the store read treats it.
+    """
+    offerings = store.offerings if store.offerings is not None else ["products"]
+    if "products" not in offerings:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Your shop is approved for services only. Contact ODOS support to be "
+                "reviewed for selling products."
+            ),
+        )
+
+
 async def create_vendor_product(
     db: Session,
     user: User,
@@ -1203,6 +1226,7 @@ async def create_vendor_product(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This vendor account does not have a managed store yet.",
         )
+    _require_product_offering(store)
 
     image_urls = await save_image_uploads(images, folder="products")
     primary_image_url = image_urls[0] if image_urls else payload.image_url
@@ -1559,31 +1583,62 @@ def update_vendor_product_status(
             detail="Suspended products can't be updated from the app.",
         )
 
-    if normalized_status == "hidden":
-        if product.status not in {"active", "hidden", "out_of_stock"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only live or out-of-stock products can be hidden.",
-            )
-        product.status = "hidden"
-        product.is_active = False
-    else:
-        if product.status not in VENDOR_RELISTABLE_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only hidden or out-of-stock products can be republished.",
-            )
-        if product.stock <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Increase stock before republishing this product.",
-            )
-        product.status = "active"
-        product.is_active = True
+    _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     db.refresh(product)
     return _publish_vendor_product_change(db, user, product)
+
+
+def _apply_vendor_self_service_status(product: Product, normalized_status: str) -> None:
+    """The one rule for a vendor hiding or re-showing their own product.
+
+    Used by the single and the bulk endpoint alike. The bulk path used to
+    have its own copy that only checked stock, so `PATCH /vendor/products/bulk
+    {"status": "active"}` turned a `pending` product -- never reviewed, or
+    sent back for review by a content edit -- live (BIZ-014). A vendor may
+    only re-show what they themselves hid or what sold out; approval is the
+    admin's.
+    """
+    if product.status == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is suspended and can't be changed from the app.",
+        )
+    if normalized_status == "hidden":
+        if product.status not in {"active", "hidden", "out_of_stock"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Only live or out-of-stock products can be hidden ({product.title} is awaiting review).",
+            )
+        if product.status != "hidden":
+            product.hidden_by = "vendor"
+        product.status = "hidden"
+        product.is_active = False
+        return
+    if product.status == "hidden" and getattr(product, "hidden_by", None) == "admin":
+        # Hidden by ODOS moderation, not by the vendor: re-showing it would
+        # undo the moderator's decision. It comes back through review.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} was hidden by ODOS. Edit it and it goes back for review.",
+        )
+    if product.status == "active":
+        product.is_active = True
+        return
+    if product.status not in VENDOR_RELISTABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is awaiting review and can't be published until it is approved.",
+        )
+    if int(product.stock or 0) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Increase stock before republishing {product.title}.",
+        )
+    product.status = "active"
+    product.is_active = True
+    product.hidden_by = None
 
 
 def patch_vendor_product_stock(
@@ -1707,17 +1762,9 @@ def bulk_update_vendor_products(
                 note="Bulk stock update",
                 actor=user,
             )
-        if normalized_status == "hidden":
-            product.status = "hidden"
-            product.is_active = False
-        elif normalized_status == "active":
-            if int(product.stock or 0) <= 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Increase stock before republishing {product.title}.",
-                )
-            product.status = "active"
-            product.is_active = True
+        if normalized_status:
+            # Same rule as the single-product route (BIZ-014).
+            _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     for product in products:
@@ -2101,6 +2148,15 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
     """
     require_vendor_access(user)
 
+    # Off until the courier product can finish a run (D16, BIZ-039): there is
+    # no courier onboarding, no pickup or delivery verification and no courier
+    # pay, and the vendor is still credited the delivery fee.
+    if not settings.courier_dispatch_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="ODOS couriers aren't available yet. Please deliver this order with your own rider.",
+        )
+
     order = db.scalar(
         select(Order)
         .options(selectinload(Order.items), selectinload(Order.packages))
@@ -2327,6 +2383,16 @@ def update_vendor_order_status(
             event_metadata={"package_id": str(package.id)},
         )
     elif next_status == "out_for_delivery":
+        # Not while an ODOS rider holds this order: two people would be
+        # carrying one parcel, and the rider stays blocked (BIZ-036, D16).
+        from app.services.delivery_dispatch_service import active_delivery_for_order
+
+        odos_run = active_delivery_for_order(db, order.id)
+        if odos_run is not None and odos_run.courier_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
+            )
         # Delivery sub-state (delivery_status, dispatched_at, auto-release
         # scheduling, SMS, the DISPATCHED/REDISPATCHED audit event) is fully
         # owned by delivery_lifecycle_service — this only owns the vendor's
@@ -2366,7 +2432,9 @@ def update_vendor_order_status(
     status_event = create_notification_event(
         db,
         order.user,
-        kind="vendor_order_update",
+        # Addressed to the shopper, so a shopper kind: "vendor_order_update"
+        # was filed as shop business and hidden from their own feed (INT-001).
+        kind=ORDER_STATUS_UPDATE_KIND,
         title=push_title,
         body=push_body,
         icon="bag-handle-outline",
@@ -2604,6 +2672,8 @@ async def update_vendor_store(
     vacation_message: str | None = None,
     business_hours: dict | None = None,
     business_hours_provided: bool = False,
+    contact_public: bool | None = None,
+    email: str | None = None,
 ) -> VendorStoreRead:
     require_vendor_access(user)
     store = get_vendor_store(db, user)
@@ -2623,6 +2693,13 @@ async def update_vendor_store(
     store.market_slug = market.slug if market else None
     store.address = location.strip() if location else None
     store.phone = phone.strip() if phone else None
+    if contact_public is not None:
+        store.contact_public = contact_public
+    if email is not None:
+        store.email = email.strip() or None
+    # Saved by the vendor through settings, where the stored values are shown:
+    # from now on they are the vendor's own and may be published (D19).
+    store.contact_confirmed_at = datetime.now(UTC)
     store.latitude = latitude
     store.longitude = longitude
     store.instagram_url = instagram_url.strip() if instagram_url else None
@@ -2673,15 +2750,23 @@ def list_vendor_applications(
     )
     applications, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     return AdminPageRead(
-        items=[
-            VendorApplicationListItem(
-                **VendorApplicationRead.model_validate(application).model_dump(),
-                full_name=application.user.full_name,
-                email=application.user.email,
-            )
-            for application in applications
-        ],
+        items=[admin_application_item(application) for application in applications],
         has_more=has_more,
+    )
+
+
+def admin_application_item(application: VendorApplication) -> VendorApplicationListItem:
+    """The admin's view of one application, applicant name and email included.
+
+    Approve and reject return this too. They used to return the bare
+    application, and the admin app replaced its cached record with it, so the
+    page header fell back to "Unknown applicant / No email on file" straight
+    after a decision (UX-008).
+    """
+    return VendorApplicationListItem(
+        **VendorApplicationRead.model_validate(application).model_dump(),
+        full_name=application.user.full_name,
+        email=application.user.email,
     )
 
 
@@ -2847,6 +2932,27 @@ def _apply_provider_profile(store: Store, application: VendorApplication) -> Non
         store.provider_location_modes = application.service_location_modes
     if application.portfolio_image_urls:
         store.provider_portfolio_urls = application.portfolio_image_urls
+    # The trades and the fact that they applied (UX-019). Without these the
+    # approved provider was "pending with nothing behind it": not in the
+    # provider review queue, and /seller/services asked for the whole
+    # application again with the trade they had already picked unselected.
+    if application.service_category_ids and not store.provider_category_ids:
+        from sqlalchemy.orm import object_session
+
+        from app.models.service import ServiceCategory
+
+        session = object_session(application)
+        if session is not None:
+            wanted = list(application.service_category_ids)
+            ids = session.scalars(
+                select(ServiceCategory.id).where(
+                    or_(ServiceCategory.slug.in_(wanted), ServiceCategory.id.in_(wanted))
+                )
+            ).all()
+            if ids:
+                store.provider_category_ids = sorted(set(ids))
+    if store.provider_applied_at is None and store.provider_reviewed_at is None:
+        store.provider_applied_at = application.submitted_at or datetime.now(UTC)
 
 
 def approve_vendor_application(
@@ -2871,9 +2977,15 @@ def approve_vendor_application(
     # A shop going live in a dormant category would sit somewhere no shopper can
     # browse to. Done at approval rather than at submission so a pending or
     # rejected application never lights up an empty aisle.
-    activated_category = activate_business_category(db, application.business_category)
-    if activated_category is not None:
-        application.business_category = activated_category.title
+    #
+    # Only for a business that sells products. A services-only application's
+    # business_category is its first service trade ("Plumbers"), which lives
+    # in service categories; activating it here created an empty
+    # "Plumbers" aisle in the shopping catalogue (UX-001).
+    if "products" in _approved_offerings(application):
+        activated_category = activate_business_category(db, application.business_category)
+        if activated_category is not None:
+            application.business_category = activated_category.title
 
     # The certificate follows the application onto the shop, so a document
     # supplied at application time is the same one an admin reads later. Without
@@ -2904,10 +3016,13 @@ def approve_vendor_application(
             facebook_url=application.store_facebook_url,
             tiktok_url=application.store_tiktok_url,
             twitter_url=application.store_twitter_url,
-            whatsapp_url=application.store_whatsapp_url or application.whatsapp_number,
+            # Only the business links the applicant chose to publish. Their
+            # login email and personal phone/WhatsApp used to be copied here
+            # and went straight onto the public storefront (UX-023, D10). The
+            # vendor adds public contact details in store settings; chat is
+            # the default contact channel.
+            whatsapp_url=application.store_whatsapp_url,
             website_url=application.store_website_url,
-            phone=application.phone_number,
-            email=applicant.email,
             city=application.city,
             region=application.region,
             description=_store_description_from(application),
@@ -2956,10 +3071,10 @@ def approve_vendor_application(
         store.facebook_url = application.store_facebook_url
         store.tiktok_url = application.store_tiktok_url
         store.twitter_url = application.store_twitter_url
-        store.whatsapp_url = application.store_whatsapp_url or application.whatsapp_number
+        # Contact details the vendor set in store settings are theirs to keep;
+        # re-approval no longer overwrites them with login details (UX-023).
+        store.whatsapp_url = application.store_whatsapp_url or store.whatsapp_url
         store.website_url = application.store_website_url
-        store.phone = application.phone_number
-        store.email = applicant.email
         store.city = application.city
         store.region = application.region
         store.description = _store_description_from(application)

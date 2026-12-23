@@ -249,6 +249,59 @@ def invalidate_catalog_stores() -> None:
     cache_delete_matching("catalog:stores*")
 
 
-def invalidate_catalog_store(store_id: str) -> None:
+def invalidate_catalog_store(store_id: str, *slugs: str | None) -> None:
+    """Drop a store's cached reads, under its id and every slug it was read by.
+
+    GET /catalog/stores/{id_or_slug} caches under whichever key the caller
+    used, so a store read by slug kept serving its old details after an edit
+    (UX-029). Pass the current slug and, after a rename, the old one too.
+    """
     cache_delete(f"catalog:store:{store_id}")
+    for slug in {slug for slug in slugs if slug}:
+        cache_delete(f"catalog:store:{slug}")
     invalidate_catalog_stores()
+
+
+def _collect_changed_stores(session, _flush_context, _instances=None) -> None:
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.models import Store
+
+    pending = session.info.setdefault("changed_store_cache_keys", set())
+    for obj in list(session.dirty) + list(session.new) + list(session.deleted):
+        if not isinstance(obj, Store) or not obj.id:
+            continue
+        pending.add((obj.id, obj.slug))
+        old_slugs = sa_inspect(obj).attrs.slug.history.deleted or ()
+        for old in old_slugs:
+            pending.add((obj.id, old))
+
+
+def _invalidate_changed_stores(session) -> None:
+    pending = session.info.pop("changed_store_cache_keys", None)
+    if not pending:
+        return
+    try:
+        for store_id, slug in pending:
+            invalidate_catalog_store(store_id, slug)
+    except Exception:  # a cache miss is better than a failed commit
+        logger.exception("Could not clear store caches")
+
+
+def _forget_changed_stores(session) -> None:
+    session.info.pop("changed_store_cache_keys", None)
+
+
+def install_store_cache_invalidation() -> None:
+    """Every committed store change clears that store's caches (UX-029, D19).
+
+    Only the vendor settings path cleared them before. Admin status changes,
+    suspensions and lifecycle moves left the old store page cached.
+    """
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    if not event.contains(Session, "before_flush", _collect_changed_stores):
+        event.listen(Session, "before_flush", _collect_changed_stores)
+        event.listen(Session, "after_commit", _invalidate_changed_stores)
+        event.listen(Session, "after_rollback", _forget_changed_stores)

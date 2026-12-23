@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -173,6 +173,10 @@ class Order(Base):
         server_default="pending",
         index=True,
     )
+    #: What stock this order holds: None (placed before reservations existed;
+    #: stock was taken only when it was paid), "reserved" (taken at checkout),
+    #: "released" (given back). See app/services/order_reservation_service.py.
+    inventory_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     payment_provider: Mapped[str] = mapped_column(
         String(30),
         nullable=False,
@@ -331,6 +335,16 @@ class OrderItem(Base):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     unit_price: Mapped[float] = mapped_column(Float, nullable=False)
     line_total: Mapped[float] = mapped_column(Float, nullable=False)
+    #: This line's share of the order's discounts, fixed at order creation in
+    #: exact pesewas (D11). `vendor_discount_allocated` is the vendor-funded
+    #: part, which comes off the vendor's gross; the rest is ODOS's cost.
+    #: NULL on orders placed before allocations were stored.
+    discount_allocated: Mapped[float | None] = mapped_column(
+        Numeric(12, 2, asdecimal=False), nullable=True
+    )
+    vendor_discount_allocated: Mapped[float | None] = mapped_column(
+        Numeric(12, 2, asdecimal=False), nullable=True
+    )
     is_returnable: Mapped[bool] = mapped_column(
         Boolean,
         default=True,

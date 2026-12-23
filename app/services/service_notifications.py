@@ -13,13 +13,18 @@ out would be far worse.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
 from app.controllers.notification_controller import create_notification_event
 from app.models import User
 from app.models.service import Booking
+from app.services.money_text import cedis
 from app.services.push_service import build_push_data, send_expo_push_notification
+
+if TYPE_CHECKING:
+    from app.models.catalog import Store
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +82,65 @@ def _notify(
         )
     except Exception:
         logger.exception("Failed sending booking push for %s", booking.id)
+
+
+def _notify_about(
+    db: Session,
+    user: User | None,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    icon: str,
+    accent: str,
+    route_type: str,
+    route_target_id: str,
+    push_type: str,
+    extra: dict | None = None,
+    action_label: str | None = None,
+) -> None:
+    """`_notify` for things that are not a booking.
+
+    A provider application and a dispute both need telling about, and neither
+    routes to a booking screen. Same guarantee as `_notify`: a failed
+    notification can never roll back the thing it was announcing.
+    """
+
+    if user is None:
+        return
+
+    event = None
+    try:
+        event = create_notification_event(
+            db,
+            user,
+            kind=kind,
+            title=title,
+            body=body,
+            icon=icon,
+            accent=accent,
+            action_label=action_label,
+            route_type=route_type,
+            route_target_id=route_target_id,
+        )
+    except Exception:
+        logger.exception("Failed recording %s notification for %s", kind, route_target_id)
+
+    try:
+        send_expo_push_notification(
+            user=user,
+            title=title,
+            body=body,
+            data=build_push_data(
+                push_type=push_type,
+                route_type=route_type,
+                route_target_id=route_target_id,
+                notification_event=event,
+                extra=extra or {},
+            ),
+        )
+    except Exception:
+        logger.exception("Failed sending %s push for %s", kind, route_target_id)
 
 
 def _provider(db: Session, booking: Booking) -> User | None:
@@ -139,7 +203,7 @@ def notify_booking_confirmed(db: Session, booking: Booking) -> None:
         kind="booking_confirmed",
         title="Booking confirmed",
         body=(
-            f"{booking.booking_number} is confirmed. Odos is holding your "
+            f"{booking.booking_number} is confirmed. ODOS is holding your "
             "payment until you confirm the work is done."
         ),
         icon="shield-checkmark-outline",
@@ -206,4 +270,295 @@ def notify_booking_cancelled(db: Session, booking: Booking, *, by_role: str) -> 
         icon="close-circle-outline",
         accent="danger",
         booking=booking,
+    )
+
+
+# --------------------------------------------------------------------------
+# Provider applications
+# --------------------------------------------------------------------------
+
+def notify_provider_application_decided(
+    db: Session, store: Store, *, decision: str, reason: str | None
+) -> None:
+    """Tell a vendor what a reviewer decided about their application.
+
+    All three outcomes are worth a notification, including `request_changes`
+    -- especially that one. An application sitting at `changes_requested`
+    with nobody told is indistinguishable from one still in the queue, and
+    the vendor is the only person who can move it.
+    """
+
+    owner = db.get(User, store.vendor_user_id) if store.vendor_user_id else None
+    if owner is None:
+        return
+
+    if decision == "approve":
+        title = "You are approved to offer services"
+        body = "Your service listings can now be published for customers to book."
+        icon, accent, action = "checkmark-circle-outline", "success", "Add a service"
+    elif decision == "request_changes":
+        title = "One more thing on your services application"
+        body = (reason or "").strip() or "A reviewer has asked for more information."
+        icon, accent, action = "information-circle-outline", "info", "Update application"
+    else:
+        title = "Services application not approved"
+        body = (reason or "").strip() or "Your services application was not approved."
+        icon, accent, action = "close-circle-outline", "danger", "Review and reapply"
+
+    _notify_about(
+        db,
+        owner,
+        kind=f"provider_application_{decision}",
+        title=title,
+        body=body,
+        icon=icon,
+        accent=accent,
+        route_type="provider_application",
+        route_target_id=str(store.id),
+        push_type="provider_application",
+        extra={"storeId": str(store.id), "decision": decision},
+        action_label=action,
+    )
+
+
+# --------------------------------------------------------------------------
+# Disputes
+# --------------------------------------------------------------------------
+
+def notify_dispute_raised(db: Session, booking: Booking, *, reference: str) -> None:
+    """A customer has disputed completed work. The provider must answer.
+
+    Deliberately addressed to the provider and not only to support: the
+    quickest resolution to most disputes is the provider replying, and a
+    complaint they never hear about reaches an administrator with one side
+    of the story.
+    """
+
+    _notify_about(
+        db,
+        _provider(db, booking),
+        kind="booking_disputed",
+        title="A booking has been disputed",
+        body=(
+            f"{booking.booking_number} is disputed and your payment is on hold. "
+            "Reply with your account of the work."
+        ),
+        icon="alert-circle-outline",
+        accent="danger",
+        route_type="booking",
+        route_target_id=str(booking.id),
+        push_type="booking_dispute",
+        extra={
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+            "disputeReference": reference,
+        },
+        action_label="Respond",
+    )
+
+
+def notify_dispute_response(db: Session, booking: Booking, *, reference: str) -> None:
+    """The provider has answered. The customer should see it."""
+
+    _notify_about(
+        db,
+        _customer(db, booking),
+        kind="booking_dispute_response",
+        title="Your provider has responded",
+        body=f"There is a reply on your dispute for {booking.booking_number}.",
+        icon="chatbubble-ellipses-outline",
+        accent="info",
+        route_type="booking",
+        route_target_id=str(booking.id),
+        push_type="booking_dispute",
+        extra={
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+            "disputeReference": reference,
+        },
+        action_label="View dispute",
+    )
+
+
+def notify_dispute_resolved(
+    db: Session, booking: Booking, *, reference: str, resolution: str
+) -> None:
+    """Support has settled it. Both sides are told, and told the same thing."""
+
+    if resolution == "completed":
+        customer_body = (
+            f"Your dispute on {booking.booking_number} was settled in the provider's "
+            "favour and the payment has been released."
+        )
+        provider_body = (
+            f"The dispute on {booking.booking_number} was settled in your favour. "
+            "Your payment has been released."
+        )
+    else:
+        customer_body = (
+            f"Your dispute on {booking.booking_number} was upheld and your payment "
+            "is being returned."
+        )
+        provider_body = (
+            f"The dispute on {booking.booking_number} was upheld and the payment has "
+            "been returned to the customer."
+        )
+
+    for user, body in (
+        (_customer(db, booking), customer_body),
+        (_provider(db, booking), provider_body),
+    ):
+        _notify_about(
+            db,
+            user,
+            kind="booking_dispute_resolved",
+            title="Dispute resolved",
+            body=body,
+            icon="shield-checkmark-outline",
+            accent="info",
+            route_type="booking",
+            route_target_id=str(booking.id),
+            push_type="booking_dispute",
+            extra={
+                "bookingId": str(booking.id),
+                "bookingNumber": booking.booking_number,
+                "disputeReference": reference,
+                "resolution": resolution,
+            },
+            action_label="View booking",
+        )
+
+
+# --------------------------------------------------------------------------
+# Quotations
+# --------------------------------------------------------------------------
+#
+# A quotation is a conversation between two people who are each waiting on
+# the other. Nothing announced any step of it, so a provider learned of a
+# request only by opening their queue, and a customer whose quote had arrived
+# was never told (INT-004). Each step now tells the party who has to act.
+#
+# Route types: `quotation` opens the customer's quote thread, and
+# `provider_quotation` the provider's queue.
+
+
+def _never_raises(fn):
+    """A quotation notice must not fail the step it announces, lookups included."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            logger.exception("Failed sending %s", fn.__name__)
+            return None
+
+    return wrapper
+
+
+def _quotation_provider(db: Session, quotation) -> User | None:
+    from app.models.catalog import Store
+
+    store = db.get(Store, quotation.store_id) if quotation.store_id else None
+    owner_id = getattr(store, "vendor_user_id", None)
+    return db.get(User, owner_id) if owner_id else None
+
+
+def _quotation_customer(db: Session, quotation) -> User | None:
+    return db.get(User, quotation.customer_user_id) if quotation.customer_user_id else None
+
+
+def _quotation_title(db: Session, quotation) -> str:
+    from app.models.service import Service
+
+    service = db.get(Service, quotation.service_id) if quotation.service_id else None
+    return getattr(service, "title", None) or "your service"
+
+
+@_never_raises
+def notify_quotation_requested(db: Session, quotation) -> None:
+    """A customer wants a price. Only the provider can give one."""
+    _notify_about(
+        db,
+        _quotation_provider(db, quotation),
+        kind="quotation_requested",
+        title="New quote request",
+        body=f"A customer asked for a quote for {_quotation_title(db, quotation)} ({quotation.reference}).",
+        icon="document-text-outline",
+        accent="info",
+        route_type="provider_quotation",
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="Send a quote",
+    )
+
+
+@_never_raises
+def notify_quotation_offer(db: Session, quotation, *, from_role: str, amount: float) -> None:
+    """A price is on the table -- the first quote or a counter. The other side decides."""
+    if from_role == "provider":
+        recipient = _quotation_customer(db, quotation)
+        title = "You have a quote"
+        body = (
+            f"{cedis(float(amount))} for {_quotation_title(db, quotation)} ({quotation.reference}). "
+            "Accept it, or make a counter-offer."
+        )
+        route_type = "quotation"
+    else:
+        recipient = _quotation_provider(db, quotation)
+        title = "Counter-offer on a quote"
+        body = f"The customer offered {cedis(float(amount))} on {quotation.reference}."
+        route_type = "provider_quotation"
+    _notify_about(
+        db,
+        recipient,
+        kind="quotation_offer",
+        title=title,
+        body=body,
+        icon="pricetag-outline",
+        accent="info",
+        route_type=route_type,
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="Review quote",
+    )
+
+
+@_never_raises
+def notify_quotation_accepted(db: Session, quotation, *, by_role: str, booking: Booking) -> None:
+    """A deal. The side that did not click accept needs to know it happened."""
+    if by_role == "customer":
+        recipient = _quotation_provider(db, quotation)
+        body = (
+            f"The customer accepted your quote {quotation.reference}. "
+            f"Booking {booking.booking_number} is awaiting their payment."
+        )
+        route_type = "provider_quotation"
+    else:
+        recipient = _quotation_customer(db, quotation)
+        body = (
+            f"Your offer on {quotation.reference} was accepted. "
+            f"Pay for booking {booking.booking_number} to confirm it."
+        )
+        route_type = "quotation"
+    _notify_about(
+        db,
+        recipient,
+        kind="quotation_accepted",
+        title="Quote accepted",
+        body=body,
+        icon="checkmark-circle-outline",
+        accent="success",
+        route_type=route_type,
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={
+            "quotationId": str(quotation.id),
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+        },
+        action_label="View booking",
     )

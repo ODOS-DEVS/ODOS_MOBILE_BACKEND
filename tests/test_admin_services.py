@@ -120,13 +120,17 @@ class TestOverview:
 
 
 class TestRouteGuards:
-    """Which permission band each route actually requires.
+    """Which permission each route actually requires.
 
     Read out of the dependency's closure rather than matched against the
     annotation string: `require_admin_feature("finance")` and
     `require_admin_feature("catalog")` produce functions with identical
     qualnames, so a string match cannot tell a finance route from a
     catalogue one and would pass whatever band were used.
+
+    Reads guard module-level (`require_admin_feature`); writes guard on the
+    specific action (`require_permission`), so holding *any* permission in a
+    module no longer lets an administrator change things in it (SEC-001).
     """
 
     def _admin_routes(self):
@@ -146,26 +150,66 @@ class TestRouteGuards:
                         found.add(cell.cell_contents)
         return found
 
-    def test_every_admin_route_is_feature_guarded(self):
-        unguarded = [r.path for r in self._admin_routes() if not self._features(r)]
+    @staticmethod
+    def _permissions(route) -> set[str]:
+        found: set[str] = set()
+        for dep in route.dependant.dependencies:
+            fn = dep.call
+            if getattr(fn, "__qualname__", "").startswith("require_permission"):
+                for cell in (fn.__closure__ or ()):
+                    if isinstance(cell.cell_contents, tuple):
+                        found.update(cell.cell_contents)
+        return found
+
+    def _route(self, path_part: str, method: str):
+        matches = [
+            r for r in self._admin_routes()
+            if path_part in r.path and method in r.methods
+        ]
+        assert matches, f"no {method} route containing {path_part!r}"
+        return matches
+
+    def test_every_admin_route_is_guarded(self):
+        unguarded = [
+            r.path for r in self._admin_routes()
+            if not self._features(r) and not self._permissions(r)
+        ]
         assert not unguarded, f"unguarded admin routes: {unguarded}"
 
-    def test_money_routes_sit_behind_the_finance_band(self):
-        """A support or catalogue admin must not be able to release funds."""
-        money_routes = [
-            r for r in self._admin_routes()
-            if "resolve-dispute" in r.path or r.path.endswith("/bookings")
+    def test_every_write_needs_a_specific_permission(self):
+        """A module guard alone lets `services.view` delete categories."""
+        loose = [
+            (r.path, sorted(r.methods)) for r in self._admin_routes()
+            if r.methods - {"GET", "HEAD"} and not self._permissions(r)
         ]
-        assert money_routes, "expected money routes to exist"
-        for route in money_routes:
-            assert self._features(route) == {"finance"}, (
-                route.path, self._features(route)
-            )
+        assert not loose, f"writes guarded only by a module band: {loose}"
 
-    def test_provider_verification_sits_behind_the_vendors_band(self):
+    def test_settling_a_dispute_needs_the_dispute_or_refund_approval_permission(self):
+        """It releases held money. Not support, not catalogue, and not the
+        Treasury Officer (`finance.view_dashboard` only), who sends money and
+        must not also decide it is owed."""
+        for route in self._route("resolve-dispute", "POST"):
+            assert self._permissions(route) == {
+                "services.resolve_disputes", "finance.approve_refunds"
+            }, route.path
+
+    def test_the_dispute_desk_is_not_general_admin_reading(self):
         for route in self._admin_routes():
-            if "/providers/" in route.path:
-                assert self._features(route) == {"vendors"}, route.path
+            if route.path.endswith("/bookings") or "/disputes" in route.path:
+                perms = self._permissions(route)
+                assert perms, route.path
+                assert "services.view" not in perms, route.path
+
+    def test_provider_decisions_need_an_approval_permission(self):
+        for route in self._admin_routes():
+            if "/providers/" in route.path and "POST" in route.methods:
+                assert self._permissions(route) == {
+                    "services.approve_providers", "vendors.approve"
+                }, route.path
+
+    def test_reading_provider_applications_sits_behind_the_vendors_band(self):
+        for route in self._route("/providers/applications", "GET"):
+            assert self._features(route) == {"vendors"}, route.path
 
     def test_category_management_sits_behind_the_catalog_band(self):
         """Product categories are catalog work; service categories are not.
@@ -190,7 +234,10 @@ class TestRouteGuards:
         ]
         assert checked, "no service-category routes found -- has the prefix moved?"
         for route in checked:
-            assert self._features(route) == {"services"}, route.path
+            if route.methods - {"GET", "HEAD"}:
+                assert self._permissions(route) == {"services.manage_categories"}, route.path
+            else:
+                assert self._features(route) == {"services"}, route.path
 
     def test_the_dispute_route_is_registered(self):
         paths = {r.path for r in app.routes}

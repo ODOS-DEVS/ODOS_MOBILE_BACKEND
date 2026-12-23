@@ -23,6 +23,7 @@ from app.services.discovery_rotation_service import (
     rotation_bucket,
     rotation_seed,
 )
+from app.services.finance_math import round_money
 from app.services.inventory_service import (
     PLATFORM_STORE_SLUG,
     customer_visible_product_filters,
@@ -353,14 +354,39 @@ def list_stores(
 #: to an empty shelf, and a shopper who taps through to nothing does not conclude
 #: the shop is new -- they conclude ODOS is.
 def _sellable_product_counts(db: Session, store_ids: list[str]) -> dict[str, int]:
+    """Things a shopper can buy *or book* from each store.
+
+    Counted products only, so a services-only provider had "nothing to sell"
+    and was dropped from /catalog/stores -- the storefront a service listing
+    links to never appeared in discovery (INT-002). Live service listings, by
+    the same rule the public services catalogue uses, count too.
+    """
     if not store_ids:
         return {}
+    from app.models.service import Service
+
+    counts: dict[str, int] = {}
     rows = db.execute(
         select(Product.store_id, func.count(Product.id))
         .where(Product.store_id.in_(store_ids), customer_visible_product_filters())
         .group_by(Product.store_id)
     ).all()
-    return {store_id: int(count) for store_id, count in rows}
+    for store_id, count in rows:
+        counts[store_id] = counts.get(store_id, 0) + int(count)
+    service_rows = db.execute(
+        select(Service.store_id, func.count(Service.id))
+        .join(Store, Store.id == Service.store_id)
+        .where(
+            Service.store_id.in_(store_ids),
+            Service.status == "active",
+            Store.is_active.is_(True),
+            Store.offerings.any("services"),
+        )
+        .group_by(Service.store_id)
+    ).all()
+    for store_id, count in service_rows:
+        counts[store_id] = counts.get(store_id, 0) + int(count)
+    return counts
 
 
 def _store_discovery_score(store: Store, product_count: int) -> float:
@@ -424,9 +450,17 @@ def rotate_stores_for_discovery(
 
 
 def get_store(db: Session, store_id: str) -> Store | None:
+    """One shop or provider, by id or by slug.
+
+    Slug as well as id, matching `get_public_service`. The website resolves a
+    storefront URL by fetching the whole store list and finding the slug in
+    it -- a list that drops stores with nothing to sell, so a services-only
+    provider was not in it and their profile page had nothing to render. The
+    page a service listing links to is exactly the page that was missing.
+    """
     store = db.scalar(
         select(Store).where(
-            Store.id == store_id,
+            or_(Store.id == store_id, Store.slug == store_id),
             Store.is_active.is_(True),
             Store.status == "active",
             Store.is_on_vacation.is_(False),
@@ -583,9 +617,14 @@ def serialize_catalog_products(db: Session, products: list[Product]) -> list[Pro
             now=now,
         )
         payload = ProductRead.model_validate(product).model_dump()
-        payload["price"] = int(round(pricing.sale_price))
+        # Exactly as stored, to the pesewa (D20). Rounding to whole cedis
+        # listed a 150.50 product at 150, and checkout, which prices from the
+        # database, then refused it as "price changed": a pesewa product
+        # could never be bought (UX-027). PriceOut still serialises whole
+        # amounts as integers.
+        payload["price"] = round_money(pricing.sale_price)
         payload["old_price"] = (
-            int(round(pricing.compare_at_price))
+            round_money(pricing.compare_at_price)
             if pricing.compare_at_price is not None
             else None
         )
@@ -749,7 +788,7 @@ def list_flash_sale_event_products(db: Session, slug: str) -> list[ProductRead]:
     return serialize_catalog_products(db, ordered)
 
 
-async def search_products(
+def search_products(
     db: Session,
     query: str,
     user_id: str | None = None,
@@ -767,26 +806,30 @@ async def search_products(
         }
 
     # Use enhanced search service
-    search_results = await search_enhanced(db, query, limit=limit, user_id=user_id)
+    search_results = search_enhanced(db, query, limit=limit, user_id=user_id)
 
-    # Convert to response format with full product details
-    result_list = []
-    for search_result in search_results:
-        product = db.scalar(
+    # One load and one serialisation pass for the whole page of results
+    # (INT-009): this used to re-read and serialise each product on its own.
+    products = {
+        product.id: product
+        for product in db.scalars(
             select(Product).where(
-                Product.id == search_result.product_id,
+                Product.id.in_([r.product_id for r in search_results]),
                 Product.status == "active",
                 Product.stock > 0,
             )
         )
-
-        if product:
-            serialized = serialize_catalog_product(db, product)
-            result_list.append({
-                "product": serialized,
-                "relevance_score": search_result.relevance_score,
-                "reason": search_result.reason,
-            })
+    } if search_results else {}
+    kept = [r for r in search_results if r.product_id in products]
+    serialized = serialize_catalog_products(db, [products[r.product_id] for r in kept])
+    result_list = [
+        {
+            "product": product,
+            "relevance_score": search_result.relevance_score,
+            "reason": search_result.reason,
+        }
+        for search_result, product in zip(kept, serialized, strict=True)
+    ]
 
     return {
         "query": query,

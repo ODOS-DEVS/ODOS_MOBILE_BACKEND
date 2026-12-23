@@ -179,6 +179,13 @@ class PlatformLedgerEntry(Base):
         nullable=True,
         index=True,
     )
+    #: The order refund an entry reverses (D26, BIZ-045); unique per (refund, kind).
+    order_refund_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("order_refunds.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     vendor_withdrawal_request_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("vendor_withdrawal_requests.id", ondelete="SET NULL"),

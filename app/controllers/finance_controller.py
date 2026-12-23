@@ -112,6 +112,7 @@ def _create_ledger_entry(
     payment_transaction_id: uuid.UUID | None = None,
     return_request_id: uuid.UUID | None = None,
     vendor_withdrawal_request_id: uuid.UUID | None = None,
+    order_refund_id: uuid.UUID | None = None,
     metadata: dict | None = None,
 ) -> PlatformLedgerEntry:
     entry = PlatformLedgerEntry(
@@ -128,6 +129,7 @@ def _create_ledger_entry(
         payment_transaction_id=payment_transaction_id,
         return_request_id=return_request_id,
         vendor_withdrawal_request_id=vendor_withdrawal_request_id,
+        order_refund_id=order_refund_id,
         metadata_json=metadata,
     )
     db.add(entry)
@@ -231,6 +233,38 @@ def record_payment_collection(
             metadata={
                 "payment_reference": payment_transaction.reference,
                 "vendor_count": len(allocations),
+            },
+        )
+
+    # Delivery fees are paid on to the vendors who carry their own packages
+    # (wallet settlement adds them after commission), so they are vendor
+    # liability too. Never booked before: the ledger's liability fell short of
+    # what vendor wallets were credited by exactly the delivery fees, and the
+    # fees sat in the platform's own balance (BIZ-028, D11).
+    delivery_liability = round_money(
+        sum(
+            float(package.delivery_fee or 0)
+            for package in (getattr(order, "packages", None) or [])
+            if package.vendor_user_id
+        )
+    )
+    if delivery_liability > 0:
+        account.vendor_liability_balance = round_money(
+            account.vendor_liability_balance + delivery_liability
+        )
+        _create_ledger_entry(
+            db,
+            account,
+            kind="vendor_delivery_fee_reserved",
+            direction="credit",
+            title=f"Vendor delivery fees reserved for order #{order.order_number}",
+            description="Delivery fees owed to the vendors who deliver their own packages.",
+            amount=delivery_liability,
+            order_id=order.id,
+            payment_transaction_id=payment_transaction.id,
+            metadata={
+                "payment_reference": payment_transaction.reference,
+                "order_number": order.order_number,
             },
         )
 
@@ -390,6 +424,138 @@ def record_booking_payment_collection(
     return account
 
 
+def book_refund_reversal(
+    db: Session,
+    account: PlatformTreasuryAccount,
+    *,
+    label: str,
+    reason: str,
+    refund_amount: float,
+    vendor_liability: float = 0.0,
+    delivery_fee: float = 0.0,
+    commission: float = 0.0,
+    refs: dict | None = None,
+    metadata: dict | None = None,
+) -> None:
+    """The treasury side of any refund, written one way (D26).
+
+    Order cancellations (wallet or manual transfer), returns and booking
+    refunds all come here, so a refund always books:
+    - cash out;
+    - release of the vendor liability for the refunded share;
+    - release of the delivery-fee reserve;
+    - release of the commission.
+    Order refunds to the wallet used to book nothing at all (BIZ-045).
+    `refs` carries the keys the entries hang off (order_id plus one of
+    order_refund_id, return_request_id or payment_transaction_id). Each of
+    those is unique per kind, so a replay can't book twice.
+    """
+    refs = dict(refs or {})
+    refund_amount = round_money(refund_amount)
+    vendor_liability = round_money(vendor_liability)
+    delivery_fee = round_money(delivery_fee)
+    commission = round_money(commission)
+
+    if refund_amount > 0:
+        account.current_balance = round_money(account.current_balance - refund_amount)
+        account.refunded_total = round_money(account.refunded_total + refund_amount)
+        _create_ledger_entry(
+            db, account, kind="refund_cash_out", direction="debit",
+            title=f"Refund paid for {label}", description=reason,
+            amount=refund_amount, metadata=metadata, **refs,
+        )
+    if vendor_liability > 0:
+        account.vendor_liability_balance = round_money(account.vendor_liability_balance - vendor_liability)
+        _create_ledger_entry(
+            db, account, kind="vendor_liability_reversed", direction="debit",
+            title=f"Vendor liability released for {label}",
+            description="The vendor's held share was returned with the refund.",
+            amount=vendor_liability, metadata=metadata, **refs,
+        )
+    if delivery_fee > 0:
+        account.vendor_liability_balance = round_money(account.vendor_liability_balance - delivery_fee)
+        _create_ledger_entry(
+            db, account, kind="vendor_delivery_fee_reversed", direction="debit",
+            title=f"Delivery fee reserve released for {label}",
+            description="The delivery fee held for the vendor was refunded.",
+            amount=delivery_fee, metadata=metadata, **refs,
+        )
+    if commission > 0:
+        account.commission_balance = round_money(account.commission_balance - commission)
+        _create_ledger_entry(
+            db, account, kind="platform_commission_reversed", direction="debit",
+            title=f"Commission reversed for {label}",
+            description="No commission on what was refunded.",
+            amount=commission, metadata=metadata, **refs,
+        )
+
+
+def record_order_refund_adjustments(db: Session, refund, *, backfill: bool = False) -> PlatformTreasuryAccount | None:
+    """Book the treasury reversal for a paid order refund (D26, BIZ-045).
+
+    Called when an OrderRefund is paid, to the wallet or by manual transfer.
+    The vendors in scope (the refund's vendor, or every vendor on the order)
+    are not going to be paid for what was refunded. So their reserved net,
+    their commission and, when the delivery fee was refunded, their
+    delivery-fee reserve are released.
+    Capped by what the order still has reserved after earlier reversals, so a
+    refund after a return can't release more than was ever held.
+    Idempotent per refund via the (order_refund_id, kind) unique index.
+    """
+    from app.models import Order
+    from app.services.finance_math import voucher_store_id_for
+
+    if refund is None or refund.status != "successful":
+        return None
+    if db.scalar(select(PlatformLedgerEntry.id).where(
+        PlatformLedgerEntry.order_refund_id == refund.id,
+        PlatformLedgerEntry.kind == "refund_cash_out",
+    )):
+        return None
+    order = db.get(Order, refund.order_id)
+    if order is None:
+        return None
+
+    account = get_or_create_platform_treasury_account(db, currency=refund.currency or "GHS")
+    allocations = vendor_allocation_map(order, voucher_store_id=voucher_store_id_for(db, order))
+    in_scope = (lambda vendor_id: vendor_id == refund.vendor_user_id) if refund.vendor_user_id else (lambda _v: True)
+    liability = sum(a["net_amount"] for v, a in allocations.items() if in_scope(v))
+    commission = sum(a["commission_amount"] for v, a in allocations.items() if in_scope(v))
+    delivery = 0.0
+    if float(refund.delivery_amount or 0) > 0:
+        delivery = min(
+            float(refund.delivery_amount or 0),
+            sum(float(p.delivery_fee or 0) for p in (order.packages or [])
+                if p.vendor_user_id and in_scope(p.vendor_user_id)),
+        )
+
+    # What the order still holds, after any earlier reversals.
+    def booked(*kinds):
+        return float(db.scalar(select(func.coalesce(func.sum(PlatformLedgerEntry.amount), 0)).where(
+            PlatformLedgerEntry.order_id == order.id, PlatformLedgerEntry.kind.in_(kinds))) or 0)
+
+    held_liability = booked("vendor_liability_reserved", "vendor_delivery_fee_reserved") - booked(
+        "vendor_liability_reversed", "vendor_delivery_fee_reversed")
+    held_commission = booked("platform_commission_earned") - booked("platform_commission_reversed")
+    liability = max(0.0, min(liability, held_liability))
+    delivery = max(0.0, min(delivery, held_liability - liability))
+    commission = max(0.0, min(commission, held_commission))
+
+    metadata = {"order_number": order.order_number, "refund_reference": refund.reference}
+    if backfill:
+        metadata["backfill"] = "BIZ-045"
+    book_refund_reversal(
+        db, account,
+        label=f"order #{order.order_number} ({refund.reference})",
+        reason="Order refund paid to the customer.",
+        refund_amount=float(refund.amount or 0),
+        vendor_liability=liability, delivery_fee=delivery, commission=commission,
+        refs={"order_id": order.id, "order_refund_id": refund.id},
+        metadata=metadata,
+    )
+    return account
+
+
 def record_refund_adjustments(
     db: Session,
     request: ReturnRequest,
@@ -412,67 +578,29 @@ def record_refund_adjustments(
         return None
 
     account = get_or_create_platform_treasury_account(db)
-    breakdown = return_reversal_breakdown(order, order_item, request.quantity)
+    # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
+    from app.services.finance_math import voucher_store_id_for
+    from app.services.return_request_service import units_refunded_before
+
+    breakdown = return_reversal_breakdown(
+        order,
+        order_item,
+        request.quantity,
+        voucher_store_id=voucher_store_id_for(db, order),
+        units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
+    )
     refund_amount = round_money(request.refund_amount or 0)
-
-    if refund_amount > 0:
-        account.current_balance = round_money(account.current_balance - refund_amount)
-        account.refunded_total = round_money(account.refunded_total + refund_amount)
-        _create_ledger_entry(
-            db,
-            account,
-            kind="refund_cash_out",
-            direction="debit",
-            title=f"Customer refund processed for order #{order.order_number}",
-            description=f"{order_item.title} refund issued to customer.",
-            amount=refund_amount,
-            order_id=order.id,
-            return_request_id=request.id,
-            metadata={
-                "product_id": order_item.product_id,
-                "quantity": request.quantity,
-            },
-        )
-
-    if breakdown["net_amount"] > 0:
-        account.vendor_liability_balance = round_money(
-            account.vendor_liability_balance - breakdown["net_amount"]
-        )
-        _create_ledger_entry(
-            db,
-            account,
-            kind="vendor_liability_reversed",
-            direction="debit",
-            title=f"Vendor liability reversed for order #{order.order_number}",
-            description=f"{order_item.title} vendor settlement reversed after refund.",
-            amount=breakdown["net_amount"],
-            order_id=order.id,
-            return_request_id=request.id,
-            metadata={
-                "product_id": order_item.product_id,
-                "quantity": request.quantity,
-            },
-        )
-
-    if breakdown["commission_amount"] > 0:
-        account.commission_balance = round_money(
-            account.commission_balance - breakdown["commission_amount"]
-        )
-        _create_ledger_entry(
-            db,
-            account,
-            kind="platform_commission_reversed",
-            direction="debit",
-            title=f"Platform commission reversed for order #{order.order_number}",
-            description=f"{order_item.title} commission reversed after refund.",
-            amount=breakdown["commission_amount"],
-            order_id=order.id,
-            return_request_id=request.id,
-            metadata={
-                "product_id": order_item.product_id,
-                "quantity": request.quantity,
-            },
-        )
+    # One writer for every refund's treasury side (D26).
+    book_refund_reversal(
+        db, account,
+        label=f"order #{order.order_number} ({order_item.title} return)",
+        reason=f"{order_item.title} refund issued to customer.",
+        refund_amount=refund_amount,
+        vendor_liability=breakdown["net_amount"],
+        commission=breakdown["commission_amount"],
+        refs={"order_id": order.id, "return_request_id": request.id},
+        metadata={"product_id": order_item.product_id, "quantity": request.quantity},
+    )
 
     total_refunded = round_money(
         sum(

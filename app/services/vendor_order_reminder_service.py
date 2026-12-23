@@ -11,6 +11,7 @@ from app.controllers.vendor_controller import VENDOR_ACTIVE_ORDER_STATUSES, list
 from app.core.database import SessionLocal
 from app.models import NotificationEvent, Order, User
 from app.models.user import UserRole, VendorStatus
+from app.services.money_text import cedis
 from app.services.push_service import (
     build_push_data,
     send_vendor_order_push,
@@ -108,7 +109,7 @@ def process_vendor_order_reminders() -> None:
                 minutes = due_tiers[-1]
                 preview = order_notification_image(order)
                 item_label = "item" if vendor_order.product_count == 1 else "items"
-                amount_label = f"GHS {vendor_order.total_amount:,.2f}"
+                amount_label = f"{cedis(vendor_order.total_amount)}"
                 urgency = "Still waiting" if minutes < 30 else "Urgent"
                 notification_body = (
                     f"{urgency}: Order #{order.order_number} has been waiting {minutes} minutes. "

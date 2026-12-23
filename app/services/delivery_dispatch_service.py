@@ -80,15 +80,23 @@ def create_delivery_for_order(
     released only once they hold it. Splitting them here is what lets the read
     path enforce that boundary instead of trusting a client to redact.
     """
-    existing = active_delivery_for_order(db, order.id)
-    if existing:
-        return existing
-
-    if order.status in {"cancelled", "refunded"}:
+    # The order's state first: returning the existing delivery before this
+    # check let a vendor re-offer a cancelled order to the pool (BIZ-035).
+    if order.status in {"cancelled", "refunded", "expired", "payment_failed"}:
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="This order can no longer be delivered.",
         )
+    if order.payment_status != "paid":
+        # An unpaid order's delivery survived its expiry (BIZ-039).
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="This order hasn't been paid for yet.",
+        )
+
+    existing = active_delivery_for_order(db, order.id)
+    if existing:
+        return existing
     if order.delivery_status == "delivered" or order.status == "delivered":
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -290,3 +298,23 @@ def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
         # that re-reads these rows in the same session must see the change.
         db.flush()
     return len(stale)
+
+
+def process_stale_offer_expiry() -> None:
+    """Scheduled entry point for expire_stale_offers (D16, BIZ-038).
+
+    It existed but was never scheduled: an offer unclaimed past its SLA hid
+    from the pool while its delivery stayed `offered`, and nothing re-offered
+    it.
+    """
+    from app.core.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        expire_stale_offers(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()

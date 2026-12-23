@@ -1,59 +1,174 @@
-# ODOS backend — full local stack, pointed at the same database as production.
+# ODOS backend — the local development stack.
 #
-#   docker compose up --build
+#   make up          (or: docker compose up --build)
 #
-# Brings up Redis, runs migrations once, then starts the API, a Celery worker, Celery beat and
-# nginx. The API is reachable on http://localhost:8080 (through nginx) and on
-# http://localhost:8000 (direct, for debugging without the proxy in the way).
+# Brings up Postgres, Redis, object storage and a mail catcher, runs migrations once, then
+# starts the API, a Celery worker, Celery beat and nginx.
 #
-# --- The database ---
+#   http://localhost:8080   the API through nginx — use this one
+#   http://localhost:8000   the API directly, bypassing nginx (tells "app broken" from
+#                           "proxy misconfigured" apart)
+#   http://localhost:8025   the mail catcher's inbox
+#   http://localhost:9000   object storage (S3 API — fetch an uploaded image by its URL)
 #
-# There is one database for every environment: Neon. DATABASE_URL is read from your shell or
-# from the .env file next to this one and passed through unchanged, so local, staging and
-# production all speak to a managed Postgres with backups, failover and patching. Nothing here
-# provisions a database, and no environment gets a different one by accident.
+# --- Everything here is LOCAL ---
 #
-# Point local development at a Neon *branch* rather than the production branch — a branch is a
-# copy-on-write fork, so it is instant, free of charge to create, and destroying it cannot
-# affect production data.
+# This stack talks to nothing outside your machine. That is deliberate and it is enforced
+# structurally rather than by discipline:
 #
-# If you do need a throwaway Postgres in the stack (offline work, say), it is available but
-# opt-in and never the default:
+#   * DATABASE_URL is HARDCODED to the postgres service below. It is not interpolated from
+#     the environment, so a DATABASE_URL in your shell or in .env — the repo's .env points at
+#     a cloud database — cannot reach it. Local development that silently writes to a hosted
+#     database is the failure this prevents, and it has happened on this project before (see
+#     "Edit variables one row at a time" in docs/DEPLOYMENT.md).
+#   * Payment gateways are left unconfigured and PAYMENTS_SIMULATED is on, so no checkout can
+#     reach a real gateway.
+#   * Uploads go to object storage on this machine, never to the Cloudinary account that
+#     production and staging share.
+#   * Email goes to the local catcher, so no address ever receives a real message.
 #
-#   docker compose --profile local-db up            # starts the `postgres` service too
-#   DATABASE_URL=postgresql+psycopg://odos_user:odos_local_password@postgres:5432/odos_mobile \
-#     docker compose --profile local-db up
+# If you genuinely need a remote database — restoring a sanitised dump, say — that is an
+# explicit act, not a default:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.remote-db.yml up
+#
+# --- What this does NOT mirror ---
+#
+# Production serves media from Cloudinary, not S3, and is fronted by Coolify's own proxy,
+# not by this nginx. Both differences are deliberate; see docs/LOCAL_DEVELOPMENT.md.
 
 x-app-env: &app-env
+  # --- Why the ODOS_LOCAL_ prefix on every override ---------------------
+  #
+  # Compose ALWAYS reads the .env file next to it for ${...} interpolation, and this repo's
+  # .env holds hosted-environment values. So a plain ${CORS_ORIGINS:-...} inherits them
+  # silently. That is not hypothetical: it resolved to the .env value on the first run of this
+  # file, which omits localhost:3000 and would have CORS-blocked the website with no error
+  # pointing at the cause.
+  #
+  # ODOS_LOCAL_-prefixed names cannot collide with anything in .env, so the default below is
+  # what you actually get, while a deliberate override still works:
+  #
+  #   ODOS_LOCAL_S3_PUBLIC_BASE_URL=http://192.168.1.50:9000/odos-media docker compose up
+  #
+  # Settings with no override at all (DATABASE_URL, REDIS_URL, the payment keys) are hardcoded
+  # because there is no legitimate local reason to change them and real harm if they change.
+  #
   # Anchored so the API, worker and beat cannot drift apart. They run the same code against the
   # same database, and a setting that differs between them produces bugs that only appear in
   # whichever process happens to handle the request.
   #
-  # `:?` makes a missing DATABASE_URL a startup error with that message, rather than a stack
-  # that silently comes up against nothing.
-  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to your Neon connection string (see .env.example)}
+  # Deliberately NOT ${DATABASE_URL:-...}: see the note above. A local stack that can be
+  # repointed at a hosted database by an inherited environment variable is not isolated.
+  DATABASE_URL: postgresql+psycopg://odos_user:odos_local_password@postgres:5432/odos_mobile
   REDIS_URL: redis://redis:6379/0
-  SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY (at least 32 random characters)}
-  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
-  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-10080}
-  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://localhost:8080}
+  SECRET_KEY: ${ODOS_LOCAL_SECRET_KEY:-local-development-only-not-a-real-secret-32chars}
+  JWT_ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: "10080"
+  # The two frontends run natively on the host (see docs/LOCAL_DEVELOPMENT.md), so their dev
+  # servers are browser origins the API has to allow. Production correctly refuses all of
+  # these — verified by probing it — which is why they must be set here and only here.
+  CORS_ORIGINS: ${ODOS_LOCAL_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080}
   RATE_LIMIT_ENABLED: "true"
   CACHE_ENABLED: "true"
-  # Local disk inside the container. Production uses Cloudinary — see CLOUDINARY_* in .env.example.
+
+  # --- Media ------------------------------------------------------------
+  # S3Mock speaks the S3 API, so this exercises the same object_storage.py code path the
+  # production Contabo S3 support uses, with no code change and nothing leaving the machine.
+  #
+  # Worth knowing: that path is UNEXERCISED in production — object_storage.py says so itself
+  # ("S3 is not configured on any ODOS environment today"). Locally it is the only storage, so
+  # expect to be the first person to find any rough edges in it.
+  #
+  # S3_PUBLIC_BASE_URL must include the bucket: public_url() is f"{base}/{key}".
+  S3_ENDPOINT_URL: http://s3:9090
+  S3_REGION: us-east-1
+  S3_BUCKET: odos-media
+  S3_ACCESS_KEY: odoslocal
+  S3_SECRET_KEY: odoslocal123
+  # localhost, not the `s3` service name: this URL is handed to a BROWSER and to the mobile
+  # app, which resolve it on the host, not inside the Docker network. For a real phone on your
+  # LAN, override with your Mac's LAN IP — see docs/LOCAL_DEVELOPMENT.md.
+  S3_PUBLIC_BASE_URL: ${ODOS_LOCAL_S3_PUBLIC_BASE_URL:-http://localhost:9000/odos-media}
+  # Still read from .env.local, left blank there. S3 wins when both are configured, so a real
+  # Cloudinary key here changes nothing except enabling guide-VIDEO upload, which has no S3
+  # branch in media_service.py.
   MEDIA_ROOT: /app/uploads
+
+  # --- Payments: unconfigured on purpose ---------------------------------
+  # No key means no checkout can reach a gateway. PAYMENTS_SIMULATED then replaces it with a
+  # page asking whether the payment succeeded and feeds that answer through the real
+  # reconciliation — amount check, order lock, ledger entries and timeline event included.
+  #
+  # config.payments_are_simulated ignores this flag on any box holding a usable key, so this
+  # cannot mask a real gateway. The absence of credentials is what permits simulation.
+  KUTANAPAY_API_KEY: ""
+  KUTANAPAY_LIVE: "false"
+  PAYMENTS_SIMULATED: "true"
+  PAYSTACK_SECRET_KEY: ""
+  PAYSTACK_PUBLIC_KEY: ""
+  PAYSTACK_PAYOUTS_ENABLED: "false"
+  # Must stay false. True credits a real spendable wallet balance with no money behind it,
+  # which then buys goods from vendors owed a settlement that will never arrive.
+  WALLET_TOPUPS_ALLOW_TEST_GATEWAY: "false"
+
+  # --- Email and SMS -----------------------------------------------------
+  # Brevo's transactional endpoint, pointed at the local catcher. The key is a placeholder
+  # whose only job is to satisfy brevo_is_configured — the catcher does not check it.
+  #
+  # Without this, local signup cannot be completed at all: with Brevo unconfigured the send
+  # raises, auth_controller catches and logs it, and the verification code is stored HASHED,
+  # so there is no way to learn it.
+  BREVO_BASE_URL: http://mailbridge:8080/v3/smtp/email
+  BREVO_API_KEY: local-development-placeholder
+  BREVO_SENDER_NAME: ODOS (local)
+  # local.odos.market, not something.test or .local: both of those are RESERVED special-use
+  # domains and the email validator REFUSES them. An account created at admin@odos.test is
+  # accepted by scripts/create_admin.py and then cannot log in, because the login schema
+  # validates the address and the signup script does not. Found by doing exactly that.
+  BREVO_SENDER_EMAIL: local@local.odos.market
+  # Left unset on purpose. sms_service.send_phone_verification_code logs the code when Arkesel
+  # is not configured — "otherwise logs the code for local/dev testing" — so phone OTP works
+  # here with no stub at all. Read it from `make logs-api`.
+  ARKESEL_API_KEY: ""
+  # Required for the line above to actually appear. Nothing configures logging in this app, so
+  # the root logger defaults to WARNING with no handlers and every logger.info() is discarded
+  # -- including the one that prints the OTP. Without this, phone verification cannot be
+  # completed locally at all, because the code is stored hashed and cannot be read back.
+  LOG_LEVEL: INFO
+
+  # --- Links in outgoing mail --------------------------------------------
+  # Default to production, which would walk a local tester onto the live site from a local
+  # email. Pointed at the local frontends instead.
+  STOREFRONT_URL: ${ODOS_LOCAL_STOREFRONT_URL:-http://localhost:3000}
+  ADMIN_PANEL_URL: ${ODOS_LOCAL_ADMIN_PANEL_URL:-http://localhost:5173}
+
+  # Error reporting off locally — a local stack trace belongs in the terminal, not in the
+  # dashboard the production on-call reads.
+  SENTRY_DSN: ""
+  SENTRY_ENVIRONMENT: local
 
 x-app-build: &app-build
   build:
     context: .
     dockerfile: Dockerfile
 
+# Optional extras a developer may want (GEMINI_API_KEY for the assistant, real CLOUDINARY_*
+# for guide videos). Listed BEFORE `environment:` on each service, because Compose lets
+# `environment:` win — so nothing in this file's safety-critical settings above can be
+# overridden by a stray value in .env.local.
+x-app-envfile: &app-envfile
+  env_file:
+    - path: .env.local
+      required: false
+
 services:
   # ---------------------------------------------------------------- datastores
-  # Opt-in only (`--profile local-db`). Present for offline work; Neon is the default and the
-  # only database any environment uses unless you deliberately ask for this one.
   postgres:
-    profiles: ["local-db"]
-    image: postgres:16-alpine
+    # 18-alpine matches production exactly, confirmed from the Coolify dashboard on
+    # 2026-12-21. It was 16-alpine here, which meant local ran a different major version from
+    # production; scripts/test-with-postgres.sh already used 18 and was the only one right.
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: odos_user
       POSTGRES_PASSWORD: odos_local_password
@@ -63,7 +178,16 @@ services:
       # something on 5432.
       - "5433:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # /var/lib/postgresql, NOT /var/lib/postgresql/data. Postgres 18's image changed this and
+      # refuses to start on the old layout: "in 18+, these Docker images are configured to store
+      # database data in a format which is compatible with pg_ctlcluster (specifically, using
+      # major-version-specific directory names)". It now puts the cluster in a version-named
+      # subdirectory of this mount, so that pg_upgrade --link does not have to cross a mount
+      # boundary. Mounting the old path makes the image exit 1 before Postgres ever runs.
+      #
+      # Found by running it: 16-alpine accepted the old path, 18-alpine does not, so this is a
+      # consequence of matching production's major version rather than a free change.
+      - postgres_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U odos_user -d odos_mobile"]
       interval: 5s
@@ -84,26 +208,158 @@ services:
       timeout: 3s
       retries: 10
 
+  # Object storage. Adobe's S3Mock, NOT MinIO — MinIO's images are not pullable from this
+  # machine: neither Docker Hub nor quay.io resolves a usable tag, and the registry tag APIs
+  # are unreachable here, so there is no way to discover one. This is what is obtainable
+  # rather than what was designed first.
+  #
+  # Adopted only after verifying it against the exact calls object_storage.py makes:
+  # put_object with ACL="public-read" plus CacheControl, put_object with ACL="private",
+  # server-side get_object, delete_object, and — the one that matters for the browser and the
+  # mobile app — an anonymous GET returning 200 with the right Content-Type and Cache-Control.
+  #
+  # ONE FIDELITY GAP, measured not assumed: S3Mock does not ENFORCE ACLs. An object written by
+  # put_private_object is anonymously readable here (confirmed HTTP 200) where real S3 refuses.
+  # put_private_object exists to keep business certificates and Ghana Card images off the
+  # public internet, so that protection is NOT exercised locally. Never conclude from a local
+  # run that document privacy works. See docs/LOCAL_DEVELOPMENT.md.
+  s3:
+    image: adobe/s3mock:latest
+    environment:
+      # Keep objects across a restart instead of losing them with the process, so an uploaded
+      # product image is still there tomorrow.
+      retainFilesOnExit: "true"
+      root: /data
+      # Cap the heap. Left alone, the Paketo buildpack sizes it from the memory it can SEE,
+      # which is the whole Docker VM — the first run logged "Calculated JVM Memory
+      # Configuration: -Xmx3121869K", i.e. a 3GB heap for a mock object store on a machine
+      # whose Docker allocation is 3.9GB total. It would not have claimed all of that
+      # immediately, but it is entitled to, and the API, worker, beat and Postgres have to
+      # live in the same budget.
+      #
+      # 256MB is ample: this only holds local test uploads, and objects are written to the
+      # mounted volume rather than kept on the heap.
+      JAVA_TOOL_OPTIONS: "-Xmx256m -XX:MaxMetaspaceSize=128m"
+    # A hard ceiling as well as the heap hint, so a JVM that ignores the hint still cannot
+    # starve the rest of the stack.
+    mem_limit: 640m
+    ports:
+      # 9090 is S3Mock's own port. Published on 9000 so the public URL reads like an ordinary
+      # S3 endpoint and matches what the browser and the mobile app are handed.
+      - "9000:9090"
+    volumes:
+      - s3_data:/data
+    healthcheck:
+      # A JVM service: it takes ~20s to listen, which start_period plus the retry count covers.
+      #
+      # wget, not bash's /dev/tcp redirect: CMD-SHELL runs under /bin/sh, and although this
+      # image does ship bash, its /bin/sh is not it — the redirect failed every time with
+      # "can't create /dev/tcp/127.0.0.1/9090: nonexistent directory" and the service never
+      # left "health: starting", which would have blocked s3-init forever.
+      #
+      # Hitting the HTTP root also proves more than a TCP connect would: it is the S3
+      # list-buckets response, so a listening-but-not-ready JVM still reads as unhealthy.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9090/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 15s
+
+  s3-init:
+    # Creates the bucket. S3Mock on this image ignores both `initialBuckets` and
+    # `INITIAL_BUCKETS` — tested, neither produced one — so it is done explicitly.
+    #
+    # Reuses the application image rather than pulling an S3 client: boto3 is already in it,
+    # so this is one less image to download and the bucket is created by the same library that
+    # will write to it.
+    <<: *app-build
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+    command:
+      - python
+      - -c
+      - |
+        import boto3
+        from botocore.config import Config
+        from botocore.exceptions import ClientError
+        c = boto3.client("s3", endpoint_url="http://s3:9090", region_name="us-east-1",
+                         aws_access_key_id="odoslocal", aws_secret_access_key="odoslocal123",
+                         config=Config(signature_version="s3v4", s3={"addressing_style": "path"}))
+        try:
+            c.create_bucket(Bucket="odos-media")
+            print("==> created bucket odos-media")
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                raise
+            print("==> bucket odos-media already present")
+    restart: "no"
+
+  mailbridge:
+    # Accepts Brevo's transactional JSON and relays it to Mailpit over SMTP, so the real email
+    # code path runs unchanged and the result is readable in a proper inbox UI.
+    #
+    # A stub rather than Mailpit alone because email_service.py speaks Brevo's HTTP API, not
+    # SMTP — there is nothing for a mail catcher to receive until something translates.
+    build:
+      context: ./docker/mailbridge
+    environment:
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+    depends_on:
+      - mailpit
+
+  mailpit:
+    image: axllent/mailpit:v1.24
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+    ports:
+      - "8025:8025"
+
   # ---------------------------------------------------------------- migrations
   migrate:
-    <<: *app-build
+    <<: [*app-build, *app-envfile]
     # The same entry point the image's CMD uses, so this service cannot drift
     # into testing a migration path production does not take.
     command: ["python", "scripts/migrate.py"]
+    # The service that actually runs `alembic upgrade head`, so these mounts are
+    # not optional — and it had none at all.
+    #
+    # It ran the migrations baked into the image: 114 of the 116 on disk. The
+    # two newest revisions did not exist as far as it was concerned, so
+    # `recover_alembic_version` correctly concluded the stamp referenced an
+    # unknown revision and re-stamped the database BACKWARDS to the best schema
+    # match. The next upgrade replayed old migrations and died on a duplicate
+    # column, which took the worker down with it.
+    #
+    # `scripts/` for the same reason: `migrate.py` itself lives there, so
+    # editing it changed nothing about what this container ran.
+    volumes:
+      - ./app:/app/app:ro
+      - ./alembic:/app/alembic:ro
+      - ./scripts:/app/scripts:ro
     environment:
       <<: *app-env
     # Runs once and exits. Everything that touches the database waits for it to exit 0, so no
-    # service ever queries a schema that has not been migrated. Neon is reachable the moment
-    # the container starts, so there is nothing to wait on first.
+    # service ever queries a schema that has not been migrated. Now waits for Postgres to be
+    # healthy first — it did not have to when this pointed at a hosted database that was
+    # reachable the moment the container started.
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: "no"
 
   # ---------------------------------------------------------------- application
   api:
-    <<: *app-build
+    <<: [*app-build, *app-envfile]
     environment:
       <<: *app-env
       # OFF here. Celery beat owns the schedule in this stack — leaving the in-process loops on
       # as well would run every periodic job twice. See app/core/celery_app.py.
+      # Production sets this to true and runs no beat; that difference is deliberate.
       SCHEDULER_ENABLED: "false"
     ports:
       # Direct access, bypassing nginx. Useful when you need to tell "the app is broken" from
@@ -113,19 +369,49 @@ services:
       # Live reload against the working tree. Read-only so a process in the container cannot
       # modify your source.
       - ./app:/app/app:ro
+      # scripts/ as well, and it matters more than it looks. Without this the directory is
+      # whatever was baked into the image at build time, so editing create_admin.py or
+      # migrate.py appears to do NOTHING — the container keeps running the old copy and
+      # reports success. Diagnosed exactly that: a fix to create_admin.py's address
+      # validation was mounted nowhere, so the script cheerfully created the account the fix
+      # was written to refuse.
+      - ./scripts:/app/scripts:ro
+      # alembic/ for the same reason, and it fails even more quietly. A migration written in
+      # the working tree is simply not in the image, so `alembic upgrade head` in here finds
+      # nothing to do and exits 0 — the reassuring output of an up-to-date database rather
+      # than the error of a missing file. Diagnosed exactly that: 115 migrations on the host,
+      # 114 in the container, and a new index that silently never got created.
+      #
+      # The versions/ directory is the whole point, but alembic/env.py and the migration
+      # helpers live here too and are edited just as often.
+      - ./alembic:/app/alembic:ro
+      # tests/ is excluded by .dockerignore — correctly, since a runtime image has no use for
+      # it — so `make test` inside the container collected nothing and pytest exited 5. Mounted
+      # here rather than shipped in the image, which keeps the image small and still lets the
+      # suite run against the real Postgres 18 this stack provides.
+      - ./tests:/app/tests:ro
       - uploads_data:/app/uploads
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     command:
       - sh
       - -c
+      # --proxy-headers and --forwarded-allow-ips mirror the Dockerfile's production CMD.
+      # Without them uvicorn ignores X-Forwarded-Proto from nginx, so every URL the app
+      # builds from the request differs from production's — which is exactly the class of
+      # bug a local environment exists to catch, not to introduce.
       - exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+        --proxy-headers --forwarded-allow-ips='*'
 
   worker:
-    <<: *app-build
+    <<: [*app-build, *app-envfile]
     # `--without-gossip --without-mingle` cut the inter-worker chatter that only matters with a
     # large fleet; with one or two workers it is noise in the logs.
     command:
@@ -139,21 +425,30 @@ services:
       SCHEDULER_ENABLED: "false"
     volumes:
       - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
       - uploads_data:/app/uploads
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     healthcheck:
+      # `inspect ping` broadcasts over the broker and waits for a reply, so it
+      # costs seconds rather than milliseconds -- measured at 7.8s against a
+      # worker that answered "pong, 1 node online". At a 10s timeout it was
+      # marginal, and the check flapped: a perfectly healthy worker reported
+      # unhealthy on an 8-deep failing streak, which made `make verify` report
+      # a broken stack and taught everyone to ignore it.
       test: ["CMD-SHELL", "celery -A app.core.celery_app.celery_app inspect ping -d celery@$$HOSTNAME || exit 1"]
-      interval: 30s
-      timeout: 10s
+      interval: 60s
+      timeout: 30s
       retries: 3
-      start_period: 20s
+      start_period: 30s
 
   beat:
-    <<: *app-build
+    <<: [*app-build, *app-envfile]
     # The scheduler. Exactly ONE of these may run — two beats means two of every job.
     # `--schedule` points the shelve file at a writable volume; the working directory is not.
     command:
@@ -161,19 +456,74 @@ services:
       - -c
       - exec celery -A app.core.celery_app.celery_app beat
         --loglevel=info --schedule=/tmp/celerybeat-schedule
+    # Disabled, not merely absent. Without this the container INHERITS the Dockerfile's
+    # HEALTHCHECK, which curls http://127.0.0.1:8000/api/health — and beat serves no HTTP, so
+    # it reports "unhealthy" forever while working perfectly. A permanently red service trains
+    # you to ignore the health column, which is the one place a real failure would show.
+    #
+    # There is no good positive check for beat: it holds no socket, and `celery inspect` talks
+    # to workers, not to the scheduler. Its liveness is visible in the log ("Scheduler: Sending
+    # due task ...") and, better, in the worker actually receiving those tasks.
+    healthcheck:
+      disable: true
     environment:
       <<: *app-env
       SCHEDULER_ENABLED: "false"
     volumes:
       - ./app:/app/app:ro
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
 
+  # ---------------------------------------------------------------- tests
+  test:
+    # Deliberately does NOT inherit *app-env.
+    #
+    # Running the suite inside the api container fails four tests that pass everywhere else,
+    # because pydantic-settings reads the environment and the dev stack sets
+    # PAYMENTS_SIMULATED=true. test_simulated_payments_gate builds `Settings(...)` expecting
+    # the shipped defaults and gets the dev stack's instead — it even guards the KutanaPay
+    # variables against "a developer's .env", but nothing guarded this one because no .env
+    # had ever set it.
+    #
+    # So the environment below mirrors .github/workflows/ci.yml instead, which is the one
+    # configuration the suite is known to pass under. A local run and a CI run then agree,
+    # which is the only useful property for a test command.
+    <<: [*app-build, *app-envfile]
+    profiles: ["test"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://odos_user:odos_local_password@postgres:5432/odos_test
+      # conftest builds its engine straight from this string and does not normalise the
+      # driver the way app.core.config does, hence the explicit +psycopg.
+      #
+      # A SEPARATE database from the one you develop against: the suite truncates tables.
+      TEST_DATABASE_URL: postgresql+psycopg://odos_user:odos_local_password@postgres:5432/odos_test
+      SECRET_KEY: ci-only-not-a-real-secret
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
+      CACHE_ENABLED: "false"
+      RATE_LIMIT_ENABLED: "false"
+    volumes:
+      - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
+      - ./alembic:/app/alembic:ro
+      - ./tests:/app/tests:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "pytest", "-q"]
+
   # ---------------------------------------------------------------- edge
   nginx:
+    # A local approximation, NOT production parity: production is fronted by Coolify's own
+    # proxy. Verified by probing — production returns none of the three security headers
+    # conf.d/odos.conf adds. Kept because it does reproduce the things that bite during
+    # development: the WebSocket upgrade handshake, the 20MB body cap, and upstream
+    # round-robin when you scale the api service.
     image: nginx:1.27-alpine
     ports:
       - "8080:80"
@@ -183,14 +533,20 @@ services:
     depends_on:
       - api
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost/api/health || exit 1"]
+      # 127.0.0.1, not localhost. Inside this image `localhost` resolves to ::1 first and the
+      # server block is `listen 80;` — IPv4 only — so the check failed with "Connection
+      # refused" on every single run while the proxy worked perfectly from outside. It had a
+      # failing streak of 128 before this was noticed, which is exactly how a permanently red
+      # healthcheck becomes invisible.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/api/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
 
 volumes:
-  # Only used by the opt-in `local-db` profile.
   postgres_data:
+  s3_data:
   # Named rather than a bind mount so the API and worker share the same uploads directory —
-  # a file written by one is visible to the other.
+  # a file written by one is visible to the other. Largely vestigial now that object storage holds
+  # media: main.py still mounts /uploads, but no upload code writes there.
   uploads_data:

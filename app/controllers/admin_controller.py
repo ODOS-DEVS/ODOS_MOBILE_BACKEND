@@ -632,6 +632,7 @@ from app.controllers.admin.people import (  # noqa: E402,F401  (re-exported)
     _serialize_vendor_application_detail,
     _vendor_activity_summary,
     _vendor_application_by_user,
+    cancel_suspended_vendor_open_orders,
     create_admin_staff,
     get_admin_user,
     get_admin_vendor,

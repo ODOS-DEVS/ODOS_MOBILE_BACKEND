@@ -206,7 +206,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
 
 
 @router.get("/search")
-async def search_endpoint(
+def search_endpoint(
     q: str = Query(..., min_length=1, max_length=120, description="Search query"),
     limit: int = Query(default=30, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -214,7 +214,7 @@ async def search_endpoint(
 ):
     """Search products with enhanced ranking and click learning."""
     user_id = current_user.id if current_user else None
-    return await search_products(db, q, user_id=user_id, limit=limit)
+    return search_products(db, q, user_id=user_id, limit=limit)
 
 
 @router.get("/markets", response_model=list[MarketRead])

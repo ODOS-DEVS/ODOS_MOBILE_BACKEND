@@ -21,6 +21,7 @@ Three rules hold throughout this file:
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime
 
@@ -28,6 +29,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -58,6 +60,7 @@ from app.services.delivery_state_machine import (
     apply_transition,
 )
 
+logger = logging.getLogger(__name__)
 
 def require_courier_access(user: User) -> None:
     # Equality, not .value access: UserRole subclasses str, so this works
@@ -246,6 +249,13 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
         query = query.where(DeliveryOffer.vendor_id == courier.vendor_id)
     else:
         query = query.where(DeliveryOffer.vendor_id.is_(None))
+    # Offers on orders that have since closed never show (BIZ-035).
+    from app.models import Order
+    from app.services.delivery_order_sync import CLOSED_ORDER_STATUSES
+
+    query = query.where(
+        DeliveryOffer.order_id.in_(select(Order.id).where(Order.status.not_in(CLOSED_ORDER_STATUSES)))
+    )
 
     return [_serialize_offer(db, offer) for offer in db.scalars(query).all()]
 
@@ -270,12 +280,16 @@ def claim_delivery_offer(
             detail="Go online before claiming a delivery.",
         )
 
+    # Lock this courier's row first, so two claims from the same rider
+    # serialise. Counted without it, two parallel claims on two offers both saw
+    # zero and the rider held two deliveries (BIZ-037, D16).
+    db.execute(select(Courier.id).where(Courier.id == courier.id).with_for_update())
     already_holding = db.scalar(
         select(func.count(Delivery.id)).where(
             Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES)
         )
     )
-    if already_holding:
+    if already_holding and already_holding >= max(int(settings.courier_max_active_deliveries or 1), 1):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Finish the delivery you're carrying before claiming another.",
@@ -314,6 +328,18 @@ def claim_delivery_offer(
 
     delivery = db.get(Delivery, offer.delivery_id) if offer.delivery_id else None
     if delivery is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This delivery is no longer available.",
+        )
+    # A closed order is never handed to a rider, address and all (BIZ-035).
+    from app.services.delivery_order_sync import CLOSED_ORDER_STATUSES
+
+    if delivery.order is None or delivery.order.status in CLOSED_ORDER_STATUSES:
+        offer.status = "closed"
+        offer.closed_reason = "order_closed"
+        offer.closed_at = datetime.now(UTC)
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This delivery is no longer available.",
@@ -446,6 +472,34 @@ def list_delivery_history(
     return [_serialize_delivery(db, delivery) for delivery in deliveries]
 
 
+def _tell_vendor_rider_released(db: Session, delivery: Delivery) -> None:
+    order = delivery.order
+    if order is None:
+        return
+    vendor_ids = {item.vendor_user_id for item in order.items if item.vendor_user_id}
+    try:
+        from app.controllers.notification_controller import create_notification_event
+
+        for vendor_id in vendor_ids:
+            vendor = db.get(User, vendor_id)
+            if vendor is None:
+                continue
+            create_notification_event(
+                db,
+                vendor,
+                kind="vendor_order_update",
+                title="Rider handed a delivery back",
+                body=f"The rider for order #{order.order_number} handed it back. It is offered to other riders again.",
+                icon="bicycle-outline",
+                accent="warning",
+                action_label="View order",
+                route_type="vendor_order",
+                route_target_id=str(order.id),
+            )
+    except Exception:
+        logger.exception("Could not tell the vendor about a released delivery on %s", order.order_number)
+
+
 def advance_delivery(
     db: Session,
     user: User,
@@ -466,6 +520,16 @@ def advance_delivery(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="That action isn't available from the rider app.",
+        )
+
+    from app.services.delivery_order_sync import CLOSED_ORDER_STATUSES
+
+    if intent == "release" and delivery.order is not None and delivery.order.status in CLOSED_ORDER_STATUSES:
+        # A delivery of a finished or cancelled order never goes back to the
+        # pool (BIZ-036).
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order is closed; there is nothing to hand back.",
         )
 
     payload = payload or DeliveryIntentRequest()
@@ -496,6 +560,13 @@ def advance_delivery(
         delivery.courier_id = None
         delivery.order.courier_id = None
         delivery.order.courier_assigned_at = None
+        # "Goes to the pool again" is what release promised: it used to leave
+        # the delivery in pending_assignment with no offer, visible to nobody,
+        # and tell nobody (BIZ-038, D16).
+        from app.services.delivery_dispatch_service import open_offer
+
+        open_offer(db, delivery, actor_type="system")
+        _tell_vendor_rider_released(db, delivery)
 
     if intent == "arrive_at_pickup":
         delivery.arrived_at_pickup_at = delivery.arrived_at_pickup_at or datetime.now(UTC)

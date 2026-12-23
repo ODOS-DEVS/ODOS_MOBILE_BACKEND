@@ -35,6 +35,22 @@ from app.models.catalog import Store
 from app.models.service import Service
 
 
+class _EveryCategoryExists:
+    """Stands in for the category-existence lookup.
+
+    `submit_provider_application` asks which of the offered category ids are real. These tests
+    are about the application GATE, not the taxonomy, so the answer here is "all of them" --
+    `.all()` returns a membership object the controller's `not in` check always satisfies.
+    Category validation has its own tests in `test_provider_application_validation.py`.
+    """
+
+    def all(self):
+        return self
+
+    def __contains__(self, _value):
+        return True
+
+
 class FakeDb:
     """Enough session to answer the two lookups these functions make."""
 
@@ -47,6 +63,10 @@ class FakeDb:
         # Both callers that use `scalar` here want the single owned row:
         # the vendor's store, or the service being acted on.
         return self.service if self.service is not None else self.store
+
+    def scalars(self, _stmt):
+        """The category-existence lookup `submit_provider_application` makes."""
+        return _EveryCategoryExists()
 
     def get(self, model, _pk):
         return self.store if model is Store else self.service
@@ -241,7 +261,7 @@ def test_an_approved_provider_may_submit():
     assert service.status == "pending_review"
 
 
-@pytest.mark.parametrize("target", ["draft", "paused", "archived"])
+@pytest.mark.parametrize("target", ["draft", "archived"])
 def test_drafting_and_withdrawing_are_never_gated(target):
     """A vendor waiting on a decision should be building, and must always be
     able to take their own listing down."""
@@ -249,6 +269,15 @@ def test_drafting_and_withdrawing_are_never_gated(target):
     service = make_service(store, status="draft")
     set_service_status(FakeDb(store, service), service.id, target, user_for(store))
     assert service.status == target
+
+
+def test_pausing_a_live_listing_is_never_gated():
+    """Pausing is only for a live listing (D24: paused means "paused as
+    approved"), and taking a live listing down is never gated."""
+    store = make_store(offerings=["products", "services"], provider_verification="pending")
+    service = make_service(store, status="active")
+    set_service_status(FakeDb(store, service), service.id, "paused", user_for(store))
+    assert service.status == "paused"
 
 
 def test_unpausing_is_gated_too():
@@ -289,7 +318,7 @@ def test_approving_verifies_and_clears_any_old_reason():
         provider_rejection_reason="Portfolio photos were unclear.",
         provider_applied_at=datetime.now(UTC),
     )
-    decide_provider_application(FakeDb(store), store.id, approved=True, reason=None)
+    decide_provider_application(FakeDb(store), store.id, decision="approve", reason=None)
 
     assert store.provider_verification == "verified"
     assert store.provider_rejection_reason is None
@@ -300,7 +329,7 @@ def test_refusing_returns_them_to_unverified_with_the_reason():
     apply again, and a dead end would make that look like an appeal."""
     store = make_store(provider_verification="pending", provider_applied_at=datetime.now(UTC))
     decide_provider_application(
-        FakeDb(store), store.id, approved=False, reason="  Portfolio photos were unclear.  "
+        FakeDb(store), store.id, decision="reject", reason="  Portfolio photos were unclear.  "
     )
 
     assert store.provider_verification == "unverified"
@@ -309,7 +338,7 @@ def test_refusing_returns_them_to_unverified_with_the_reason():
 
 def test_a_refused_provider_can_apply_again_and_is_pending_once_more():
     store = make_store(offerings=["products", "services"], provider_verification="pending")
-    decide_provider_application(FakeDb(store), store.id, approved=False, reason="Unclear photos.")
+    decide_provider_application(FakeDb(store), store.id, decision="reject", reason="Unclear photos.")
     submit_provider_application(FakeDb(store), application(), user_for(store))
 
     assert store.provider_verification == "pending"
@@ -318,7 +347,7 @@ def test_a_refused_provider_can_apply_again_and_is_pending_once_more():
 
 def test_deciding_on_a_store_that_is_not_there():
     with pytest.raises(HTTPException) as caught:
-        decide_provider_application(FakeDb(None), "store_missing", approved=True, reason=None)
+        decide_provider_application(FakeDb(None), "store_missing", decision="approve", reason=None)
     assert caught.value.status_code == 404
 
 
@@ -349,6 +378,16 @@ def test_state_for_someone_without_a_store():
         "applied_at": None,
         "can_submit_listings": False,
         "rejection_reason": None,
+        "changes_requested": None,
+        "reviewed_at": None,
+        "headline": None,
+        "bio": None,
+        "years_experience": None,
+        "category_ids": [],
+        "service_areas": [],
+        "location_modes": [],
+        "credentials": [],
+        "portfolio_urls": [],
     }
 
 

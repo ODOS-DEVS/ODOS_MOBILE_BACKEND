@@ -28,6 +28,11 @@ from app.controllers.wallet_controller import (
 )
 from app.core.config import settings
 from app.core.event_types import CHECKOUT_STARTED, PAYMENT_ATTEMPT
+from app.core.return_urls import (
+    FORWARDED_GATEWAY_PARAMS,
+    client_return_url,
+    safe_return_url,
+)
 from app.helpers.event_context import request_ip, request_user_agent
 from app.models import Order, PaymentTransaction, PaymentWebhookEvent, User
 from app.schemas.order import OrderRead
@@ -62,6 +67,7 @@ from app.services.kutanapay_service import (
 from app.services.kutanapay_service import (
     verify_webhook_signature as verify_kutanapay_signature,
 )
+from app.services.money_text import cedis
 from app.services.paystack_service import (
     initialize_transaction,
     verify_transaction,
@@ -176,11 +182,15 @@ def _mark_payment_as_unsuccessful(
         mapped_status = "failed"
     else:
         mapped_status = "pending"
+    if mapped_status == "pending" and payment_transaction.status == "expired":
+        # Still unanswered at the gateway, but its order already lapsed (D13):
+        # it stays expired rather than looking like a live checkout.
+        mapped_status = "expired"
     payment_transaction.status = mapped_status
     payment_transaction.gateway_response = gateway_response
     payment_transaction.verified_at = now
     payment_transaction.last_checked_at = now
-    if order.payment_status != "paid":
+    if order.payment_status != "paid" and (order.status or "").lower() not in _CLOSED_BEFORE_PAYMENT:
         order.payment_status = mapped_status
 
 
@@ -209,6 +219,144 @@ def _unsuccessful_payment_message(
             or "We're still waiting for Paystack to finish confirming this payment."
         )
     return formatted_gateway_response or "This payment did not complete successfully."
+
+
+#: An order in one of these states was closed before its payment landed.
+_CLOSED_BEFORE_PAYMENT = frozenset({"cancelled", "expired", "payment_failed"})
+
+
+def _why_order_cannot_be_fulfilled(db: Session, order: Order) -> tuple[str, str] | None:
+    """(reason_code, shopper-facing reason) when a paid order cannot go ahead.
+
+    Checked before activation, after the money has landed (D13):
+
+    * A seller suspended after the order was placed (BIZ-020 reopen). The
+      shopper could still pay the open checkout; the order then went to
+      processing and the locked-out vendor was alerted to ship it.
+    * An order placed before stock reservations existed, whose stock has since
+      sold out (BIZ-004 legacy path). Activation raised 409 after the capture
+      and the order stuck in pending with the money taken and no refund.
+
+    The legacy stock is taken here, inside a savepoint, so a shortage rolls
+    back cleanly and activation then finds the order already reserved.
+    """
+    from app.models import Store
+    from app.models.user import VendorStatus
+    from app.services.inventory_service import SELLABLE_STORE_STATUSES
+    from app.services.order_reservation_service import take_inventory_for_legacy_paid_order
+
+    vendor_ids = {item.vendor_user_id for item in order.items if item.vendor_user_id}
+    if vendor_ids:
+        suspended = db.scalar(
+            select(User.id)
+            .where(User.id.in_(vendor_ids), User.vendor_status == VendorStatus.SUSPENDED)
+            .limit(1)
+        )
+        closed_store = db.scalar(
+            select(Store.id)
+            .where(
+                Store.vendor_user_id.in_(vendor_ids),
+                Store.deleted_at.is_(None),
+                Store.status.not_in(SELLABLE_STORE_STATUSES),
+            )
+            .limit(1)
+        )
+        if suspended is not None or closed_store is not None:
+            return (
+                "vendor_issue",
+                "the seller is not taking orders at the moment",
+            )
+
+    if order.inventory_state is None:
+        savepoint = db.begin_nested()
+        try:
+            take_inventory_for_legacy_paid_order(db, order)
+            savepoint.commit()
+        except HTTPException as exc:
+            savepoint.rollback()
+            return ("out_of_stock", str(exc.detail).rstrip(".").lower() or "it sold out")
+    return None
+
+
+def _close_unfulfillable_order(db: Session, order: Order, *, reason_code: str, reason: str) -> None:
+    """Close an order that was paid but cannot go ahead, giving back what it holds."""
+    from app.controllers.order_cancellation_controller import _cancel_live_packages
+    from app.services.order_reservation_service import release_order_inventory
+
+    now = datetime.now(UTC)
+    order.status = "cancelled"
+    order.cancelled_at = now
+    order.cancellation_reason_code = reason_code
+    order.cancellation_reason = f"Closed before it could start: {reason}."
+    release_order_inventory(db, order, note=f"Order #{order.order_number} could not go ahead")
+    _cancel_live_packages(order, now=now)
+    order.status = "cancelled"
+
+
+def _refund_payment_for_closed_order(
+    db: Session,
+    order: Order,
+    payment_transaction: PaymentTransaction,
+    *,
+    reason: str | None = None,
+) -> PaymentVerificationRead:
+    """Money arrived for an order that was already cancelled or had lapsed.
+
+    It used to be activated as if nothing had happened: status back to
+    processing, stock taken again, the vendor alerted to ship an order they had
+    been told to drop -- while `cancellation_status` still said completed
+    (BIZ-003). Now the payment is recorded (the ledger must show the money
+    came in), the order stays closed, a refund for the full amount is opened,
+    and only the shopper is told. The vendor never hears of it.
+    """
+    from app.controllers.order_cancellation_controller import _notify, _open_refund
+    from app.services import order_state_service as st
+
+    order.payment_reference = payment_transaction.reference
+    order.payment_provider = payment_transaction.provider
+    order.payment_status = "paid"
+    order.paid_at = payment_transaction.paid_at
+    record_payment_collection(
+        db,
+        order,
+        payment_transaction,
+        processor_fee_amount=amount_from_subunit(payment_transaction.processor_fee_subunit),
+    )
+    refund = _open_refund(db, order, initiated_by=order.user)
+    order.refund_status = st.REFUND_PENDING
+    from app.services.order_timeline_service import record_order_status_event
+
+    record_order_status_event(
+        db,
+        order,
+        status="late_payment_refund",
+        actor_role="system",
+        note=f"Payment {payment_transaction.reference} arrived after the order was {order.status}; refund {refund.reference} opened.",
+    )
+    db.commit()
+    db.refresh(order)
+    _notify(
+        db,
+        order.user_id,
+        order=order,
+        kind="order_refund_pending",
+        title="We're refunding your payment",
+        body=(
+            f"Your payment for #{order.order_number} arrived after the order was "
+            f"{order.status}. We're refunding {cedis(float(refund.amount or 0))}."
+            if reason is None
+            else f"Order #{order.order_number} couldn't go ahead because {reason}. "
+            f"We're refunding your payment of {cedis(float(refund.amount or 0))}."
+        ),
+        accent="warning",
+    )
+    db.commit()
+    return _serialize_payment_verification(
+        order,
+        payment_transaction,
+        provider_status="success",
+        message="This order was already closed, so your payment is being refunded.",
+    )
 
 
 def _apply_successful_payment(
@@ -266,6 +414,14 @@ def _apply_successful_payment(
     payment_transaction.last_checked_at = now
 
     first_time_payment = order.payment_status != "paid"
+    if first_time_payment and (order.status or "").lower() in _CLOSED_BEFORE_PAYMENT:
+        return _refund_payment_for_closed_order(db, order, payment_transaction)
+    if first_time_payment:
+        blocker = _why_order_cannot_be_fulfilled(db, order)
+        if blocker is not None:
+            reason_code, reason = blocker
+            _close_unfulfillable_order(db, order, reason_code=reason_code, reason=reason)
+            return _refund_payment_for_closed_order(db, order, payment_transaction, reason=reason)
     if first_time_payment:
         payment_event = activate_order_after_payment(db, order.user, order)
         order.payment_reference = payment_transaction.reference
@@ -332,6 +488,7 @@ def _reconcile_payment_transaction(
         payment_transaction.verified_at = now
         payment_transaction.gateway_response = "Transaction amount or currency mismatch."
         order.payment_status = "failed"
+        _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(
@@ -371,6 +528,10 @@ def _reconcile_payment_transaction(
         gateway_response=provider_payload.get("gateway_response"),
         now=now,
     )
+    # Terminal only. A payment the gateway still calls pending may yet succeed,
+    # and handing the agreement back now would let the shopper spend it twice.
+    if order.payment_status in {"failed", "cancelled"}:
+        _release_agreements(db, order)
     db.commit()
     db.refresh(order)
     return _serialize_payment_verification(
@@ -382,6 +543,23 @@ def _reconcile_payment_transaction(
             gateway_response=provider_payload.get("gateway_response"),
         ),
     )
+
+
+def _release_agreements(db: Session, order) -> None:
+    """Hand back any negotiated agreement this unpaid order was holding.
+
+    Best effort: a shopper whose payment just failed should not also be shown an
+    error because the tidy-up did. The agreement expiring on its own is a far
+    smaller harm than a 500 on top of a declined card.
+    """
+    try:
+        from app.services.negotiation_service import release_agreements_for_unpaid_order
+
+        release_agreements_for_unpaid_order(db, order)
+    except Exception:
+        logger.warning(
+            "Could not release negotiated agreements for order %s", order.id, exc_info=True
+        )
 
 
 def _ensure_gateway_available() -> None:
@@ -396,7 +574,7 @@ def _ensure_gateway_available() -> None:
     ensure_kutanapay_configured()
 
 
-def _simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
+def simulated_checkout(request: Request, *, reference: str, redirect_url: str) -> dict:
     """Stand in for KutanaPay where no gateway exists, returning its shape.
 
     The URL points at a page on this API that asks what the payment did. Whatever is
@@ -414,13 +592,34 @@ def _simulated_checkout(request: Request, *, reference: str, redirect_url: str) 
     }
 
 
+def _booking_landing(landing: str | None, transaction, *, paid: bool) -> str | None:
+    """Where to send a shopper after a booking payment is settled.
+
+    The stored redirect is the one the checkout built, which already names the
+    booking and the kind. Appending the outcome lets the page say "paid" or
+    "didn't go through" without asking the API again -- it still verifies, but
+    it can say the right thing while it does rather than showing a spinner and
+    then a surprise.
+    """
+
+    if not landing:
+        return None
+    separator = "&" if "?" in landing else "?"
+    return f"{landing}{separator}payment={'paid' if paid else 'failed'}"
+
+
 def simulated_payment_outcome(
     db: Session,
     *,
     reference: str,
     outcome: str,
-) -> tuple[PaymentVerificationRead, str | None]:
+) -> tuple[PaymentVerificationRead | dict, str | None]:
     """Settle a simulated payment and hand back where the customer should land.
+
+    The first element is a `PaymentVerificationRead` for an order and a plain
+    dict for a booking, which has no order to put in one. The only caller
+    discards it and uses the landing URL; it is returned at all so a future
+    caller has something to assert on.
 
     Refuses outright wherever a real payment could be taken — see
     settings.payments_are_simulated. A 404 rather than a 403: on production this
@@ -450,6 +649,35 @@ def simulated_payment_outcome(
         "currency": transaction.currency,
         "gateway_response": "Simulated payment (staging)",
     }
+
+    # A booking settles through the booking path, not the order reconciler:
+    # it holds money in escrow rather than fulfilling a basket, and sending it
+    # through the wrong one would leave the hold unset and the provider
+    # uncredited. Same split the real gateway already makes between its
+    # webhook handlers.
+    if transaction.booking_id is not None:
+        from app.controllers.booking_payment_controller import settle_booking_payment
+
+        # KutanaPay's vocabulary, since that is what the booking path reads.
+        payload["status"] = "paid" if outcome == "success" else "failed"
+        result = settle_booking_payment(db, transaction, payload)
+
+        # No `PaymentVerificationRead` here. It requires an `OrderRead`, and a
+        # booking has no order -- constructing one raised a ValidationError
+        # *after* the payment had already been settled and committed, so the
+        # booking went paid and the shopper was shown "Something went wrong on
+        # our end". The caller only wants somewhere to send them.
+        paid = bool(result.get("paid"))
+        return (
+            {
+                "reference": transaction.reference,
+                "booking_id": str(transaction.booking_id),
+                "paid": paid,
+                "payment_status": result.get("payment_status"),
+            },
+            _booking_landing(landing, transaction, paid=paid),
+        )
+
     return _reconcile_payment_transaction(db, transaction, payload), landing
 
 
@@ -474,11 +702,13 @@ def create_checkout_session(
         payment_reference=reference,
     )
     app_callback_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(payload.callback_url, "odosmobileexpo://payments/return"),
         orderId=str(order.id),
     )
     app_cancel_url = _append_query_params(
-        payload.cancel_url or payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(
+            payload.cancel_url or payload.callback_url, "odosmobileexpo://payments/return"
+        ),
         orderId=str(order.id),
         cancelled="1",
         reference=reference,
@@ -589,15 +819,22 @@ def paystack_checkout_redirect(
     *,
     return_url: str,
 ) -> HTMLResponse:
+    # SEC-003: only ever bounce back to ODOS (web origins this deployment
+    # trusts, or the app's own scheme), and forward only the parameters the
+    # gateway adds -- not whatever else a crafted link put on the query string.
     merged_return_url = _merge_query_params(
-        return_url,
-        {
-            key: value
-            for key, value in request.query_params.items()
-            if key != "return_url"
-        },
+        safe_return_url(return_url),
+        {key: request.query_params.get(key) for key in FORWARDED_GATEWAY_PARAMS},
     )
     escaped_return_url = html.escape(merged_return_url, quote=True)
+    # json.dumps does not escape `<`, so a path containing `</script>` would
+    # close the script element; \u003c-escape it like the web's JSON-LD does.
+    script_return_url = (
+        json.dumps(merged_return_url)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     html_body = f"""<!doctype html>
 <html lang="en">
   <head>
@@ -653,7 +890,7 @@ def paystack_checkout_redirect(
       <a href="{escaped_return_url}">Return to ODOS</a>
     </main>
     <script>
-      window.location.replace({json.dumps(merged_return_url)});
+      window.location.replace({script_return_url});
     </script>
   </body>
 </html>"""
@@ -956,7 +1193,7 @@ def create_kutanapay_checkout_session(
     # its own origin, the app sends its deep link — and the reference rides
     # along so the landing screen can verify without guessing.
     redirect_url = _append_query_params(
-        payload.callback_url or "odosmobileexpo://payments/return",
+        client_return_url(payload.callback_url, "odosmobileexpo://payments/return"),
         reference=reference,
         orderId=str(order.id),
         # Named rather than inferred: the landing page may be opened on a
@@ -965,7 +1202,7 @@ def create_kutanapay_checkout_session(
         kind="order",
     )
 
-    checkout = _simulated_checkout(request, reference=reference, redirect_url=redirect_url) if settings.payments_are_simulated else kutanapay_create_checkout(
+    checkout = simulated_checkout(request, reference=reference, redirect_url=redirect_url) if settings.payments_are_simulated else kutanapay_create_checkout(
         # Cedis, not pesewas. KutanaPay quotes major units; the ledger below
         # stores subunits, which is why the two are converted separately.
         amount=order.total_amount,
@@ -1125,6 +1362,7 @@ def _verify_kutanapay_payment(
         transaction.verified_at = now
         if order.payment_status != "paid":
             order.payment_status = "failed"
+            _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(

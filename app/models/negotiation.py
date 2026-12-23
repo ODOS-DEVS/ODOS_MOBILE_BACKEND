@@ -20,6 +20,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     func,
 )
@@ -86,7 +87,7 @@ class PriceNegotiation(Base):
     selected_color: Mapped[str | None] = mapped_column(String(60), nullable=True)
     selected_size: Mapped[str | None] = mapped_column(String(60), nullable=True)
     #: Shelf price when the haggling started, for "down from" without re-reading the product.
-    listed_unit_price: Mapped[int] = mapped_column(Integer, nullable=False)
+    listed_unit_price: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="open", server_default="open", index=True
     )
@@ -124,7 +125,7 @@ class NegotiationOffer(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     actor_role: Mapped[str] = mapped_column(String(10), nullable=False)
-    unit_price: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     message: Mapped[str | None] = mapped_column(String(500), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -173,8 +174,8 @@ class NegotiationAgreement(Base):
     selected_size: Mapped[str | None] = mapped_column(String(60), nullable=True)
     #: Shelf price at the moment of agreement. Frozen: a later reprice must not
     #: rewrite what was agreed, nor the saving the shopper was shown.
-    listed_unit_price: Mapped[int] = mapped_column(Integer, nullable=False)
-    agreed_unit_price: Mapped[int] = mapped_column(Integer, nullable=False)
+    listed_unit_price: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
+    agreed_unit_price: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="GHS", server_default="GHS")
     status: Mapped[str] = mapped_column(

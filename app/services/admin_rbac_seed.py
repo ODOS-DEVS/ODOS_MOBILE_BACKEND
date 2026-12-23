@@ -57,18 +57,6 @@ def _codes_for_modules(modules: tuple[str, ...], *, include_sensitive: bool) -> 
     return codes
 
 
-def _view_only(modules: tuple[str, ...]) -> set[str]:
-    """Read access across modules: anything whose action begins with `view`."""
-    codes: set[str] = set()
-    for module in modules:
-        for permission in PERMISSIONS_BY_MODULE.get(module, ()):
-            if permission.sensitive:
-                continue
-            if permission.action == "view" or permission.action.startswith("view_"):
-                codes.add(permission.code)
-    return codes
-
-
 # ---------------------------------------------------------------------------
 # The old bands, reproduced exactly.
 # ---------------------------------------------------------------------------
@@ -140,98 +128,187 @@ def _legacy_role_specs() -> list[dict]:
 # ---------------------------------------------------------------------------
 # Recommended roles. Least privilege: no sensitive permission is seeded.
 # ---------------------------------------------------------------------------
+#: Permissions no built-in role carries, on purpose.
+#:
+#: Bulk extraction of personal data and changes to platform-wide settings are
+#: the two things where "which job needs this" has no general answer -- it
+#: depends on the organisation, and in several jurisdictions on a named person.
+#: A Super Admin grants these individually, which leaves a per-administrator
+#: record of who was given them and when.
+#:
+#:   orders.export, users.export, vendors.export   bulk customer and vendor data
+#:   users.view_sensitive_information              identity details
+#:   settings.view, settings.update                platform configuration
+#:
+#: Everything else in the catalogue belongs to exactly one role; see the
+#: no-orphans and no-overlap tests, which hold this list to what is written here.
+DELIBERATELY_UNASSIGNED: frozenset[str] = frozenset(
+    {
+        "orders.export",
+        "users.export",
+        "vendors.export",
+        "users.view_sensitive_information",
+        "settings.view",
+        "settings.update",
+    }
+)
+
+
 RECOMMENDED_ROLES: tuple[dict, ...] = (
+    # --- Vendors -----------------------------------------------------------
     {
         "slug": "vendor_manager",
         "name": "Vendor Manager",
-        "description": "Reviews vendor applications and manages vendor accounts and stores. "
-        "Verification documents are a separate permission and are not included.",
+        "description": "Reviews vendor applications, verifies identity documents, and "
+        "manages vendor accounts and their stores.",
         "codes": lambda: {
             "dashboard.view", "vendors.view", "vendors.update", "vendors.approve",
             "vendors.reject", "vendors.suspend", "vendors.activate",
-            "stores.view", "stores.update", "reviews.view",
+            "stores.view", "stores.update", "stores.suspend", "reviews.view",
         },
+        # Approving a vendor without seeing their Ghana Card or business
+        # certificate is rubber-stamping. The decision and the evidence for it
+        # belong to the same person.
+        "sensitive": ("vendors.view_sensitive_documents",),
     },
+    # --- Catalogue ---------------------------------------------------------
     {
         "slug": "product_manager",
         "name": "Product & Catalogue Manager",
-        "description": "Manages the catalogue: products, categories and product approvals. "
-        "No access to finance or vendor identity documents.",
+        "description": "Owns the product catalogue and its categories, including approvals "
+        "and removals. No access to finance, vendor identity documents or customer data.",
         "codes": lambda: {
             "dashboard.view", "products.view", "products.create", "products.update",
             "products.approve", "products.reject", "products.publish", "products.unpublish",
-            "categories.view", "categories.create", "categories.update",
+            "products.delete", "products.export",
+            "categories.view", "categories.create", "categories.update", "categories.delete",
             "stores.view", "reviews.view",
         },
     },
     {
+        "slug": "market_manager",
+        "name": "Market Manager",
+        "description": "Maintains the markets shoppers browse by -- the physical "
+        "marketplaces and their listings.",
+        # The markets module had no owner at all: creating or renaming a market
+        # was a Super Admin job, which is how an entire shopper-facing navigation
+        # surface ends up unmaintained.
+        "codes": lambda: {
+            "dashboard.view", "markets.view", "markets.create", "markets.update",
+            "markets.delete", "categories.view", "stores.view", "vendors.view",
+        },
+    },
+    # --- Orders and fulfilment ---------------------------------------------
+    {
         "slug": "order_manager",
         "name": "Order Manager",
-        "description": "Monitors and progresses orders. Cancelling and refunding are "
-        "separate permissions and are not included.",
+        "description": "Progresses orders end to end, including cancellations and "
+        "cancellation requests. Refunding the money is Finance's decision.",
         "codes": lambda: {
             "dashboard.view", "orders.view", "orders.update", "orders.view_customer_details",
+            "orders.cancel", "orders.decide_cancellation",
             "returns.view", "delivery.view",
         },
     },
     {
         "slug": "delivery_manager",
         "name": "Delivery & Logistics Manager",
-        "description": "Runs dispatch and delivery. Cannot cancel orders or issue refunds.",
+        "description": "Runs dispatch, couriers and delivery settings. Cannot cancel "
+        "orders or issue refunds.",
         "codes": lambda: {
             "dashboard.view", "delivery.view", "delivery.assign", "delivery.update_status",
             "delivery.manage_personnel", "delivery.view_proof", "delivery.export",
-            "orders.view",
+            "delivery.manage_settings", "orders.view",
         },
     },
     {
         "slug": "support_manager",
         "name": "Customer Support Manager",
-        "description": "Handles customer enquiries and complaints. Follows data minimisation: "
-        "customer contact details and payment records are separate permissions.",
+        "description": "Handles enquiries, complaints and returns, and can suspend an "
+        "abusive account. No access to payment records or money movement.",
         "codes": lambda: {
             "dashboard.view", "support.view", "support.respond", "support.manage",
-            "users.view", "orders.view", "returns.view", "returns.decide",
+            "users.view", "users.update", "users.suspend",
+            "orders.view", "orders.view_customer_details",
+            "returns.view", "returns.decide",
         },
     },
+    # --- Finance: the approver and the executor are different people -------
+    #
+    # `approve` and `process` exist as separate permissions throughout the
+    # catalogue, but no role used the distinction, so in practice one person did
+    # both. These two roles are the reason the distinction is there: Finance
+    # decides the money is owed, Treasury sends it. Granting both to one person
+    # is still possible and is now a visible choice rather than the default.
     {
         "slug": "finance_manager",
         "name": "Finance Manager",
-        "description": "Reviews financial records and the refund ledger. Approving and "
-        "recording refunds, and payouts, are separate permissions you grant deliberately.",
+        "description": "Decides refunds and approves vendor payouts, and sees the full "
+        "financial picture. Does not send money -- that is the Treasury Officer.",
         "codes": lambda: {
-            "dashboard.view", "analytics.view",
+            "dashboard.view", "analytics.view", "orders.view",
             "finance.view_dashboard", "finance.view_refunds", "payouts.view",
-            "orders.view",
         },
+        "sensitive": (
+            "finance.approve_refunds",
+            "finance.view_transactions",
+            "finance.view_commissions",
+            "finance.view_vendor_earnings",
+            "finance.export",
+            "payouts.approve",
+        ),
     },
+    {
+        "slug": "treasury_officer",
+        "name": "Treasury & Payout Officer",
+        "description": "Sends approved money: processes refunds and executes vendor "
+        "payouts. Cannot approve either, so no one person can both authorise and pay.",
+        "codes": lambda: {
+            "dashboard.view", "payouts.view", "finance.view_dashboard",
+            "finance.view_refunds",
+        },
+        "sensitive": (
+            "finance.process_refunds",
+            "payouts.process",
+            "finance.view_transactions",
+        ),
+    },
+    # --- Marketing and content ---------------------------------------------
+    #
+    # Promotions had two authors: Marketing and Content both held
+    # `promotions.create` and `promotions.update`. Two roles owning one workflow
+    # is how campaigns get edited out from under each other. Marketing owns
+    # promotions; Content keeps read access so it can build pages around them.
     {
         "slug": "marketing_manager",
         "name": "Marketing & Campaign Manager",
-        "description": "Builds campaigns, banners and vouchers. Publishing is a separate "
-        "permission so a campaign can be prepared without going live.",
+        "description": "Owns campaigns, banners and vouchers from draft through to live, "
+        "and can notify shoppers.",
         "codes": lambda: {
             "dashboard.view", "analytics.view",
             "promotions.view", "promotions.create", "promotions.update",
+            "promotions.publish", "promotions.delete",
             "promotions.manage_nominations", "promotions.approve_submissions",
-            "products.view", "notifications.view",
+            "promotions.manage_negotiations",
+            "products.view", "notifications.view", "notifications.send",
         },
     },
     {
         "slug": "content_manager",
         "name": "Content Manager",
-        "description": "Manages homepage content, banners and guide videos. Publishing is "
-        "a separate permission.",
+        "description": "Manages guide videos and editorial content. Reads campaigns so "
+        "pages can be built around them; Marketing owns the campaigns themselves.",
         "codes": lambda: {
-            "dashboard.view", "promotions.view", "promotions.create", "promotions.update",
-            "guides.view", "guides.manage", "categories.view",
+            "dashboard.view", "guides.view", "guides.manage",
+            "categories.view", "promotions.view",
         },
     },
+    # --- Trust and safety --------------------------------------------------
     {
         "slug": "services_manager",
         "name": "Services Manager",
-        "description": "Runs the services marketplace: categories, provider applications "
-        "and listing moderation.",
+        "description": "Runs the services marketplace: categories, provider applications, "
+        "listing moderation and booking disputes.",
         "codes": lambda: {
             "dashboard.view", "services.view", "services.manage_categories",
             "services.approve_providers", "services.moderate", "services.resolve_disputes",
@@ -241,20 +318,54 @@ RECOMMENDED_ROLES: tuple[dict, ...] = (
     {
         "slug": "moderation_manager",
         "name": "Review & Moderation Manager",
-        "description": "Moderates reviews, reported products, stores and services. "
-        "No access to finance or account management.",
+        "description": "Moderates and removes reviews, and reviews reported products, "
+        "stores and services. No access to finance or account management.",
         "codes": lambda: {
-            "dashboard.view", "reviews.view", "reviews.moderate",
+            "dashboard.view", "reviews.view", "reviews.moderate", "reviews.delete",
             "products.view", "stores.view", "services.view", "support.view",
         },
+    },
+    # --- Governance --------------------------------------------------------
+    {
+        "slug": "admin_manager",
+        "name": "Administrator Manager",
+        "description": "Invites administrators and decides what each of them may do. "
+        "Holds no access to orders, money or customer data.",
+        # Managing administrators was reachable only as Super Admin, so the
+        # choice was "run everything" or "cannot onboard a colleague". This role
+        # separates identity management from the business itself -- it can grant
+        # access to finance without being able to use it.
+        "codes": lambda: {"dashboard.view", "admins.view"},
+        "sensitive": (
+            "admins.invite", "admins.update", "admins.assign_roles",
+            "admins.manage_roles", "admins.manage_permissions", "admins.deactivate",
+        ),
+    },
+    {
+        "slug": "compliance_officer",
+        "name": "Compliance & Audit",
+        "description": "Reads the audit trail and the records behind it. Changes nothing, "
+        "anywhere -- which is what makes its account of events worth having.",
+        "codes": lambda: {
+            "dashboard.view", "audit_log.view", "analytics.view",
+            "orders.view", "products.view", "vendors.view", "finance.view_dashboard",
+        },
+        "sensitive": ("audit_log.export",),
     },
     {
         "slug": "analyst",
         "name": "Analyst (read only)",
-        "description": "Read access to dashboards and reports. Holds no permission that "
-        "changes a business record.",
-        "codes": lambda: {"dashboard.view", "analytics.view"}
-        | _view_only(("orders", "products", "vendors", "delivery")),
+        "description": "Reads dashboards and reports. Holds no permission that changes a "
+        "business record, and no access to customer identities.",
+        # Listed one by one rather than swept up by a "every action starting
+        # with view" helper, which is how this role came to hold
+        # `orders.view_customer_details` and `delivery.view_proof`: names,
+        # addresses and signatures that reporting does not need. Aggregates do
+        # not require knowing who bought what.
+        "codes": lambda: {
+            "dashboard.view", "analytics.view", "analytics.export",
+            "orders.view", "products.view", "vendors.view", "delivery.view",
+        },
     },
 )
 
@@ -360,12 +471,33 @@ def seed_default_roles(db: Session) -> dict[str, object]:
                 f"Role {spec['slug']!r} seeds permissions that are not in the catalogue: "
                 f"{sorted(unknown)}"
             )
-        leaked = codes & SENSITIVE_CODES
-        if leaked:
+        # Sensitive permissions are allowed only where the spec names them, one by
+        # one, in `sensitive`. The rule used to be a blanket ban, which read as
+        # caution but produced the opposite: a "Finance Manager" who could not
+        # approve a refund, a "Vendor Manager" who could not open the identity
+        # document they exist to verify. Every sensitive action was therefore
+        # reachable only as Super Admin or through `migrated_admin` and its 87
+        # permissions -- so the safe-looking rule pushed real operators onto the
+        # least-privileged option available, which was no privilege separation at
+        # all.
+        #
+        # Declaring them keeps the thing that mattered: nothing sensitive arrives
+        # by accident, and a reviewer can see exactly which roles carry what.
+        declared = set(spec.get("sensitive", ()))
+        undeclared = (codes & SENSITIVE_CODES) - declared
+        if undeclared:
             raise RuntimeError(
-                f"Recommended role {spec['slug']!r} must not seed sensitive permissions: "
-                f"{sorted(leaked)}"
+                f"Recommended role {spec['slug']!r} seeds sensitive permissions it does "
+                f"not declare: {sorted(undeclared)}. Add them to the role's `sensitive` "
+                "list if they are intended."
             )
+        stray = declared - SENSITIVE_CODES
+        if stray:
+            raise RuntimeError(
+                f"Role {spec['slug']!r} declares {sorted(stray)} as sensitive, but the "
+                "catalogue does not mark them so. Remove them from `sensitive`."
+            )
+        codes = codes | declared
         _, fresh, added = _ensure_role(db, spec, codes)
         if fresh:
             created.append(spec["slug"])

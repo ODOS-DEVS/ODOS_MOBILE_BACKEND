@@ -1,7 +1,9 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceOut
 
 
 class CategoryRead(BaseModel):
@@ -27,8 +29,8 @@ class ProductRead(BaseModel):
     subcategory: str | None = None
     category_slugs: list[str] | None = None
     subcategory_slugs: list[str] | None = None
-    price: int
-    old_price: int | None
+    price: PriceOut
+    old_price: OptionalPriceOut
     discount: str | None
     #: Whether a shopper may haggle. The vendor's floor, their quantity cap and
     #: everything else private about negotiation is deliberately absent — this
@@ -170,6 +172,10 @@ class StoreRead(BaseModel):
     whatsapp_url: str | None = None
     website_url: str | None = None
     email: str | None
+    #: The vendor chose to publish phone/email. When false both are returned
+    #: as null: approval used to copy the owner's login email and phone onto
+    #: the store, and they were shown to everyone (UX-023, decision D10).
+    contact_public: bool = False
     city: str | None
     region: str | None
     distance_km: str | None
@@ -229,6 +235,26 @@ class StoreRead(BaseModel):
     provider_service_areas: list[str] = Field(default_factory=list)
     provider_location_modes: list[str] = Field(default_factory=list)
     provider_portfolio_urls: list[str] = Field(default_factory=list)
+
+    #: Read off the row to decide visibility; never sent (D19).
+    contact_confirmed_at: datetime | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _hide_unpublished_contact(self) -> "StoreRead":
+        """Phone, email and a WhatsApp number are public only when the vendor
+        opted in (D10) *and* saved them in store settings (D19). Values copied
+        from the owner's login at approval were never confirmed and stay
+        private even with the switch on (UX-023 reopen)."""
+        if not (self.contact_public and self.contact_confirmed_at is not None):
+            self.phone = None
+            self.email = None
+            # Approval also copied the applicant's personal WhatsApp number
+            # into whatsapp_url. A bare number is a phone number and follows
+            # the same rule; a link the vendor set (wa.me/...) stays.
+            raw = (self.whatsapp_url or "").strip()
+            if raw and all(ch.isdigit() or ch in "+ -()" for ch in raw):
+                self.whatsapp_url = None
+        return self
 
     @field_validator(
         "provider_credentials",
@@ -354,9 +380,9 @@ class VendorCampaignSubmissionRead(BaseModel):
     product_title: str
     product_image_url: str | None = None
     #: The product's price today, for comparison against what was proposed.
-    current_price: int | None = None
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
+    current_price: OptionalPriceOut = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
     discount_percent: int | None = None
     vendor_note: str | None = None
     status: str
@@ -374,7 +400,7 @@ class VendorCampaignWorkspaceRead(BaseModel):
 
 class VendorCampaignSubmissionItem(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
-    proposed_price: int | None = Field(default=None, ge=1)
+    proposed_price: OptionalPriceIn = None
     vendor_note: str | None = Field(default=None, max_length=255)
 
 

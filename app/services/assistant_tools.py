@@ -167,7 +167,7 @@ def execute_assistant_tool(
                 store_name=store_name,
             )
             if max_price is not None:
-                filtered = [product for product in result.products if product.price <= int(max_price)]
+                filtered = [product for product in result.products if product.price <= float(max_price)]
                 if filtered:
                     result.products = filtered
             return {

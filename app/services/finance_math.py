@@ -11,6 +11,19 @@ def round_money(value: float) -> float:
     return round(float(value or 0), 2)
 
 
+#: Largest amount that can be stored as subunits.
+#:
+#: `payment_transactions.amount_subunit` is a Postgres `integer`, so it tops out at 2^31-1
+#: subunits -- GHS 21,474,836.47. Nothing checked this: a quotation sent for 99,999,999 was
+#: accepted, became a booking for that amount, and then checkout died inside `db.commit()`
+#: with `NumericValueOutOfRange: integer out of range` and returned 500 to the customer.
+#:
+#: A limit of the storage, not a judgement about how large a job may be -- which is why it is
+#: derived here rather than picked.
+MAX_SUBUNIT = 2**31 - 1
+MAX_AMOUNT = MAX_SUBUNIT / 100
+
+
 def amount_to_subunit(value: float) -> int:
     return int(round(float(value or 0) * 100))
 
@@ -120,11 +133,21 @@ def vendor_allocation_map(
     commission_rate: float | None = None,
     voucher_store_id: str | None = None,
 ) -> dict[uuid.UUID, dict[str, float]]:
+    """Each vendor's subtotal, discount share, gross, commission and net.
+
+    Orders placed since D11 carry each line's discount share, fixed at
+    creation; the vendor's share is just the sum over their lines. Older
+    orders are apportioned here, always over *every* vendor first and only
+    then narrowed to `vendor_scope`. Apportioning within the scope gave the
+    one vendor in scope the whole order discount when a package settled on
+    its own (BIZ-023).
+    """
+    from app.services.discount_allocation import has_stored_allocation
+
+    # Every vendor's subtotal; the scope is applied to the result at the end.
     grouped_subtotals: dict[uuid.UUID, float] = defaultdict(float)
     for item in order.items:
         if not item.vendor_user_id:
-            continue
-        if vendor_scope and item.vendor_user_id not in vendor_scope:
             continue
         grouped_subtotals[item.vendor_user_id] += float(item.line_total)
 
@@ -158,14 +181,23 @@ def vendor_allocation_map(
         else:
             eligible_by_vendor[vendor_user_id] = subtotal
 
-    discount_shares = _apportion_discount(
-        eligible_by_vendor,
-        discount_pool=discount_pool,
-        eligible_subtotal=eligible_subtotal,
-    )
+    if has_stored_allocation(order):
+        stored: dict[uuid.UUID, int] = defaultdict(int)
+        for item in order.items:
+            if item.vendor_user_id:
+                stored[item.vendor_user_id] += int(round(float(getattr(item, "vendor_discount_allocated", 0) or 0) * 100))
+        discount_shares = {vendor_id: pesewas / 100 for vendor_id, pesewas in stored.items()}
+    else:
+        discount_shares = _apportion_discount(
+            eligible_by_vendor,
+            discount_pool=discount_pool,
+            eligible_subtotal=eligible_subtotal,
+        )
 
     allocations: dict[uuid.UUID, dict[str, float]] = {}
     for vendor_user_id, subtotal in grouped_subtotals.items():
+        if vendor_scope and vendor_user_id not in vendor_scope:
+            continue
         discount_share = discount_shares.get(vendor_user_id, 0.0)
         gross_amount = max(subtotal - discount_share, 0.0)
         commission_amount = gross_amount * effective_commission_rate
@@ -181,30 +213,131 @@ def vendor_allocation_map(
     return allocations
 
 
+def voucher_store_id_for(db, order: Order) -> str | None:
+    """The store a store-scoped voucher on this order is limited to, if any.
+
+    One lookup for settlement, refunds and reversals, so none of them can
+    apportion the discount differently from the others (BIZ-006).
+    """
+    if not getattr(order, "voucher_id", None) or db is None:
+        return None
+    from app.models import Voucher
+
+    voucher = db.get(Voucher, order.voucher_id)
+    if voucher is not None and voucher.scope == "store" and voucher.store_id:
+        return voucher.store_id
+    return None
+
+
+def _line_vendor_discount(order: Order, order_item: OrderItem, *, voucher_store_id: str | None) -> float:
+    """This line's part of the vendor-funded discount -- the same figure settlement used.
+
+    The vendor's share comes from `vendor_allocation_map`, exactly as at
+    settlement, and is spread over that vendor's *eligible* lines by value: for
+    a store-scoped voucher only lines from that store absorb any of it.
+    """
+    stored_vendor_part = getattr(order_item, "vendor_discount_allocated", None)
+    if stored_vendor_part is not None:
+        return float(stored_vendor_part)
+    vendor_id = order_item.vendor_user_id
+    funded = vendor_funded_discount(order)
+    if funded <= 0:
+        return 0.0
+    if vendor_id is None:
+        subtotal = float(order.subtotal_amount or 0)
+        return (float(order_item.line_total) / subtotal) * funded if subtotal > 0 else 0.0
+    if voucher_store_id and order_item.store_id != voucher_store_id:
+        return 0.0
+    allocation = vendor_allocation_map(order, voucher_store_id=voucher_store_id).get(vendor_id)
+    if not allocation:
+        return 0.0
+    eligible_total = sum(
+        float(item.line_total)
+        for item in order.items
+        if item.vendor_user_id == vendor_id
+        and (not voucher_store_id or item.store_id == voucher_store_id)
+    )
+    if eligible_total <= 0:
+        return 0.0
+    return allocation["discount_share"] * float(order_item.line_total) / eligible_total
+
+
+def line_paid_amount(
+    order: Order,
+    order_item: OrderItem,
+    quantity: int,
+    *,
+    voucher_store_id: str | None = None,
+    units_before: int = 0,
+) -> float:
+    """What the shopper actually paid for `quantity` units of this line (BIZ-005).
+
+    Line value, less this line's share of the vendor-funded discount (as
+    settled) and of any platform-funded discount (spread over the basket by
+    value). Delivery is not included: it is refunded by policy, not per item.
+    """
+    from app.services.discount_allocation import to_pesewas, units_portion
+
+    line_total = float(order_item.line_total or 0)
+    stored_discount = getattr(order_item, "discount_allocated", None)
+    if stored_discount is not None:
+        paid_for_line = max(line_total - float(stored_discount), 0.0)
+    else:
+        vendor_part = _line_vendor_discount(order, order_item, voucher_store_id=voucher_store_id)
+        platform_pool = max(float(order.discount_amount or 0) - vendor_funded_discount(order), 0.0)
+        subtotal = float(order.subtotal_amount or 0)
+        platform_part = (line_total / subtotal) * platform_pool if subtotal > 0 else 0.0
+        paid_for_line = max(line_total - vendor_part - platform_part, 0.0)
+    # Cumulative over the line's earlier returns, so unit-by-unit returns add
+    # up to exactly what was paid (BIZ-027).
+    pesewas = units_portion(
+        to_pesewas(paid_for_line), int(order_item.quantity or 1), quantity, units_before=units_before
+    )
+    return pesewas / 100
+
+
 def return_reversal_breakdown(
     order: Order,
     order_item: OrderItem,
     quantity: int,
     *,
     commission_rate: float | None = None,
+    voucher_store_id: str | None = None,
+    units_before: int = 0,
 ) -> dict[str, float]:
+    """What to take back from the vendor for returned units.
+
+    Exactly what settlement credited for them: the line's gross after its share
+    of the vendor-funded discount from the same `vendor_allocation_map` call.
+    It used to spread the discount over the whole basket, ignoring a
+    store-scoped voucher, so the store that funded the voucher was charged for
+    another store's share and the other store kept part of a refunded sale
+    (BIZ-006).
+    """
     effective_commission_rate = (
         float(settings.vendor_commission_rate)
         if commission_rate is None
         else float(commission_rate)
     )
-    line_discount_share = 0.0
-    funded_discount = vendor_funded_discount(order)
-    if order.subtotal_amount > 0 and funded_discount > 0:
-        line_discount_share = (
-            (float(order_item.line_total) / float(order.subtotal_amount))
-            * funded_discount
-        )
+    line_discount_share = _line_vendor_discount(order, order_item, voucher_store_id=voucher_store_id)
+
+    from app.services.discount_allocation import amount_for_units, to_pesewas
 
     gross_line_amount = max(float(order_item.line_total) - line_discount_share, 0.0)
-    quantity_ratio = quantity / max(order_item.quantity, 1)
-    refund_gross_amount = round_money(gross_line_amount * quantity_ratio)
-    refund_commission_amount = round_money(refund_gross_amount * effective_commission_rate)
+    line_quantity = max(int(order_item.quantity or 1), 1)
+    gross_pesewas = to_pesewas(gross_line_amount)
+
+    # Cumulative, like refunds: consecutive partial returns add up to exactly
+    # the line's settled gross, and commission follows the same running total.
+    def _gross(units: int) -> int:
+        return amount_for_units(gross_pesewas, line_quantity, units)
+
+    def _commission(units: int) -> int:
+        return int(round(_gross(units) * effective_commission_rate))
+
+    after = units_before + quantity
+    refund_gross_amount = (_gross(after) - _gross(units_before)) / 100
+    refund_commission_amount = (_commission(after) - _commission(units_before)) / 100
     refund_net_amount = round_money(max(refund_gross_amount - refund_commission_amount, 0.0))
     return {
         "gross_amount": refund_gross_amount,

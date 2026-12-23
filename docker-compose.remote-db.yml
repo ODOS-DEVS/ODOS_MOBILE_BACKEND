@@ -1,0 +1,43 @@
+# Opt-in override: point the local stack at a REMOTE database.
+#
+#   DATABASE_URL='postgresql+psycopg://...' \
+#     docker compose -f docker-compose.yml -f docker-compose.remote-db.yml up
+#
+# --- When this is the right tool ---
+#
+# Restoring and inspecting a sanitised production dump, or reproducing a bug that only appears
+# against real-shaped data. That is the whole list.
+#
+# --- Why it is a separate file ---
+#
+# docker-compose.yml hardcodes DATABASE_URL to the local postgres service so that an inherited
+# environment variable cannot silently repoint local development at a hosted database. This
+# project has already had a staging box run against the production database for exactly that
+# kind of reason (docs/DEPLOYMENT.md, "Edit variables one row at a time").
+#
+# Keeping the escape hatch in its own file means using it is a visible, deliberate act that
+# shows up in the command you typed, rather than a default you can drift into.
+#
+# --- Before you use it ---
+#
+# Read the connection string you are about to pass. If it is production's, stop: you now have a
+# local API with --reload, a Celery worker and a beat scheduler running twelve periodic jobs
+# against live customer data. Those jobs reconcile payments, approve returns and escalate
+# refunds. None of that is reversible from here.
+#
+# The local postgres service still starts (it is cheap and keeps `make db-shell` working for
+# the local database) but nothing points at it while this override is in effect.
+
+services:
+  migrate:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the remote connection string}
+  api:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the remote connection string}
+  worker:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the remote connection string}
+  beat:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the remote connection string}

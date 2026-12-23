@@ -334,3 +334,29 @@ def limit_assistant_chat(request: Request, user: User | None) -> None:
             )
         ]
     )
+
+
+def limit_chat_message(user: User) -> None:
+    """How fast one account may post into chat threads.
+
+    Chat was the one write path with no ceiling at all: 25 messages sent
+    concurrently were all accepted, so a single account could flood a vendor's
+    inbox -- or a vendor a shopper's -- at whatever rate it could open
+    connections.
+
+    Two windows, both set well above how fast a person actually talks. A burst
+    of 20 in a minute covers a rapid back-and-forth and someone sending several
+    short lines in a row; 400 an hour covers a support agent working a queue all
+    day. Neither is reachable by typing, and both stop a script.
+
+    Per account rather than per thread on purpose: the harm is one sender
+    flooding, and a per-thread limit would just be worked around by spreading
+    the same volume across threads.
+    """
+    user_id = str(user.id)
+    enforce_rate_limits_with_memory_fallback(
+        [
+            RateLimitRule("chat:message:user:minute", user_id, 20, 60),
+            RateLimitRule("chat:message:user:hour", user_id, 400, 3600),
+        ]
+    )

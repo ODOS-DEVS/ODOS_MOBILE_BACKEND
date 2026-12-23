@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.order_cancellation_controller import (
     decide_cancellation,
@@ -21,6 +22,7 @@ from app.controllers.order_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.helpers.request_models import validated_from
 from app.models import User
 from app.schemas.order import (
     OrderCancellationDecision,
@@ -206,7 +208,8 @@ async def create_order_return_request(
             if getattr(upload, "filename", None)
         ]
         evidence_image_urls = await save_image_uploads(uploads, folder="returns/evidence")
-        payload = ReturnRequestCreate.model_validate(
+        payload = validated_from(
+            ReturnRequestCreate,
             {
                 "order_item_id": form_data.get("order_item_id"),
                 "request_type": form_data.get("request_type"),
@@ -217,9 +220,10 @@ async def create_order_return_request(
             }
         )
     else:
-        payload = ReturnRequestCreate.model_validate(await request.json())
+        payload = validated_from(ReturnRequestCreate, await request.json())
 
-    return create_return_request(db, current_user, order_id, payload)
+    # Blocking database work: off the event loop (INT-009).
+    return await run_in_threadpool(create_return_request, db, current_user, order_id, payload)
 
 
 @router.delete("/{order_id}", response_model=MessageResponse)

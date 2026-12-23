@@ -66,7 +66,7 @@ class TestIdempotency:
     def test_settlement_short_circuits_an_already_paid_booking(self):
         """KutanaPay retries deliveries; the second must not double-book."""
         src = inspect.getsource(bpc.apply_verified_booking_payment)
-        assert 'payment_status == "paid"' in src
+        assert 'payment_status in ("paid", "refunded")' in src
 
     def test_settlement_locks_the_booking_row(self):
         """A webhook racing the customer's return must serialise."""

@@ -14,7 +14,7 @@ from app.services.vendor_analytics_service import (
 )
 
 
-async def _get_vendor_store_id(db: Session, vendor_user: User) -> str:
+def _get_vendor_store_id(db: Session, vendor_user: User) -> str:
     """Get the store ID for a vendor user.
 
     Security: Ensures this is a valid vendor with a store.
@@ -45,7 +45,7 @@ async def _get_vendor_store_id(db: Session, vendor_user: User) -> str:
     return store.id
 
 
-async def get_vendor_voucher_analytics_endpoint(
+def get_vendor_voucher_analytics_endpoint(
     db: Session,
     vendor_user: User,
     days: int = 30,
@@ -55,11 +55,11 @@ async def get_vendor_voucher_analytics_endpoint(
     Shows: Views, Clicks, Conversions per voucher.
     Security: Only shows vouchers from this vendor's store.
     """
-    vendor_store_id = await _get_vendor_store_id(db, vendor_user)
-    return await get_vendor_voucher_analytics(db, vendor_store_id, days=days)
+    vendor_store_id = _get_vendor_store_id(db, vendor_user)
+    return get_vendor_voucher_analytics(db, vendor_store_id, days=days)
 
 
-async def get_vendor_campaign_analytics_endpoint(
+def get_vendor_campaign_analytics_endpoint(
     db: Session,
     vendor_user: User,
     days: int = 30,
@@ -69,11 +69,11 @@ async def get_vendor_campaign_analytics_endpoint(
     Shows: Views, Clicks, Conversions per campaign.
     Security: Only shows campaigns assigned to this vendor's store.
     """
-    vendor_store_id = await _get_vendor_store_id(db, vendor_user)
-    return await get_vendor_campaign_analytics(db, vendor_store_id, days=days)
+    vendor_store_id = _get_vendor_store_id(db, vendor_user)
+    return get_vendor_campaign_analytics(db, vendor_store_id, days=days)
 
 
-async def get_vendor_promo_overview_endpoint(
+def get_vendor_promo_overview_endpoint(
     db: Session,
     vendor_user: User,
     days: int = 30,
@@ -85,11 +85,11 @@ async def get_vendor_promo_overview_endpoint(
     """
     from app.services.promo_analytics_service import build_overview
 
-    store_id = await _get_vendor_store_id(db, vendor_user)
+    store_id = _get_vendor_store_id(db, vendor_user)
     return build_overview(db, days=days, store_id=store_id)
 
 
-async def get_vendor_promo_timeseries_endpoint(
+def get_vendor_promo_timeseries_endpoint(
     db: Session,
     vendor_user: User,
     entity_type: str,
@@ -103,7 +103,7 @@ async def get_vendor_promo_timeseries_endpoint(
         voucher_ids_for_store,
     )
 
-    store_id = await _get_vendor_store_id(db, vendor_user)
+    store_id = _get_vendor_store_id(db, vendor_user)
     if entity_type == "campaign":
         owned = campaign_ids_for_store(db, store_id)
     elif entity_type == "voucher":
@@ -129,7 +129,7 @@ async def get_vendor_promo_timeseries_endpoint(
     )
 
 
-async def get_vendor_promo_leaderboard_endpoint(
+def get_vendor_promo_leaderboard_endpoint(
     db: Session,
     vendor_user: User,
     entity_type: str,
@@ -143,7 +143,7 @@ async def get_vendor_promo_leaderboard_endpoint(
         voucher_ids_for_store,
     )
 
-    store_id = await _get_vendor_store_id(db, vendor_user)
+    store_id = _get_vendor_store_id(db, vendor_user)
     if entity_type == "campaign":
         owned = campaign_ids_for_store(db, store_id)
     elif entity_type == "voucher":
