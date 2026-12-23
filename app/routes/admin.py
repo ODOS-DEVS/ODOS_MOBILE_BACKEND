@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from app.controllers.admin.account_closure import close_vendor_account
@@ -1913,6 +1913,23 @@ def patch_order_status(
     db: Session = Depends(get_db),
 ):
     return update_admin_order_status(db, current_user, order_id, payload)
+
+
+class _ForceDeliverBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post("/orders/{order_id}/force-deliver", response_model=AdminOrderRead)
+def post_force_deliver_order(
+    order_id: str,
+    payload: _ForceDeliverBody,
+    current_user: RequireOrderUpdate,
+    db: Session = Depends(get_db),
+):
+    """Mark an order delivered that never went through dispatch (D17). Audited; needs orders.cancel."""
+    from app.controllers.admin.commerce import force_deliver_admin_order
+
+    return force_deliver_admin_order(db, current_user, order_id, payload.reason)
 
 
 @router.get("/returns", response_model=AdminPageRead[AdminReturnRequestRead])

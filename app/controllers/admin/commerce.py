@@ -516,6 +516,40 @@ def update_admin_return_request(
     return _serialize_return_request(db, result.request)
 
 
+def force_deliver_admin_order(db: Session, current_user: User, order_id: str, reason: str) -> AdminOrderRead:
+    """The audited override for an order that never went through dispatch (D17).
+
+    Needs `orders.cancel`-level trust, because it settles vendors for goods
+    the system never saw leave the shop. The reason is mandatory and lands in
+    the order timeline, the admin audit log and the shopper's notice.
+    """
+    from app.services.admin_rbac import has_permission
+
+    require_admin(current_user)
+    if not has_permission(db, current_user, "orders.cancel"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="You don't have permission to force-complete orders.")
+    existing = db.scalar(select(Order).where(Order.id == order_id))
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+    before_status = existing.vendor_status
+    order, _changed = admin_override_deliver(db, current_user, order_id, reason=reason, allow_undispatched=True)
+    db.commit()
+    db.refresh(order)
+    from app.controllers.order_controller import _broadcast_order_realtime
+
+    _broadcast_order_realtime(db, order)
+    log_admin_order_status_change(
+        db,
+        admin_user=current_user,
+        order_id=str(order.id),
+        order_number=order.order_number,
+        before_status=before_status,
+        after_status="delivered (forced)",
+    )
+    return _serialize_order(db, order)
+
+
 def update_admin_order_status(
     db: Session,
     current_user: User,
