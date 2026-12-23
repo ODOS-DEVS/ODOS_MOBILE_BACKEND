@@ -27,9 +27,13 @@ _CODE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 
 
 def outbox_is_active() -> bool:
-    if settings.environment_is_production:
-        return False
-    return settings.email_outbox_enabled or settings.coolify_branch.strip().lower() == "staging"
+    return settings.outbox_is_active
+
+
+def store_text(*, phone_number: str, message: str) -> None:
+    """A text message staging kept instead of sending."""
+    store_email(to_email=phone_number, to_name=None, subject=f"Text message: {message[:80]}",
+                text_content=message, html_content="")
 
 
 def store_email(*, to_email: str, to_name: str | None, subject: str, text_content: str, html_content: str) -> None:

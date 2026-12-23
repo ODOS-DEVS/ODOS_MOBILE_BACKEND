@@ -164,6 +164,12 @@ def send_phone_verification_code(*, phone_number: str, code: str) -> None:
             ) from exc
         return
 
+    from app.services.email_outbox import outbox_is_active, store_text
+
+    if outbox_is_active():
+        store_text(phone_number=phone_number, message=f"Your ODOS verification code is {code}.")
+        return
+
     logger.info(
         "ODOS phone verification code for %s: %s",
         phone_number,

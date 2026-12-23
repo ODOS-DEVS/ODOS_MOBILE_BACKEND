@@ -60,3 +60,22 @@ def test_the_outbox_keeps_only_the_latest(monkeypatch, outbox_db):
         email_outbox.store_email(to_email=f"keep-{n}@x", to_name=None, subject=str(n),
                                  text_content="", html_content="")
     assert len(email_outbox.list_emails(to="keep-")) <= 3
+
+
+def test_staging_keeps_phone_codes_and_texts_instead_of_sending_them(monkeypatch, outbox_db):
+    from app.services import arkesel_service, sms_service
+
+    monkeypatch.setattr(settings, "coolify_branch", "staging")
+    monkeypatch.setattr(settings, "arkesel_api_key", "configured")
+    monkeypatch.setattr(settings, "arkesel_sender_id", "ODOS")
+    monkeypatch.setattr(arkesel_service.httpx, "post", lambda *a, **k: pytest.fail("sent a real text"))
+
+    # Arkesel looks configured, but staging must not use it: codes are local.
+    assert settings.arkesel_is_configured is False
+
+    sms_service.send_phone_verification_code(phone_number="0200000999", code="551177")
+    arkesel_service.send_sms(phone_number="0200000999", message="Order ORD-1 is on its way")
+
+    mails = email_outbox.list_emails(to="0200000999")
+    assert {m["code"] for m in mails} >= {"551177"}
+    assert any("on its way" in m["text"] for m in mails)

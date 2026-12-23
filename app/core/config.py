@@ -331,7 +331,21 @@ class Settings(BaseSettings):
         )
 
     @property
+    def outbox_is_active(self) -> bool:
+        """Staging keeps email and texts in the admin outbox instead of sending them.
+
+        Never in production, whatever EMAIL_OUTBOX_ENABLED says.
+        """
+        if self.environment_is_production:
+            return False
+        return self.email_outbox_enabled or self.coolify_branch.strip().lower() == "staging"
+
+    @property
     def arkesel_is_configured(self) -> bool:
+        # With the outbox on, phone codes are generated and checked locally and
+        # land in the outbox, and no real text reaches anyone's phone from a test.
+        if self.outbox_is_active:
+            return False
         return bool(
             self.arkesel_api_key.strip()
             and self.arkesel_sender_id.strip()
