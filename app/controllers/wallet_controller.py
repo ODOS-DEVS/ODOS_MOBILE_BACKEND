@@ -41,6 +41,7 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.services import wallet_idempotency
 from app.services.email_service import send_admin_withdrawal_request_email
 from app.services.finance_math import return_reversal_breakdown, vendor_allocation_map
 from app.services.finance_math import round_money as _round_money
@@ -531,11 +532,20 @@ def settle_vendor_wallets_for_order(
 
     changed_vendor_ids: set[uuid.UUID] = set()
     for vendor_user_id, allocation in allocations.items():
+        # Lock first, then look (D22). The check used to run before the wallet
+        # lock, so two settlements racing on one order could both see "not
+        # settled" and both credit; after the lock, a settlement committed by
+        # the request we waited on is visible. The unique key backs it up.
+        wallet = _lock_vendor_wallet(db, vendor_user_id)
+        key = wallet_idempotency.sale_settlement(order.id, vendor_user_id)
         existing_transaction = db.scalar(
             select(VendorWalletTransaction.id).where(
-                VendorWalletTransaction.vendor_user_id == vendor_user_id,
-                VendorWalletTransaction.order_id == order.id,
-                VendorWalletTransaction.kind == "sale_settlement",
+                (VendorWalletTransaction.idempotency_key == key)
+                | (
+                    (VendorWalletTransaction.vendor_user_id == vendor_user_id)
+                    & (VendorWalletTransaction.order_id == order.id)
+                    & (VendorWalletTransaction.kind == "sale_settlement")
+                )
             )
         )
         if existing_transaction:
@@ -544,7 +554,6 @@ def settle_vendor_wallets_for_order(
         delivery_fee = _round_money(delivery_fees.get(vendor_user_id, 0.0))
         credited_amount = _round_money(allocation["net_amount"] + delivery_fee)
 
-        wallet = _lock_vendor_wallet(db, vendor_user_id)
         wallet.available_balance = _round_money(
             wallet.available_balance + credited_amount
         )
@@ -561,6 +570,7 @@ def settle_vendor_wallets_for_order(
                 vendor_user_id=vendor_user_id,
                 order_id=order.id,
                 kind="sale_settlement",
+                idempotency_key=key,
                 title=f"Order #{order.order_number} settled",
                 amount=credited_amount,
                 gross_amount=allocation["gross_amount"],
@@ -784,11 +794,17 @@ def reverse_vendor_wallet_for_return_request(
     if not existing_sale_settlement:
         return None
 
+    # Lock, then look (D22): see settle_vendor_wallets_for_order.
+    _lock_vendor_wallet(db, order_item.vendor_user_id)
+    reversal_key = wallet_idempotency.refund_reversal(request.id, order_item.vendor_user_id)
     existing_transaction = db.scalar(
         select(VendorWalletTransaction.id).where(
-            VendorWalletTransaction.vendor_user_id == order_item.vendor_user_id,
-            VendorWalletTransaction.return_request_id == request.id,
-            VendorWalletTransaction.kind == "refund_reversal",
+            (VendorWalletTransaction.idempotency_key == reversal_key)
+            | (
+                (VendorWalletTransaction.vendor_user_id == order_item.vendor_user_id)
+                & (VendorWalletTransaction.return_request_id == request.id)
+                & (VendorWalletTransaction.kind == "refund_reversal")
+            )
         )
     )
     if existing_transaction:
@@ -829,6 +845,7 @@ def reverse_vendor_wallet_for_return_request(
             order_id=order.id,
             return_request_id=request.id,
             kind="refund_reversal",
+            idempotency_key=reversal_key,
             title=f"Refund reversal for order #{order.order_number}",
             amount=-refund_net_amount,
             gross_amount=refund_gross_amount,

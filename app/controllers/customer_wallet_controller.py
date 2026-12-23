@@ -60,6 +60,7 @@ from app.services.paystack_service import initialize_transaction, verify_transac
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import send_wallet_topup_confirmation_sms
 from app.services.money_text import cedis
+from app.services import wallet_idempotency
 
 logger = logging.getLogger(__name__)
 
@@ -224,19 +225,23 @@ def credit_customer_wallet_for_order_refund(
     # The refund row is locked and status-guarded by the caller, so a double credit
     # should be impossible. This is the same belt-and-braces the return path keeps:
     # money is the one place worth checking twice.
+    # Lock, then look (D22): a credit committed by a request we waited on is
+    # visible after the wallet lock. The unique key is the floor under it.
+    wallet = get_or_create_customer_wallet_for_update(db, user.id)
+    key = wallet_idempotency.order_refund(refund.id)
     already = db.scalar(
         select(CustomerWalletTransaction.id).where(
-            CustomerWalletTransaction.kind == "credit_order_refund",
-            # as_string, not astext: metadata_json is JSON rather than JSONB, and astext
-            # is a JSONB-only operator that raises AttributeError before any SQL runs.
-            CustomerWalletTransaction.metadata_json["order_refund_id"].as_string()
-            == str(refund.id),
+            (CustomerWalletTransaction.idempotency_key == key)
+            | (
+                (CustomerWalletTransaction.kind == "credit_order_refund")
+                # as_string, not astext: metadata_json is JSON rather than JSONB, and astext
+                # is a JSONB-only operator that raises AttributeError before any SQL runs.
+                & (CustomerWalletTransaction.metadata_json["order_refund_id"].as_string() == str(refund.id))
+            )
         )
     )
     if already:
         return None
-
-    wallet = get_or_create_customer_wallet_for_update(db, user.id)
     wallet.available_balance = round_money(wallet.available_balance + amount)
     wallet.lifetime_refunds = round_money(wallet.lifetime_refunds + amount)
 
@@ -245,6 +250,7 @@ def credit_customer_wallet_for_order_refund(
         user_id=user.id,
         order_id=order.id,
         kind="credit_order_refund",
+        idempotency_key=key,
         title=f"Refund for order {order.order_number}",
         amount=amount,
         balance_after=wallet.available_balance,
@@ -302,16 +308,20 @@ def credit_customer_wallet_for_return(
     if refund_amount <= 0:
         return None
 
+    # Lock, then look (D22).
+    wallet = get_or_create_customer_wallet_for_update(db, user.id)
+    key = wallet_idempotency.return_credit(request.id)
     existing_transaction = db.scalar(
         select(CustomerWalletTransaction.id).where(
-            CustomerWalletTransaction.return_request_id == request.id,
-            CustomerWalletTransaction.kind == "credit_return",
+            (CustomerWalletTransaction.idempotency_key == key)
+            | (
+                (CustomerWalletTransaction.return_request_id == request.id)
+                & (CustomerWalletTransaction.kind == "credit_return")
+            )
         )
     )
     if existing_transaction:
-        return get_or_create_customer_wallet(db, user.id)
-
-    wallet = get_or_create_customer_wallet_for_update(db, user.id)
+        return wallet
     wallet.available_balance = round_money(wallet.available_balance + refund_amount)
     wallet.lifetime_refunds = round_money(wallet.lifetime_refunds + refund_amount)
 
@@ -322,6 +332,7 @@ def credit_customer_wallet_for_return(
             order_id=order.id,
             return_request_id=request.id,
             kind="credit_return",
+            idempotency_key=key,
             title=f"Refund for {order_item.title}",
             amount=refund_amount,
             balance_after=wallet.available_balance,
