@@ -698,7 +698,12 @@ def reverse_vendor_wallet_for_return_request(
         return None
 
     order = request.order
-    reversal = return_reversal_breakdown(order, order_item, request.quantity)
+    # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
+    from app.services.finance_math import voucher_store_id_for
+
+    reversal = return_reversal_breakdown(
+        order, order_item, request.quantity, voucher_store_id=voucher_store_id_for(db, order)
+    )
     refund_gross_amount = reversal["gross_amount"]
     refund_commission_amount = reversal["commission_amount"]
     refund_net_amount = reversal["net_amount"]
