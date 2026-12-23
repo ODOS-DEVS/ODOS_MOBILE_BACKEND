@@ -225,6 +225,21 @@ def _load_return_request_for_update(db: Session, request_id: str) -> ReturnReque
     )
 
 
+def units_refunded_before(db: Session, order_item_id, *, exclude_request_id=None) -> int:
+    """Units of this line already refunded through other returns.
+
+    Refunds and vendor reversals are computed cumulatively from it, so
+    consecutive partial returns add up to exactly the line (BIZ-027).
+    """
+    query = select(func.coalesce(func.sum(ReturnRequest.quantity), 0)).where(
+        ReturnRequest.order_item_id == order_item_id,
+        ReturnRequest.status == "refunded",
+    )
+    if exclude_request_id is not None:
+        query = query.where(ReturnRequest.id != exclude_request_id)
+    return int(db.scalar(query) or 0)
+
+
 def _refund_ceiling(db: Session, request: ReturnRequest) -> float:
     """Most this return may refund: paid-for value of the units, within what is left of the order."""
     from app.services.finance_math import line_paid_amount, round_money, voucher_store_id_for
@@ -235,7 +250,11 @@ def _refund_ceiling(db: Session, request: ReturnRequest) -> float:
     if order is None or item is None:
         return round_money(float(item.unit_price) * request.quantity) if item is not None else 0.0
     paid_for_units = line_paid_amount(
-        order, item, request.quantity, voucher_store_id=voucher_store_id_for(db, order)
+        order,
+        item,
+        request.quantity,
+        voucher_store_id=voucher_store_id_for(db, order),
+        units_before=units_refunded_before(db, item.id, exclude_request_id=request.id),
     )
     already_returned = float(
         db.scalar(

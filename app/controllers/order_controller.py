@@ -1097,9 +1097,14 @@ def create_return_request(
         # order refunded at unit price paid out more than the shopper spent,
         # straight into a spendable wallet (BIZ-005).
         from app.services.finance_math import line_paid_amount, voucher_store_id_for
+        from app.services.return_request_service import units_refunded_before
 
         refund_amount = line_paid_amount(
-            order, order_item, payload.quantity, voucher_store_id=voucher_store_id_for(db, order)
+            order,
+            order_item,
+            payload.quantity,
+            voucher_store_id=voucher_store_id_for(db, order),
+            units_before=units_refunded_before(db, order_item.id),
         )
 
     return_request = ReturnRequest(

@@ -415,8 +415,14 @@ def record_refund_adjustments(
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
 
+    from app.services.return_request_service import units_refunded_before
+
     breakdown = return_reversal_breakdown(
-        order, order_item, request.quantity, voucher_store_id=voucher_store_id_for(db, order)
+        order,
+        order_item,
+        request.quantity,
+        voucher_store_id=voucher_store_id_for(db, order),
+        units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
     )
     refund_amount = round_money(request.refund_amount or 0)
 

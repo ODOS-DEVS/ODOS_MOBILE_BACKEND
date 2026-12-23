@@ -268,6 +268,7 @@ def line_paid_amount(
     quantity: int,
     *,
     voucher_store_id: str | None = None,
+    units_before: int = 0,
 ) -> float:
     """What the shopper actually paid for `quantity` units of this line (BIZ-005).
 
@@ -275,14 +276,24 @@ def line_paid_amount(
     settled) and of any platform-funded discount (spread over the basket by
     value). Delivery is not included: it is refunded by policy, not per item.
     """
+    from app.services.discount_allocation import to_pesewas, units_portion
+
     line_total = float(order_item.line_total or 0)
-    vendor_part = _line_vendor_discount(order, order_item, voucher_store_id=voucher_store_id)
-    platform_pool = max(float(order.discount_amount or 0) - vendor_funded_discount(order), 0.0)
-    subtotal = float(order.subtotal_amount or 0)
-    platform_part = (line_total / subtotal) * platform_pool if subtotal > 0 else 0.0
-    paid_for_line = max(line_total - vendor_part - platform_part, 0.0)
-    ratio = min(max(quantity, 0) / max(int(order_item.quantity or 1), 1), 1.0)
-    return round_money(paid_for_line * ratio)
+    stored_discount = getattr(order_item, "discount_allocated", None)
+    if stored_discount is not None:
+        paid_for_line = max(line_total - float(stored_discount), 0.0)
+    else:
+        vendor_part = _line_vendor_discount(order, order_item, voucher_store_id=voucher_store_id)
+        platform_pool = max(float(order.discount_amount or 0) - vendor_funded_discount(order), 0.0)
+        subtotal = float(order.subtotal_amount or 0)
+        platform_part = (line_total / subtotal) * platform_pool if subtotal > 0 else 0.0
+        paid_for_line = max(line_total - vendor_part - platform_part, 0.0)
+    # Cumulative over the line's earlier returns, so unit-by-unit returns add
+    # up to exactly what was paid (BIZ-027).
+    pesewas = units_portion(
+        to_pesewas(paid_for_line), int(order_item.quantity or 1), quantity, units_before=units_before
+    )
+    return pesewas / 100
 
 
 def return_reversal_breakdown(
@@ -292,6 +303,7 @@ def return_reversal_breakdown(
     *,
     commission_rate: float | None = None,
     voucher_store_id: str | None = None,
+    units_before: int = 0,
 ) -> dict[str, float]:
     """What to take back from the vendor for returned units.
 
@@ -309,10 +321,23 @@ def return_reversal_breakdown(
     )
     line_discount_share = _line_vendor_discount(order, order_item, voucher_store_id=voucher_store_id)
 
+    from app.services.discount_allocation import amount_for_units, to_pesewas
+
     gross_line_amount = max(float(order_item.line_total) - line_discount_share, 0.0)
-    quantity_ratio = quantity / max(order_item.quantity, 1)
-    refund_gross_amount = round_money(gross_line_amount * quantity_ratio)
-    refund_commission_amount = round_money(refund_gross_amount * effective_commission_rate)
+    line_quantity = max(int(order_item.quantity or 1), 1)
+    gross_pesewas = to_pesewas(gross_line_amount)
+
+    # Cumulative, like refunds: consecutive partial returns add up to exactly
+    # the line's settled gross, and commission follows the same running total.
+    def _gross(units: int) -> int:
+        return amount_for_units(gross_pesewas, line_quantity, units)
+
+    def _commission(units: int) -> int:
+        return int(round(_gross(units) * effective_commission_rate))
+
+    after = units_before + quantity
+    refund_gross_amount = (_gross(after) - _gross(units_before)) / 100
+    refund_commission_amount = (_commission(after) - _commission(units_before)) / 100
     refund_net_amount = round_money(max(refund_gross_amount - refund_commission_amount, 0.0))
     return {
         "gross_amount": refund_gross_amount,
