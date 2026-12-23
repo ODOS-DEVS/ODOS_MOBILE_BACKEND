@@ -52,6 +52,7 @@ from app.services.email_service import (
     send_admin_return_request_email,
 )
 from app.services.inventory_service import SELLABLE_STORE_STATUSES, available_product_ids
+from app.services.money_text import cedis
 from app.services.order_package_service import (
     build_packages_for_order,
     ensure_packages,
@@ -73,7 +74,6 @@ from app.services.push_service import (
 )
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms, send_order_payment_confirmation_sms
-from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 OPEN_RETURN_REQUEST_STATUSES = {"requested", "under_review", "approved"}
@@ -944,8 +944,8 @@ def _why_the_price_differs(db: Session, user: User, item, pricing) -> str:
     agreement at exactly this cart price exists, it names what is wrong with
     it. The generic sentence stays for a real list-price change.
     """
-    from app.models.negotiation import AgreementStatus, NegotiationAgreement
     from app.models.catalog import Product
+    from app.models.negotiation import AgreementStatus, NegotiationAgreement
 
     generic = "Some item prices changed. Refresh your cart and try again."
     try:

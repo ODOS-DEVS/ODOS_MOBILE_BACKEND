@@ -37,6 +37,7 @@ from app.schemas.customer_wallet import (
     WalletCheckoutRead,
 )
 from app.schemas.order import OrderRead
+from app.services import wallet_idempotency
 from app.services.finance_math import amount_to_subunit, round_money
 from app.services.kutanapay_service import (
     create_checkout as kutanapay_create_checkout,
@@ -56,11 +57,10 @@ from app.services.kutanapay_service import (
 from app.services.kutanapay_service import (
     parse_amount_to_subunit as kutanapay_parse_amount_to_subunit,
 )
+from app.services.money_text import cedis
 from app.services.paystack_service import initialize_transaction, verify_transaction
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import send_wallet_topup_confirmation_sms
-from app.services.money_text import cedis
-from app.services import wallet_idempotency
 
 logger = logging.getLogger(__name__)
 

@@ -81,12 +81,11 @@ def _notification_events_query(user: User):
     for every event already in the table without a backfill, and stays correct
     the moment a vendor is approved or suspended.
     """
-    query = (
+    return (
         select(NotificationEvent)
         .where(NotificationEvent.user_id == user.id, *_audience_filter(user))
         .order_by(NotificationEvent.created_at.desc())
     )
-    return query
 
 
 def _audience_filter(user: User) -> tuple:

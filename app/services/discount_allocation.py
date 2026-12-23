@@ -49,7 +49,7 @@ def split_pesewas(pool: int, weights: dict[object, int]) -> dict[object, int]:
     weights = {key: weight for key, weight in weights.items() if weight > 0}
     total = sum(weights.values())
     if pool <= 0 or total <= 0:
-        return {key: 0 for key in weights}
+        return dict.fromkeys(weights, 0)
     pool = min(pool, total)
     shares: dict[object, int] = {}
     remainders: list[tuple[int, int, object]] = []
@@ -107,7 +107,7 @@ def allocate_order_discounts(db: Session, order: Order) -> None:
             except ValueError:
                 voucher = None
 
-        def eligible(item: OrderItem) -> bool:
+        def eligible(item: OrderItem, voucher: Voucher | None = voucher) -> bool:
             if voucher is None:
                 return True
             return _line_is_eligible(

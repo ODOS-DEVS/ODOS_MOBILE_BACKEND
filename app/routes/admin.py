@@ -3,10 +3,10 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from starlette.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.admin.account_closure import close_vendor_account
 from app.controllers.admin_controller import (
@@ -15,6 +15,7 @@ from app.controllers.admin_controller import (
     archive_admin_voucher,
     bootstrap_first_admin,
     bulk_generate_admin_vouchers,
+    cancel_suspended_vendor_open_orders,
     create_admin_category,
     create_admin_flash_sale_event,
     create_admin_market,
@@ -78,7 +79,6 @@ from app.controllers.admin_controller import (
     update_admin_user_permission,
     update_admin_user_status,
     update_admin_vendor_status,
-    cancel_suspended_vendor_open_orders,
     update_admin_voucher,
 )
 from app.controllers.admin_metrics_controller import (
@@ -191,10 +191,10 @@ from app.schemas.admin import (
     AdminUserDetailRead,
     AdminUserRead,
     AdminUserStatusUpdate,
-    AdminVendorRead,
-    AdminVendorStatusUpdate,
     AdminVendorOpenOrdersCancelRead,
     AdminVendorOpenOrdersCancelRequest,
+    AdminVendorRead,
+    AdminVendorStatusUpdate,
     AdminVendorWithdrawalRequestRead,
     AdminVendorWithdrawalUpdate,
     AdminVoucherBulkGenerate,
@@ -238,7 +238,6 @@ from app.schemas.promo_analytics import (
 from app.schemas.user import AuthToken, UserCreate, UserLogin, UserRead
 from app.schemas.vendor import (
     VendorApplicationListItem,
-    VendorApplicationRead,
     VendorApplicationReviewPayload,
 )
 from app.services.finance_math import MAX_AMOUNT

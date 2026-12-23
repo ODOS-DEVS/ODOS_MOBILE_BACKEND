@@ -27,12 +27,12 @@ from app.controllers.wallet_controller import (
     reconcile_paystack_transfer_event,
 )
 from app.core.config import settings
+from app.core.event_types import CHECKOUT_STARTED, PAYMENT_ATTEMPT
 from app.core.return_urls import (
     FORWARDED_GATEWAY_PARAMS,
     client_return_url,
     safe_return_url,
 )
-from app.core.event_types import CHECKOUT_STARTED, PAYMENT_ATTEMPT
 from app.helpers.event_context import request_ip, request_user_agent
 from app.models import Order, PaymentTransaction, PaymentWebhookEvent, User
 from app.schemas.order import OrderRead
@@ -67,12 +67,12 @@ from app.services.kutanapay_service import (
 from app.services.kutanapay_service import (
     verify_webhook_signature as verify_kutanapay_signature,
 )
+from app.services.money_text import cedis
 from app.services.paystack_service import (
     initialize_transaction,
     verify_transaction,
     verify_webhook_signature,
 )
-from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 

@@ -11,12 +11,12 @@ from app.controllers.vendor_controller import VENDOR_ACTIVE_ORDER_STATUSES, list
 from app.core.database import SessionLocal
 from app.models import NotificationEvent, Order, User
 from app.models.user import UserRole, VendorStatus
+from app.services.money_text import cedis
 from app.services.push_service import (
     build_push_data,
     send_vendor_order_push,
     vendor_wants_order_notify,
 )
-from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 

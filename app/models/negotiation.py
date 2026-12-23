@@ -17,10 +17,10 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    Numeric,
     DateTime,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     func,
 )

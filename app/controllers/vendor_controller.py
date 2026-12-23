@@ -57,7 +57,6 @@ from app.schemas.vendor import (
     VendorStoreRead,
     VendorTopProductRead,
 )
-from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.delivery_dispatch_service import (
     offer_ready_order,
     request_courier_for_order,
@@ -82,6 +81,7 @@ from app.services.media_service import (
     save_image_uploads,
     save_private_document_upload,
 )
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
     order_is_fulfilment_eligible,

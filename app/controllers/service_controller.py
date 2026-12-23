@@ -669,9 +669,7 @@ def _vetted_product_shop(store: Store | None, owner: User | None = None) -> bool
         return False
     if not is_verified(store):
         return False
-    if owner is not None and getattr(owner, "vendor_status", None) != VendorStatus.APPROVED:
-        return False
-    return True
+    return owner is None or getattr(owner, "vendor_status", None) == VendorStatus.APPROVED
 
 
 def _provider_state(store: Store | None) -> dict:

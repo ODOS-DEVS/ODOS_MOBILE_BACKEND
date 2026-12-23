@@ -45,6 +45,7 @@ from app.services import wallet_idempotency
 from app.services.email_service import send_admin_withdrawal_request_email
 from app.services.finance_math import return_reversal_breakdown, vendor_allocation_map
 from app.services.finance_math import round_money as _round_money
+from app.services.money_text import cedis
 from app.services.paystack_service import (
     create_transfer_recipient,
     initiate_transfer,
@@ -54,7 +55,6 @@ from app.services.paystack_service import (
 from app.services.push_service import vendor_wants_payout_notify
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
-from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 
@@ -813,7 +813,6 @@ def reverse_vendor_wallet_for_return_request(
     order = request.order
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
-
     from app.services.return_request_service import units_refunded_before
 
     reversal = return_reversal_breakdown(

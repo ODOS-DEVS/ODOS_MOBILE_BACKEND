@@ -57,9 +57,9 @@ from app.schemas.pagination import AdminPageRead
 from app.schemas.payment import (
     AdminFinanceOverviewRead,
 )
-from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.delivery_lifecycle_service import admin_override_deliver, dispatch_order
 from app.services.delivery_service import delivery_method_label, get_delivery_config
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import (

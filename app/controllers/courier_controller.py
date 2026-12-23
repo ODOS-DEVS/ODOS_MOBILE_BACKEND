@@ -60,7 +60,6 @@ from app.services.delivery_state_machine import (
     apply_transition,
 )
 
-
 logger = logging.getLogger(__name__)
 
 def require_courier_access(user: User) -> None:

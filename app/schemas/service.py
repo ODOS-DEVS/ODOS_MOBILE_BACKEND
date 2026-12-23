@@ -12,8 +12,6 @@ from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.schemas.money import PriceIn
-
 from app.models.service import (
     BOOKING_TYPES,
     LOCATION_MODES,
@@ -21,6 +19,7 @@ from app.models.service import (
     PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
 )
+from app.schemas.money import PriceIn
 from app.services.finance_math import MAX_AMOUNT
 from app.services.service_disputes import (
     DISPUTE_OUTCOMES_SOUGHT,

@@ -26,6 +26,7 @@ from app.models.order_refund import OrderRefund
 from app.schemas.order import AdminOrderRefundRead, OrderRefundRead
 from app.services import order_state_service as st
 from app.services.inventory_service import record_stock_change
+from app.services.money_text import cedis
 from app.services.order_timeline_service import record_order_status_event
 from app.services.refund_service import (
     open_refund_for,
@@ -33,7 +34,6 @@ from app.services.refund_service import (
     refund_reference,
     refunded_total,
 )
-from app.services.money_text import cedis
 
 logger = logging.getLogger(__name__)
 

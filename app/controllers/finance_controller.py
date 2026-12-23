@@ -580,7 +580,6 @@ def record_refund_adjustments(
     account = get_or_create_platform_treasury_account(db)
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
-
     from app.services.return_request_service import units_refunded_before
 
     breakdown = return_reversal_breakdown(
