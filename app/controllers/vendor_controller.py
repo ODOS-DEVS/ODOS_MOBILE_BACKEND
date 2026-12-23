@@ -1965,6 +1965,7 @@ def list_vendor_orders(
     q: str | None = None,
     limit: int | None = None,
     offset: int | None = None,
+    queue: str | None = None,
 ) -> list[VendorOrderRead]:
     require_vendor_access(user)
     # The Orders page also lists orders the shopper cancelled after paying, so
@@ -1981,6 +1982,14 @@ def list_vendor_orders(
             or cleaned_query in (order.customer_name or "").lower()
             or cleaned_query in (order.customer_phone or "").lower()
         ]
+
+    # Optional, so existing callers keep the newest-first list they had. With
+    # a queue the page is filtered and ordered before slicing, which is what
+    # lets the web load the next page as the vendor scrolls.
+    if queue:
+        from app.controllers.vendor.insights import filter_and_sort_by_queue
+
+        orders = filter_and_sort_by_queue(orders, queue)
 
     resolved_limit, resolved_offset = normalize_page_params(limit, offset)
     return orders[resolved_offset : resolved_offset + resolved_limit]

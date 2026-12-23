@@ -1,6 +1,6 @@
 import json
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
@@ -32,6 +32,7 @@ from app.controllers.store_section_controller import (
     set_section_cover,
     update_vendor_section,
 )
+from app.controllers.vendor.insights import fetch_vendor_insights, fetch_vendor_order_summary
 from app.controllers.vendor.refunds import list_vendor_refunds
 from app.controllers.vendor_controller import (
     acknowledge_vendor_order,
@@ -137,6 +138,7 @@ from app.schemas.vendor import (
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
 )
+from app.schemas.vendor_insights import VendorInsightsRead, VendorOrderSummaryRead
 from app.services.finance_math import MAX_AMOUNT
 from app.services.vendor_category_service import list_application_categories
 
@@ -352,6 +354,15 @@ def get_vendor_analytics(
     period: Annotated[str, Query(max_length=10)] = "30d",
 ):
     return fetch_vendor_analytics(db, current_user, period=period)
+
+
+@router.get("/analytics/insights", response_model=VendorInsightsRead)
+def get_vendor_insights(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+    period: Annotated[str, Query(max_length=10)] = "30d",
+):
+    return fetch_vendor_insights(db, current_user, period=period)
 
 
 @router.get("/reviews", response_model=list[VendorReviewRead])
@@ -721,8 +732,18 @@ def get_vendor_orders(
     q: Annotated[str | None, Query(max_length=160)] = None,
     limit: Annotated[int | None, Query(ge=1, le=100)] = None,
     offset: Annotated[int | None, Query(ge=0)] = None,
+    queue: Annotated[Literal["new", "active", "done"] | None, Query()] = None,
 ):
-    return list_vendor_orders(db, current_user, q=q, limit=limit, offset=offset)
+    return list_vendor_orders(db, current_user, q=q, limit=limit, offset=offset, queue=queue)
+
+
+# Literal path, so it is declared ahead of "/orders/{order_id}".
+@router.get("/orders/summary", response_model=VendorOrderSummaryRead)
+def get_vendor_order_summary(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return fetch_vendor_order_summary(db, current_user)
 
 
 @router.get("/orders/{order_id}", response_model=VendorOrderRead)

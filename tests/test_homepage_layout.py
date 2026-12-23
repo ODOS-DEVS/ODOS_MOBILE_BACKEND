@@ -114,6 +114,14 @@ class TestWhatShoppersSeeWhenThereIsNoAnswer:
         merged = svc._merge_with_defaults([{"key": "retired_section"}, {"key": "faq"}])
         assert "retired_section" not in [section["key"] for section in merged]
 
+    def test_a_new_section_sits_beside_its_designed_neighbour(self):
+        """A layout published before "services" existed gets it after new
+        arrivals, where the storefront designed it, not after the FAQ."""
+        stored = [{"key": key} for key in HOMEPAGE_SECTION_KEYS if key != "services"]
+        merged = [section["key"] for section in svc._merge_with_defaults(stored)]
+        assert merged.index("services") == merged.index("new_arrivals") + 1
+        assert merged[-1] == "faq"
+
     def test_stored_order_is_preserved(self):
         merged = svc._merge_with_defaults([{"key": "deals"}, {"key": "hero"}])
         assert [section["key"] for section in merged][:2] == ["deals", "hero"]
