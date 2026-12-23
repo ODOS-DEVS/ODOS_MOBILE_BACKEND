@@ -257,6 +257,28 @@ def _dispatch_order_push(
     )
 
 
+def _refuse_own_products(db: Session, user: User, items: list[OrderItemCreate]) -> None:
+    """A vendor cannot buy from their own shop (BIZ-013, decision D6).
+
+    Nothing stopped it, and the order that resulted was a "verified purchase"
+    the vendor could then review -- buying their own five stars at the price of
+    the commission. Services already refuse this (`create_booking`).
+    """
+    product_ids = [item.product_id for item in items if item.product_id]
+    if not product_ids:
+        return
+    own = db.scalar(
+        select(Product.title)
+        .where(Product.id.in_(product_ids), Product.vendor_user_id == user.id)
+        .limit(1)
+    )
+    if own is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{own} is from your own shop, so it can't be bought from this account.",
+        )
+
+
 def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
     product_ids = [item.product_id for item in items]
     if not product_ids:
@@ -414,6 +436,7 @@ def prepare_order_for_checkout(
     computed_subtotal = 0.0
     promo_result = None
     _validate_checkout_items(db, payload.items)
+    _refuse_own_products(db, user, payload.items)
     product_snapshot_map = _load_product_snapshot_map(db, payload)
     try:
         server_subtotal, resolved_prices = compute_server_subtotal(

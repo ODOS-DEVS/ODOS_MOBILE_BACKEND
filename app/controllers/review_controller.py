@@ -189,6 +189,16 @@ def upsert_review(db: Session, user: User, payload: ReviewUpsert) -> UserReviewR
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That product was not part of the selected order.",
         )
+    # A vendor reviewing their own product is not a customer's opinion,
+    # whatever order sits behind it (BIZ-013). Orders placed before checkout
+    # refused own-shop purchases still exist, so this is checked here too.
+    if (matching_item.vendor_user_id is not None and matching_item.vendor_user_id == user.id) or (
+        db.scalar(select(Product.vendor_user_id).where(Product.id == payload.product_id)) == user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can't review a product from your own shop.",
+        )
 
     review = db.scalar(
         select(Review).where(
