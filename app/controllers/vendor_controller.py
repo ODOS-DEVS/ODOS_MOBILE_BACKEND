@@ -2453,6 +2453,11 @@ def update_vendor_order_status(
     )
     db.commit()
     db.refresh(order)
+    if next_status == "cancelled":
+        from app.controllers.order_cancellation_controller import refund_wallet_payments_now
+
+        refund_wallet_payments_now(db, order, user, actor_role="vendor")
+        db.refresh(order)
     for vendor_user_id in changed_wallet_vendor_ids:
         publish_vendor_wallet_updates(vendor_user_id)
     realtime_manager.publish_user_event_sync(

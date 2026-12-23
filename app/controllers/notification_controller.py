@@ -191,7 +191,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             user,
             kind="order_placed",
             title="Order placed successfully",
-            body=f"Order #{order.order_number} is now being prepared for delivery.",
+            body=f"Order #{order.order_number} was placed.",
             icon="bag-handle-outline",
             accent="neutral",
             action_label="Track order",

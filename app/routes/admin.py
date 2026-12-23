@@ -65,6 +65,7 @@ from app.controllers.admin_controller import (
     restore_admin_store,
     resume_admin_voucher,
     review_admin_voucher,
+    summarize_admin_products,
     update_admin_category,
     update_admin_flash_sale_event,
     update_admin_market,
@@ -1488,6 +1489,15 @@ def get_products(
 ):
     limit, offset = list_params
     return list_admin_products(db, current_user, limit=limit, offset=offset)
+
+
+@router.get("/products/summary")
+def get_products_summary(
+    current_user: RequireProductsAdmin,
+    db: Session = Depends(get_db),
+):
+    """Counts across the whole catalogue: total, per status and out of stock."""
+    return summarize_admin_products(db, current_user)
 
 
 @router.post("/products", response_model=AdminProductRead, status_code=status.HTTP_201_CREATED)

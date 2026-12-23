@@ -291,8 +291,14 @@ def _finalise_cancellation(
     db.commit()
     db.refresh(order)
 
+    if refund is not None and paid_from_wallet(order):
+        refund_wallet_payments_now(db, order, decided_by, actor_role=actor_role)
+        db.refresh(order)
+
     body = f"Order #{order.order_number} has been cancelled."
-    if refund is not None:
+    if refund is not None and paid_from_wallet(order):
+        body += f" {cedis(refund.amount)} is back in your ODOS wallet."
+    elif refund is not None:
         body += f" A refund of {cedis(refund.amount)} is being processed."
     _notify(
         db,
@@ -559,6 +565,45 @@ def settle_refund_to_wallet(
     db.commit()
     db.refresh(refund)
     return refund
+
+
+def paid_from_wallet(order: Order) -> bool:
+    """Whether the shopper paid for this order out of their ODOS wallet."""
+    return "wallet" in {
+        str(getattr(order, "payment_provider", None) or "").strip().lower(),
+        str(getattr(order, "payment_type", None) or "").strip().lower(),
+    }
+
+
+def refund_wallet_payments_now(db: Session, order: Order, actor: User, *, actor_role: str) -> None:
+    """Pay any refund owed on a wallet-paid order straight back into the wallet.
+
+    The money came out of the wallet with no one approving it, so putting it back
+    needs no one either. Before this, a wallet-paid cancellation opened a refund
+    that sat in the admin queue, where the only button was "Mark paid" with a
+    mobile money or bank reference -- a transfer that would never happen (STG-1).
+    Cards and mobile money still go through the queue: that money left ODOS and
+    has to be sent back by hand.
+    """
+    if not paid_from_wallet(order):
+        return
+    pending = (
+        db.query(OrderRefund)
+        .filter(OrderRefund.order_id == order.id, OrderRefund.status == "pending")
+        .all()
+    )
+    for refund in pending:
+        try:
+            settle_refund_to_wallet(
+                db,
+                actor,
+                refund.id,
+                actor_role=actor_role,
+                note="Paid back to the ODOS wallet it came from",
+            )
+        except HTTPException:
+            # Leave it in the admin queue rather than fail the cancellation.
+            db.rollback()
 
 
 def mark_refund_failed(
@@ -836,6 +881,9 @@ def cancel_vendor_package(
         note=note or reason_code,
     )
     db.commit()
+    if refund is not None:
+        refund_wallet_payments_now(db, order, actor, actor_role=actor_role)
+        db.refresh(order)
 
     _notify(
         db,
@@ -855,7 +903,13 @@ def cancel_vendor_package(
                 if order.status == st.ORDER_CANCELLED
                 else f"One seller on order #{order.order_number} cannot fulfil their items."
             )
-            + (f" A refund of {cedis(refund.amount)} is being processed." if refund else "")
+            + (
+                f" {cedis(refund.amount)} is back in your ODOS wallet."
+                if refund and paid_from_wallet(order)
+                else f" A refund of {cedis(refund.amount)} is being processed."
+                if refund
+                else ""
+            )
         ),
         accent="warning",
     )

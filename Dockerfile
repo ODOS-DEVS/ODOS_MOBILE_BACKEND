@@ -59,7 +59,10 @@ RUN mkdir -p /app/uploads && chown -R odos:odos /app/uploads
 USER odos
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# Start period sized for a busy host: on staging the API took ~110 s to come up
+# while the web and admin images built on the same machine, and the old 20 s
+# window plus three retries rolled a healthy deploy back (STG-9).
+HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=5 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
 
 # Migrations run here, before the API starts. They did not used to, and that cost two outages.

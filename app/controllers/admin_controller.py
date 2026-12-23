@@ -653,6 +653,7 @@ from app.controllers.admin.products import (  # noqa: E402,F401  (re-exported)
     create_admin_product,
     get_admin_product,
     list_admin_products,
+    summarize_admin_products,
     update_admin_product,
     update_admin_product_status,
 )
