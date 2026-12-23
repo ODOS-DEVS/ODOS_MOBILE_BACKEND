@@ -1611,9 +1611,18 @@ def _apply_vendor_self_service_status(product: Product, normalized_status: str) 
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Only live or out-of-stock products can be hidden ({product.title} is awaiting review).",
             )
+        if product.status != "hidden":
+            product.hidden_by = "vendor"
         product.status = "hidden"
         product.is_active = False
         return
+    if product.status == "hidden" and getattr(product, "hidden_by", None) == "admin":
+        # Hidden by ODOS moderation, not by the vendor: re-showing it would
+        # undo the moderator's decision. It comes back through review.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} was hidden by ODOS. Edit it and it goes back for review.",
+        )
     if product.status == "active":
         product.is_active = True
         return
@@ -1629,6 +1638,7 @@ def _apply_vendor_self_service_status(product: Product, normalized_status: str) 
         )
     product.status = "active"
     product.is_active = True
+    product.hidden_by = None
 
 
 def patch_vendor_product_stock(

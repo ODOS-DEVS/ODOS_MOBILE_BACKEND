@@ -107,6 +107,9 @@ class Product(Base):
     negotiation_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     status: Mapped[str] = mapped_column(String(30), default="active", server_default="active", nullable=False)
+    #: Who hid a hidden product: "vendor" | "admin" (null = legacy, read as
+    #: the vendor). A vendor may re-show only what they hid themselves.
+    hidden_by: Mapped[str | None] = mapped_column(String(10), nullable=True)
     store_id: Mapped[str | None] = mapped_column(
         String(50),
         ForeignKey("stores.id", ondelete="SET NULL"),

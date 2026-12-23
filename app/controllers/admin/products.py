@@ -439,6 +439,9 @@ def update_admin_product_status(
 
     product.status = payload.status
     product.is_active = payload.status == "active"
+    # An admin hide is a moderation decision the vendor can't undo by
+    # re-showing; any other status clears the marker.
+    product.hidden_by = "admin" if payload.status == "hidden" else None
     db.commit()
     db.refresh(product)
     broadcast_catalog_product_change(product)
