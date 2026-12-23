@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     MerchandisingCampaign,
+    MerchandisingCampaignProduct,
     MerchandisingCampaignStore,
+    Product,
     Store,
     User,
 )
@@ -69,6 +71,91 @@ async def get_vendor_store(db: Session, vendor_user: User) -> Store:
     return store
 
 
+#: A vendor campaign features at most this many products.
+MAX_VENDOR_CAMPAIGN_PRODUCTS = 100
+
+
+def _parse_when(value) -> datetime | None:
+    """ISO text from the route, or a datetime; always timezone-aware."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Dates must be ISO 8601, for example 2027-01-31T09:00:00Z.",
+            ) from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _eligible_own_products(db: Session, vendor_user: User, product_ids: list[str] | None) -> list[str]:
+    """The requested products, if every one is this vendor's and live.
+
+    BIZ-019 / D6. The endpoint wrote `product_ids` onto a model that has no
+    such column (500 on every call); once working it must not let a vendor
+    feature another shop's products, nor one awaiting review or suspended.
+    """
+    wanted = list(dict.fromkeys(pid for pid in (product_ids or []) if pid))
+    if len(wanted) > MAX_VENDOR_CAMPAIGN_PRODUCTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A campaign can feature up to {MAX_VENDOR_CAMPAIGN_PRODUCTS} products.",
+        )
+    if not wanted:
+        return []
+    eligible = set(
+        db.scalars(
+            select(Product.id).where(
+                Product.id.in_(wanted),
+                Product.vendor_user_id == vendor_user.id,
+                Product.status == "active",
+            )
+        ).all()
+    )
+    refused = [pid for pid in wanted if pid not in eligible]
+    if refused:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Only your own approved, live products can be featured. "
+                f"Not allowed: {', '.join(refused[:5])}" + ("…" if len(refused) > 5 else "")
+            ),
+        )
+    return wanted
+
+
+def _set_campaign_products(db: Session, campaign: MerchandisingCampaign, product_ids: list[str]) -> None:
+    for row in db.scalars(
+        select(MerchandisingCampaignProduct).where(MerchandisingCampaignProduct.campaign_id == campaign.id)
+    ).all():
+        db.delete(row)
+    db.flush()
+    for index, product_id in enumerate(product_ids):
+        db.add(MerchandisingCampaignProduct(campaign_id=campaign.id, product_id=product_id, sort_order=index))
+
+
+def _campaign_product_ids(db: Session, campaign_id) -> list[str]:
+    return list(
+        db.scalars(
+            select(MerchandisingCampaignProduct.product_id)
+            .where(MerchandisingCampaignProduct.campaign_id == campaign_id)
+            .order_by(MerchandisingCampaignProduct.sort_order)
+        ).all()
+    )
+
+
+def _unique_slug(db: Session, title: str) -> str:
+    base = "".join(ch if ch.isalnum() else "-" for ch in title.lower()).strip("-")[:70] or "campaign"
+    slug = base
+    while db.scalar(select(MerchandisingCampaign.id).where(MerchandisingCampaign.slug == slug)):
+        slug = f"{base}-{uuid.uuid4().hex[:6]}"
+    return slug
+
+
 async def create_vendor_campaign(
     db: Session,
     vendor_user: User,
@@ -81,32 +168,32 @@ async def create_vendor_campaign(
     """
     store = await get_vendor_store(db, vendor_user)
 
-    # Validate dates
-    if payload.starts_at and payload.ends_at and payload.ends_at < payload.starts_at:
+    starts_at, ends_at = _parse_when(payload.starts_at), _parse_when(payload.ends_at)
+    if starts_at and ends_at and ends_at < starts_at:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="End time must be after start time.",
         )
+    product_ids = _eligible_own_products(db, vendor_user, payload.product_ids)
 
-    # Create campaign
     campaign = MerchandisingCampaign(
         id=uuid.uuid4(),
-        slug=payload.title.lower().replace(" ", "-")[:80],
+        slug=_unique_slug(db, payload.title),
         title=payload.title,
         subtitle=payload.subtitle,
         description=payload.description,
         banner_image_url=payload.banner_image_url,
-        starts_at=payload.starts_at,
-        ends_at=payload.ends_at,
+        starts_at=starts_at,
+        ends_at=ends_at,
         status="draft",
         is_active=True,
         visibility="public",
-        product_ids=payload.product_ids or [],
         eligibility_rules=payload.eligibility_rules,
     )
 
     db.add(campaign)
     db.flush()
+    _set_campaign_products(db, campaign, product_ids)
 
     # Assign to vendor's store only (Security: locked to this store)
     campaign_store = MerchandisingCampaignStore(
@@ -157,7 +244,7 @@ async def list_vendor_campaigns(
             "starts_at": c.starts_at.isoformat() if c.starts_at else None,
             "ends_at": c.ends_at.isoformat() if c.ends_at else None,
             "is_live": campaign_is_live(c, now=now),
-            "product_count": len(c.product_ids or []),
+            "product_count": len(_campaign_product_ids(db, c.id)),
         }
         for c in campaigns
     ]
@@ -203,7 +290,7 @@ async def get_vendor_campaign(
         "status": derive_campaign_status(campaign, now=now),
         "starts_at": campaign.starts_at.isoformat() if campaign.starts_at else None,
         "ends_at": campaign.ends_at.isoformat() if campaign.ends_at else None,
-        "product_ids": campaign.product_ids or [],
+        "product_ids": _campaign_product_ids(db, campaign.id),
         "eligibility_rules": campaign.eligibility_rules,
         "is_live": campaign_is_live(campaign, now=now),
     }
@@ -252,9 +339,15 @@ async def update_vendor_campaign(
     campaign.subtitle = payload.subtitle
     campaign.description = payload.description
     campaign.banner_image_url = payload.banner_image_url
-    campaign.starts_at = payload.starts_at
-    campaign.ends_at = payload.ends_at
-    campaign.product_ids = payload.product_ids or []
+    starts_at, ends_at = _parse_when(payload.starts_at), _parse_when(payload.ends_at)
+    if starts_at and ends_at and ends_at < starts_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="End time must be after start time.",
+        )
+    campaign.starts_at = starts_at
+    campaign.ends_at = ends_at
+    _set_campaign_products(db, campaign, _eligible_own_products(db, vendor_user, payload.product_ids))
     campaign.eligibility_rules = payload.eligibility_rules
 
     db.commit()
