@@ -269,6 +269,9 @@ def _finalise_cancellation(
     order.cancellation_decided_by = order.cancellation_decided_by or decided_by.id
 
     _restore_inventory(db, order)
+    # After the release, not before: release skips packages already marked
+    # cancelled (their stock came back when they were cancelled on their own).
+    _cancel_live_packages(order, now=now)
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):
@@ -324,6 +327,35 @@ def _finalise_cancellation(
     db.commit()
     db.refresh(order)
     return order
+
+
+def _cancel_live_packages(order: Order, *, now: datetime) -> None:
+    """Close every package that is still open, then re-derive the order.
+
+    Vendor screens read the package, not the order. A whole-order cancel used
+    to stop at the order row, so the vendor's list, detail and dashboard kept
+    saying "confirmed" for an order that was cancelled and refunded (INT-003).
+    Delivered packages are left alone -- a delivered bag is a return, not a
+    cancellation -- though whole-order cancellation is refused after dispatch
+    anyway.
+    """
+    from app.services.order_package_service import recompute_order_rollup
+
+    packages = list(getattr(order, "packages", None) or [])
+    if not packages:
+        return
+    for package in packages:
+        stage = (package.vendor_status or "").strip().lower()
+        if stage in {"cancelled", "delivered"}:
+            continue
+        package.vendor_status = "cancelled"
+        package.cancelled_at = package.cancelled_at or now
+        package.cancellation_reason = package.cancellation_reason or order.cancellation_reason
+    recompute_order_rollup(order)
+    # The roll-up derives status from packages; a cancelled order stays
+    # cancelled whatever a delivered straggler says.
+    order.status = st.ORDER_CANCELLED
+    order.cancelled_at = order.cancelled_at or now
 
 
 def _restore_inventory(db: Session, order: Order) -> None:

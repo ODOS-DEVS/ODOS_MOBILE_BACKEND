@@ -496,7 +496,13 @@ def get_admin_vendor(db: Session, current_user: User, vendor_id: str) -> AdminVe
     vendor = db.scalar(select(User).where(User.id == vendor_id))
     if not vendor or vendor.vendor_status not in {VendorStatus.APPROVED, VendorStatus.SUSPENDED}:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
-    return _serialize_vendor(db, vendor)
+    from app.services.vendor_suspension_service import open_orders_for_vendor
+
+    serialized = _serialize_vendor(db, vendor)
+    open_orders = open_orders_for_vendor(db, vendor.id)
+    serialized.open_orders = len(open_orders)
+    serialized.open_order_numbers = [entry.order_number for entry in open_orders]
+    return serialized
 
 
 def update_admin_vendor_status(
@@ -544,7 +550,52 @@ def update_admin_vendor_status(
         before_status=before_status,
         after_status=vendor.vendor_status.value,
     )
-    return _serialize_vendor(db, vendor)
+    serialized = _serialize_vendor(db, vendor)
+    # Suspension locks the vendor out of fulfilment, so their paid orders
+    # would otherwise sit at "processing" with nobody told (BIZ-020).
+    from app.services.vendor_suspension_service import (
+        notify_suspension_consequences,
+        open_orders_for_vendor,
+    )
+
+    if payload.status == "suspended" and before_status != VendorStatus.SUSPENDED.value:
+        open_orders = notify_suspension_consequences(db, vendor, serialized.business_name)
+    else:
+        open_orders = open_orders_for_vendor(db, vendor.id)
+    serialized.open_orders = len(open_orders)
+    serialized.open_order_numbers = [entry.order_number for entry in open_orders]
+    return serialized
+
+
+def cancel_suspended_vendor_open_orders(
+    db: Session,
+    current_user: User,
+    vendor_id: str,
+    note: str | None = None,
+) -> dict:
+    """Cancel and refund a suspended vendor's undispatched packages (BIZ-020).
+
+    Only for suspended vendors: for an active one this would be a way to
+    cancel a shop's orders out from under it.
+    """
+    require_admin(current_user)
+    vendor = db.scalar(select(User).where(User.id == vendor_id))
+    if not vendor:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
+    if vendor.vendor_status != VendorStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a suspended vendor's orders can be cancelled in bulk. Cancel single orders from the order page.",
+        )
+    from app.services.vendor_suspension_service import cancel_open_orders_for_vendor
+
+    outcome = cancel_open_orders_for_vendor(db, current_user, vendor.id, note=note)
+    return {
+        "cancelled": outcome.cancelled,
+        "refunds_opened": outcome.refunds_opened,
+        "left_in_transit": outcome.left_in_transit,
+        "failed": outcome.failed,
+    }
 
 
 def _count_super_admins(db: Session) -> int:

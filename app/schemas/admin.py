@@ -259,6 +259,22 @@ class AdminVendorRead(BaseModel):
     total_orders: int
     total_sales: float
     joined_at: datetime
+    #: Paid orders where this vendor's package is not yet delivered or
+    #: cancelled. Set on the detail and status-change responses only (null in
+    #: the list), so an admin suspending a vendor sees what is stranded (BIZ-020).
+    open_orders: int | None = None
+    open_order_numbers: list[str] | None = None
+
+
+class AdminVendorOpenOrdersCancelRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=255)
+
+
+class AdminVendorOpenOrdersCancelRead(BaseModel):
+    cancelled: list[str]
+    refunds_opened: int
+    left_in_transit: list[str]
+    failed: list[str]
 
 
 class AdminVendorStatusUpdate(BaseModel):

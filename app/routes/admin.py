@@ -77,6 +77,7 @@ from app.controllers.admin_controller import (
     update_admin_user_permission,
     update_admin_user_status,
     update_admin_vendor_status,
+    cancel_suspended_vendor_open_orders,
     update_admin_voucher,
 )
 from app.controllers.admin_metrics_controller import (
@@ -190,6 +191,8 @@ from app.schemas.admin import (
     AdminUserStatusUpdate,
     AdminVendorRead,
     AdminVendorStatusUpdate,
+    AdminVendorOpenOrdersCancelRead,
+    AdminVendorOpenOrdersCancelRequest,
     AdminVendorWithdrawalRequestRead,
     AdminVendorWithdrawalUpdate,
     AdminVoucherBulkGenerate,
@@ -310,6 +313,9 @@ RequireVendorStatus = Annotated[
     User, Depends(require_permission("vendors.suspend", "vendors.activate"))
 ]
 RequireVendorApprove = Annotated[User, Depends(require_permission("vendors.approve"))]
+#: Bulk cancel-and-refund of a suspended vendor's orders: an order action, so
+#: it needs the order-cancel permission, not a vendor one (BIZ-020).
+RequireOrdersCancel = Annotated[User, Depends(require_permission("orders.cancel"))]
 RequireVendorReject = Annotated[User, Depends(require_permission("vendors.reject"))]
 RequireStoreSuspend = Annotated[User, Depends(require_permission("stores.suspend"))]
 RequireStoreUpdate = Annotated[User, Depends(require_permission("stores.update"))]
@@ -560,6 +566,21 @@ def patch_vendor_status(
     db: Session = Depends(get_db),
 ):
     return update_admin_vendor_status(db, current_user, vendor_id, payload)
+
+
+@router.post(
+    "/vendors/{vendor_id}/cancel-open-orders",
+    response_model=AdminVendorOpenOrdersCancelRead,
+)
+def post_cancel_suspended_vendor_orders(
+    vendor_id: str,
+    current_user: RequireOrdersCancel,
+    payload: AdminVendorOpenOrdersCancelRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    return cancel_suspended_vendor_open_orders(
+        db, current_user, vendor_id, note=payload.note if payload else None
+    )
 
 
 @router.get("/vendor-applications", response_model=AdminPageRead[VendorApplicationListItem])
