@@ -1877,6 +1877,12 @@ def create_quotation_request(
 
     db.commit()
     db.refresh(quotation)
+    # After the commit, like every other notice here: the request exists
+    # whether or not the notice lands (INT-004).
+    from app.services.service_notifications import notify_quotation_requested
+
+    notify_quotation_requested(db, quotation)
+    db.commit()
     return quotation
 
 
@@ -1940,11 +1946,9 @@ def send_provider_quotation(
 
     db.commit()
     db.refresh(quotation)
-    # After the commit, like every other notice here: the request exists
-    # whether or not the notice lands (INT-004).
-    from app.services.service_notifications import notify_quotation_requested
+    from app.services.service_notifications import notify_quotation_offer
 
-    notify_quotation_requested(db, quotation)
+    notify_quotation_offer(db, quotation, from_role="provider", amount=payload.amount)
     db.commit()
     return quotation
 
@@ -1982,7 +1986,7 @@ def counter_quotation(
     db.refresh(quotation)
     from app.services.service_notifications import notify_quotation_offer
 
-    notify_quotation_offer(db, quotation, from_role="provider", amount=payload.amount)
+    notify_quotation_offer(db, quotation, from_role=role, amount=payload.amount)
     db.commit()
     return quotation
 
@@ -2052,10 +2056,6 @@ def decline_customer_quotation(
 
     db.commit()
     db.refresh(quotation)
-    from app.services.service_notifications import notify_quotation_offer
-
-    notify_quotation_offer(db, quotation, from_role=role, amount=payload.amount)
-    db.commit()
     return quotation
 
 
