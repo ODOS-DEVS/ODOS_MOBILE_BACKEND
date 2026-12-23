@@ -215,6 +215,13 @@ def send_transactional_email(
     html_content: str,
     text_content: str,
 ) -> None:
+    from app.services.email_outbox import outbox_is_active, store_email
+
+    if outbox_is_active():
+        store_email(to_email=to_email, to_name=to_name, subject=subject,
+                    text_content=text_content, html_content=html_content)
+        return
+
     if not settings.brevo_is_configured:
         raise RuntimeError("Brevo email sending is not configured.")
 

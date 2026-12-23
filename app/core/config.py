@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     #: audience, which is the one check stopping a token minted for someone
     #: else's app from being accepted as ours.
     apple_audiences: str = ""
+    #: Keep email in the admin "Email outbox" instead of sending it. Staging
+    #: turns this on by itself (COOLIFY_BRANCH=staging); production never does,
+    #: whatever this says. See app/services/email_outbox.py.
+    email_outbox_enabled: bool = False
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
@@ -327,7 +331,21 @@ class Settings(BaseSettings):
         )
 
     @property
+    def outbox_is_active(self) -> bool:
+        """Staging keeps email and texts in the admin outbox instead of sending them.
+
+        Never in production, whatever EMAIL_OUTBOX_ENABLED says.
+        """
+        if self.environment_is_production:
+            return False
+        return self.email_outbox_enabled or self.coolify_branch.strip().lower() == "staging"
+
+    @property
     def arkesel_is_configured(self) -> bool:
+        # With the outbox on, phone codes are generated and checked locally and
+        # land in the outbox, and no real text reaches anyone's phone from a test.
+        if self.outbox_is_active:
+            return False
         return bool(
             self.arkesel_api_key.strip()
             and self.arkesel_sender_id.strip()
