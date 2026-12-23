@@ -224,10 +224,80 @@ def _unsuccessful_payment_message(
 _CLOSED_BEFORE_PAYMENT = frozenset({"cancelled", "expired", "payment_failed"})
 
 
+def _why_order_cannot_be_fulfilled(db: Session, order: Order) -> tuple[str, str] | None:
+    """(reason_code, shopper-facing reason) when a paid order cannot go ahead.
+
+    Checked before activation, after the money has landed (D13):
+
+    * A seller suspended after the order was placed (BIZ-020 reopen). The
+      shopper could still pay the open checkout; the order then went to
+      processing and the locked-out vendor was alerted to ship it.
+    * An order placed before stock reservations existed, whose stock has since
+      sold out (BIZ-004 legacy path). Activation raised 409 after the capture
+      and the order stuck in pending with the money taken and no refund.
+
+    The legacy stock is taken here, inside a savepoint, so a shortage rolls
+    back cleanly and activation then finds the order already reserved.
+    """
+    from app.models import Store
+    from app.models.user import VendorStatus
+    from app.services.inventory_service import SELLABLE_STORE_STATUSES
+    from app.services.order_reservation_service import take_inventory_for_legacy_paid_order
+
+    vendor_ids = {item.vendor_user_id for item in order.items if item.vendor_user_id}
+    if vendor_ids:
+        suspended = db.scalar(
+            select(User.id)
+            .where(User.id.in_(vendor_ids), User.vendor_status == VendorStatus.SUSPENDED)
+            .limit(1)
+        )
+        closed_store = db.scalar(
+            select(Store.id)
+            .where(
+                Store.vendor_user_id.in_(vendor_ids),
+                Store.deleted_at.is_(None),
+                Store.status.not_in(SELLABLE_STORE_STATUSES),
+            )
+            .limit(1)
+        )
+        if suspended is not None or closed_store is not None:
+            return (
+                "vendor_issue",
+                "the seller is not taking orders at the moment",
+            )
+
+    if order.inventory_state is None:
+        savepoint = db.begin_nested()
+        try:
+            take_inventory_for_legacy_paid_order(db, order)
+            savepoint.commit()
+        except HTTPException as exc:
+            savepoint.rollback()
+            return ("out_of_stock", str(exc.detail).rstrip(".").lower() or "it sold out")
+    return None
+
+
+def _close_unfulfillable_order(db: Session, order: Order, *, reason_code: str, reason: str) -> None:
+    """Close an order that was paid but cannot go ahead, giving back what it holds."""
+    from app.controllers.order_cancellation_controller import _cancel_live_packages
+    from app.services.order_reservation_service import release_order_inventory
+
+    now = datetime.now(UTC)
+    order.status = "cancelled"
+    order.cancelled_at = now
+    order.cancellation_reason_code = reason_code
+    order.cancellation_reason = f"Closed before it could start: {reason}."
+    release_order_inventory(db, order, note=f"Order #{order.order_number} could not go ahead")
+    _cancel_live_packages(order, now=now)
+    order.status = "cancelled"
+
+
 def _refund_payment_for_closed_order(
     db: Session,
     order: Order,
     payment_transaction: PaymentTransaction,
+    *,
+    reason: str | None = None,
 ) -> PaymentVerificationRead:
     """Money arrived for an order that was already cancelled or had lapsed.
 
@@ -273,6 +343,9 @@ def _refund_payment_for_closed_order(
         body=(
             f"Your payment for #{order.order_number} arrived after the order was "
             f"{order.status}. We're refunding GHS {float(refund.amount or 0):,.2f}."
+            if reason is None
+            else f"Order #{order.order_number} couldn't go ahead because {reason}. "
+            f"We're refunding your payment of GHS {float(refund.amount or 0):,.2f}."
         ),
         accent="warning",
     )
@@ -342,6 +415,12 @@ def _apply_successful_payment(
     first_time_payment = order.payment_status != "paid"
     if first_time_payment and (order.status or "").lower() in _CLOSED_BEFORE_PAYMENT:
         return _refund_payment_for_closed_order(db, order, payment_transaction)
+    if first_time_payment:
+        blocker = _why_order_cannot_be_fulfilled(db, order)
+        if blocker is not None:
+            reason_code, reason = blocker
+            _close_unfulfillable_order(db, order, reason_code=reason_code, reason=reason)
+            return _refund_payment_for_closed_order(db, order, payment_transaction, reason=reason)
     if first_time_payment:
         payment_event = activate_order_after_payment(db, order.user, order)
         order.payment_reference = payment_transaction.reference
