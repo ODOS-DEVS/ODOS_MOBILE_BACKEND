@@ -17,6 +17,7 @@ from app.models import (
     User,
 )
 from app.schemas.catalog import FlashSaleEventRead, ProductRead
+from app.services.finance_math import round_money
 from app.services.delivery_service import get_delivery_config
 from app.services.discovery_rotation_service import (
     rotate_for_discovery,
@@ -616,9 +617,14 @@ def serialize_catalog_products(db: Session, products: list[Product]) -> list[Pro
             now=now,
         )
         payload = ProductRead.model_validate(product).model_dump()
-        payload["price"] = int(round(pricing.sale_price))
+        # Exactly as stored, to the pesewa (D20). Rounding to whole cedis
+        # listed a 150.50 product at 150, and checkout, which prices from the
+        # database, then refused it as "price changed": a pesewa product
+        # could never be bought (UX-027). PriceOut still serialises whole
+        # amounts as integers.
+        payload["price"] = round_money(pricing.sale_price)
         payload["old_price"] = (
-            int(round(pricing.compare_at_price))
+            round_money(pricing.compare_at_price)
             if pricing.compare_at_price is not None
             else None
         )
