@@ -266,7 +266,18 @@ def accept_quotation(
     not depend on how the job was priced.
     """
 
+    from app.services.service_booking_service import (
+        BookingError,
+        assert_unpaid_hold_cap,
+        payment_deadline_from,
+        validate_booking_start,
+    )
+
     moment = now or datetime.now(UTC)
+    # Row-lock the quotation so parallel accepts serialise: the first makes
+    # the booking, the rest find it accepted. Five parallel accepts made five
+    # bookings for one quote (BIZ-032).
+    db.refresh(quotation, with_for_update=True)
     _assert_acceptable(quotation, moment)
 
     service = db.get(Service, quotation.service_id)
@@ -274,13 +285,35 @@ def accept_quotation(
         raise QuotationError("This service is no longer available.")
 
     total = round_money(quotation.quoted_amount or 0.0)
+    if total <= 0:
+        raise QuotationError("This quotation has no price to pay. Ask the provider to quote again.")
     commission_rate = float(settings.vendor_commission_rate)
     commission_amount = round_money(total * commission_rate)
 
-    duration = quotation.estimated_duration_minutes
-    scheduled_end = (
-        start_at + timedelta(minutes=duration) if start_at and duration else None
-    )
+    # The same checks a catalogue booking passes (D15): a real, future,
+    # bookable time and the unpaid-hold cap. Accepting used to take any
+    # start_at, three days in the past included, which let the provider mark
+    # the work complete at once (BIZ-011, BIZ-031). It also never set a
+    # payment deadline, so the hold never lapsed (BIZ-012).
+    duration = int(quotation.estimated_duration_minutes or 0)
+    try:
+        scheduled_end = validate_booking_start(
+            db, service, start_at=start_at, duration_minutes=duration, now=moment
+        )
+        assert_unpaid_hold_cap(
+            db,
+            customer_user_id=quotation.customer_user_id,
+            provider_user_id=service.vendor_user_id,
+            now=moment,
+        )
+    except BookingError as exc:
+        raise QuotationError(str(exc)) from exc
+    if scheduled_end is None and start_at and duration:
+        scheduled_end = start_at + timedelta(minutes=duration)
+    # The customer accepting is at checkout; a provider accepting a counter
+    # is the moment the customer is not watching.
+    accepted_offer = live_offer(quotation)
+    customer_present = accepted_offer is None or accepted_offer.actor_role != "customer"
 
     booking = Booking(
         booking_number=_generate_booking_number(db),
@@ -321,6 +354,7 @@ def accept_quotation(
             "commission_rate": commission_rate,
             "commission_amount": commission_amount,
         },
+        payment_deadline_at=payment_deadline_from(moment, customer_present=customer_present),
     )
     db.add(booking)
     db.flush()
@@ -336,6 +370,7 @@ def accept_quotation(
 
     quotation.status = "accepted"
     quotation.booking_id = booking.id
+    db.flush()
     return booking
 
 

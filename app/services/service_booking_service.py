@@ -216,7 +216,12 @@ def record_status_change(
 
     now = datetime.now(UTC)
     booking.status = to_status
-    if to_status == "confirmed":
+    if to_status == "pending_payment":
+        # An accepted request now holds its slot against a payment, so it gets
+        # the same payment window as an instant booking. Without one it was
+        # never expired and held the slot for good (BIZ-031, D15).
+        booking.payment_deadline_at = payment_deadline_from(now, customer_present=False)
+    elif to_status == "confirmed":
         booking.confirmed_at = now
         # The slot is held on its own merit now, not by a payment timer.
         booking.payment_deadline_at = None
@@ -248,6 +253,124 @@ def record_status_change(
 MAX_UNPAID_HOLDS_PER_PROVIDER = 2
 
 
+def validate_booking_start(
+    db: Session,
+    service: Service,
+    *,
+    start_at: datetime | None,
+    duration_minutes: int,
+    now: datetime | None = None,
+) -> datetime | None:
+    """Check a start time the way every booking must, and return its end.
+
+    Shared by catalogue bookings and accepted quotations (D15): a quotation
+    used to take any `start_at`, even three days in the past, with no slot or
+    lead-time check (BIZ-031), which also let work be "completed" before it
+    was due (BIZ-011 bypass).
+    """
+    scheduled_end = None
+    if duration_minutes > 0:
+        if start_at is None:
+            raise BookingError("Choose a date and time.")
+        try:
+            scheduled_end = assert_slot_bookable(
+                db,
+                service,
+                start_at=start_at,
+                duration_minutes=duration_minutes,
+                now=now,
+            )
+        except AvailabilityError as exc:
+            raise BookingError(str(exc)) from exc
+    elif start_at is not None:
+        # A service with no appointment length has no windows to check, so the full slot guard
+        # does not apply -- but the time still has to be a time someone could turn up at.
+        #
+        # Without this, `start_at` was stored unchecked whenever duration was 0: a booking
+        # created on 21 December was accepted with a scheduled start of 16 December, five days
+        # earlier, and persisted that way. A date already past cannot be attended, cannot be
+        # cancelled "in time", and sits in the provider's calendar as work that was never
+        # possible.
+        #
+        # Only the notice rule is applied here, which is the part that does not depend on
+        # windows. `lead_time_hours` already carries the provider's answer to "how much warning
+        # do I need", and 0 for a provider who takes immediate work still rules out the past.
+        try:
+            assert_lead_time_respected(service, start_at=start_at, now=now)
+        except AvailabilityError as exc:
+            raise BookingError(str(exc)) from exc
+    return scheduled_end
+
+
+def assert_unpaid_hold_cap(
+    db: Session,
+    *,
+    customer_user_id,
+    provider_user_id,
+    now: datetime | None = None,
+) -> None:
+    """At most MAX_UNPAID_HOLDS_PER_PROVIDER unpaid holds per customer and provider.
+
+    BIZ-012 (D6). An unpaid booking holds its slot until the payment deadline,
+    and nothing limited how many one account could take: five holds emptied a
+    provider's day, and they could be re-taken the moment they lapsed. Holds
+    that expire or are paid stop counting, so the cap releases itself.
+
+    The count runs under a transaction-scoped advisory lock on the
+    (customer, provider) pair. Without it, five parallel requests all counted
+    zero and three got through (BIZ-012 reopen). The lock is held until the
+    caller commits.
+    """
+    import hashlib
+
+    digest = hashlib.blake2b(
+        f"booking-hold:{customer_user_id}:{provider_user_id}".encode(), digest_size=8
+    ).digest()
+    key = int.from_bytes(digest, "big", signed=True)
+    db.execute(select(func.pg_advisory_xact_lock(key)))
+
+    open_holds = int(
+        db.scalar(
+            select(func.count(Booking.id)).where(
+                Booking.customer_user_id == customer_user_id,
+                Booking.provider_user_id == provider_user_id,
+                Booking.status == "pending_payment",
+                # Past its deadline it is lapsed, even before the sweep runs.
+                or_(
+                    Booking.payment_deadline_at.is_(None),
+                    Booking.payment_deadline_at > (now or datetime.now(UTC)),
+                ),
+            )
+        )
+        or 0
+    )
+    if open_holds >= MAX_UNPAID_HOLDS_PER_PROVIDER:
+        raise BookingError(
+            "You already have a booking with this provider waiting for payment. "
+            "Pay for it or cancel it before booking another time."
+        )
+
+
+#: How long a customer has to pay once the *provider* has said yes: a request
+#: accepted, or a customer's counter-offer agreed to. The customer may not be
+#: looking at the app at that moment, so 20 minutes would expire most of them.
+ACCEPTED_BY_PROVIDER_PAYMENT_WINDOW = timedelta(hours=24)
+
+
+def payment_deadline_from(now: datetime | None = None, *, customer_present: bool = True) -> datetime:
+    """When an unpaid booking lets go of its slot.
+
+    20 minutes when the customer has just booked and is at checkout; 24 hours
+    when the provider's acceptance is what made it payable.
+    """
+    window = (
+        timedelta(minutes=PAYMENT_WINDOW_MINUTES)
+        if customer_present
+        else ACCEPTED_BY_PROVIDER_PAYMENT_WINDOW
+    )
+    return (now or datetime.now(UTC)) + window
+
+
 def create_booking(
     db: Session,
     service: Service,
@@ -274,37 +397,13 @@ def create_booking(
 
     _validate_location(service, request)
 
-    scheduled_end = None
-    if quote.duration_minutes > 0:
-        if request.start_at is None:
-            raise BookingError("Choose a date and time.")
-        try:
-            scheduled_end = assert_slot_bookable(
-                db,
-                service,
-                start_at=request.start_at,
-                duration_minutes=quote.duration_minutes,
-                now=now,
-            )
-        except AvailabilityError as exc:
-            raise BookingError(str(exc)) from exc
-    elif request.start_at is not None:
-        # A service with no appointment length has no windows to check, so the full slot guard
-        # does not apply -- but the time still has to be a time someone could turn up at.
-        #
-        # Without this, `start_at` was stored unchecked whenever duration was 0: a booking
-        # created on 21 December was accepted with a scheduled start of 16 December, five days
-        # earlier, and persisted that way. A date already past cannot be attended, cannot be
-        # cancelled "in time", and sits in the provider's calendar as work that was never
-        # possible.
-        #
-        # Only the notice rule is applied here, which is the part that does not depend on
-        # windows. `lead_time_hours` already carries the provider's answer to "how much warning
-        # do I need", and 0 for a provider who takes immediate work still rules out the past.
-        try:
-            assert_lead_time_respected(service, start_at=request.start_at, now=now)
-        except AvailabilityError as exc:
-            raise BookingError(str(exc)) from exc
+    scheduled_end = validate_booking_start(
+        db,
+        service,
+        start_at=request.start_at,
+        duration_minutes=quote.duration_minutes,
+        now=now,
+    )
 
     # A provider cannot buy from themselves.
     #
@@ -336,26 +435,12 @@ def create_booking(
     # be re-taken the moment they lapsed. Holds that expire or are paid stop
     # counting, so the cap releases itself.
     if status == "pending_payment" and service.vendor_user_id is not None:
-        open_holds = int(
-            db.scalar(
-                select(func.count(Booking.id)).where(
-                    Booking.customer_user_id == request.customer_user_id,
-                    Booking.provider_user_id == service.vendor_user_id,
-                    Booking.status == "pending_payment",
-                    # Past its deadline it is lapsed, even before the sweep runs.
-                    or_(
-                        Booking.payment_deadline_at.is_(None),
-                        Booking.payment_deadline_at > (now or datetime.now(UTC)),
-                    ),
-                )
-            )
-            or 0
+        assert_unpaid_hold_cap(
+            db,
+            customer_user_id=request.customer_user_id,
+            provider_user_id=service.vendor_user_id,
+            now=now,
         )
-        if open_holds >= MAX_UNPAID_HOLDS_PER_PROVIDER:
-            raise BookingError(
-                "You already have a booking with this provider waiting for payment. "
-                "Pay for it or cancel it before booking another time."
-            )
 
     # Asking twice for the same time is not a second booking. Checked here so
     # the answer is a sentence rather than a constraint violation;
@@ -401,11 +486,7 @@ def create_booking(
         commission_amount=quote.commission_amount,
         provider_net_amount=quote.provider_net_amount,
         pricing_breakdown=quote.breakdown,
-        payment_deadline_at=(
-            (now or datetime.now(UTC)) + timedelta(minutes=PAYMENT_WINDOW_MINUTES)
-            if status == "pending_payment"
-            else None
-        ),
+        payment_deadline_at=payment_deadline_from(now) if status == "pending_payment" else None,
     )
     db.add(booking)
     db.flush()  # surface the overlap constraint here, not at commit

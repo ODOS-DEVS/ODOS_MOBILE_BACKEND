@@ -2022,6 +2022,10 @@ def accept_customer_quotation(
             "There is nothing of theirs to accept. Wait for their reply, or change your offer."
         )
 
+    from sqlalchemy.exc import IntegrityError as _IntegrityError
+
+    from app.services.service_booking_service import SLOT_TAKEN_MESSAGE, _is_slot_collision
+
     try:
         booking = accept_quotation(
             db,
@@ -2030,10 +2034,16 @@ def accept_customer_quotation(
             location_address=payload.location_address,
             customer_note=payload.customer_note,
         )
+        db.commit()
     except QuotationError as exc:
+        db.rollback()
         raise _bad_request(str(exc)) from exc
-
-    db.commit()
+    except _IntegrityError as exc:
+        # The time was taken between the check and the insert.
+        db.rollback()
+        if _is_slot_collision(exc):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SLOT_TAKEN_MESSAGE) from exc
+        raise
     db.refresh(booking)
     from app.services.service_notifications import notify_quotation_accepted
 
