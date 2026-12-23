@@ -490,6 +490,19 @@ def prepare_order_for_checkout(
         city=payload.address_city,
         config=delivery_config,
     )
+    requested_option = next(
+        (option for option in delivery_options if option.id == payload.delivery_method), None
+    )
+    if requested_option is not None and not requested_option.available:
+        # Say why, rather than quietly pricing another method and then
+        # reporting that "the delivery fee changed" (BIZ-025).
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{requested_option.title} isn't available: "
+                f"{requested_option.unavailable_reason or 'choose another delivery option'}."
+            ),
+        )
     delivery_method = resolve_active_delivery_method(
         delivery_options, payload.delivery_method or "economy"
     )
