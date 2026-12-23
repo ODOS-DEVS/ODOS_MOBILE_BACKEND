@@ -2895,6 +2895,27 @@ def _apply_provider_profile(store: Store, application: VendorApplication) -> Non
         store.provider_location_modes = application.service_location_modes
     if application.portfolio_image_urls:
         store.provider_portfolio_urls = application.portfolio_image_urls
+    # The trades and the fact that they applied (UX-019). Without these the
+    # approved provider was "pending with nothing behind it": not in the
+    # provider review queue, and /seller/services asked for the whole
+    # application again with the trade they had already picked unselected.
+    if application.service_category_ids and not store.provider_category_ids:
+        from sqlalchemy.orm import object_session
+
+        from app.models.service import ServiceCategory
+
+        session = object_session(application)
+        if session is not None:
+            wanted = list(application.service_category_ids)
+            ids = session.scalars(
+                select(ServiceCategory.id).where(
+                    or_(ServiceCategory.slug.in_(wanted), ServiceCategory.id.in_(wanted))
+                )
+            ).all()
+            if ids:
+                store.provider_category_ids = sorted(set(ids))
+    if store.provider_applied_at is None and store.provider_reviewed_at is None:
+        store.provider_applied_at = application.submitted_at or datetime.now(UTC)
 
 
 def approve_vendor_application(
