@@ -119,3 +119,32 @@ def test_the_wallet_read_shows_held_and_withdrawable(db, make_user, vendor_walle
     assert read.held_balance == 50
     assert read.withdrawable_balance == 30
     assert read.earnings_hold_days == settings.return_window_days
+
+
+# --- D14: the hold runs from the order's last delivery (BIZ-007 bypass) ---------------
+
+def test_an_early_package_is_held_until_the_whole_order_is_delivered(db, make_user, vendor_wallet):
+    """ORD-779911: hy's package settled 15 days ago, the other arrived today."""
+    vendor, wallet = vendor_wallet
+    order = _settled_order(db, make_user, vendor, wallet, amount=68.5, age_days=settings.return_window_days + 1)
+    order.status = "processing"  # another vendor's package is still on its way
+    order.delivered_at = None
+    db.flush()
+    assert wc.withdrawable_balance(db, wallet) == 0.0
+
+    order.status = "delivered"
+    order.delivered_at = datetime.now(UTC)  # the last package lands today
+    db.flush()
+    assert wc.withdrawable_balance(db, wallet) == 0.0
+
+    order.delivered_at = datetime.now(UTC) - timedelta(days=settings.return_window_days + 1)
+    db.flush()
+    assert wc.withdrawable_balance(db, wallet) == 68.5
+
+
+def test_a_cancelled_remainder_does_not_hold_forever(db, make_user, vendor_wallet):
+    vendor, wallet = vendor_wallet
+    order = _settled_order(db, make_user, vendor, wallet, amount=50, age_days=settings.return_window_days + 1)
+    order.status, order.delivered_at = "cancelled", None
+    db.flush()
+    assert wc.withdrawable_balance(db, wallet) == 50.0

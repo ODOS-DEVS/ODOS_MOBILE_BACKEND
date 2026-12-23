@@ -242,6 +242,12 @@ def _recent_vendor_transactions(db: Session, wallet: VendorWallet):
 _SETTLED_RETURN_STATUSES = ("rejected", "refunded", "exchanged")
 
 
+# Orders that will not get a (new) delivered_at: closed ones, and delivered
+# ones from before the column was kept. Their window is measured from the
+# settlement alone.
+_NO_DELIVERY_DATE_COMING = ("cancelled", "expired", "payment_failed", "delivered", "completed")
+
+
 def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
     """Earnings still inside the return window, or under an open return (BIZ-007, D4).
 
@@ -256,7 +262,9 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
     less any reversal already taken) is held back. Nothing about how earnings
     are credited changes; only what may be withdrawn.
     """
-    from app.models import ReturnRequest
+    from sqlalchemy import or_
+
+    from app.models import Order, ReturnRequest
 
     current = now or datetime.now(UTC)
     cutoff = current - timedelta(days=int(settings.return_window_days))
@@ -266,10 +274,28 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
         VendorWalletTransaction.order_id.is_not(None),
         VendorWalletTransaction.created_at > cutoff,
     )
+    # D14: the shopper's return window runs from the order's *last* delivery,
+    # so the hold must too. Counting from each package's own settlement let a
+    # vendor whose package arrived first withdraw while the order was still
+    # returnable, then go negative when the return came in (BIZ-007 bypass).
+    # An order still waiting on another package has no delivered_at yet and
+    # stays held.
+    settled_orders = select(VendorWalletTransaction.order_id).where(
+        VendorWalletTransaction.vendor_user_id == vendor_user_id,
+        VendorWalletTransaction.kind == "sale_settlement",
+        VendorWalletTransaction.order_id.is_not(None),
+    )
+    window_open = select(Order.id).where(
+        Order.id.in_(settled_orders),
+        or_(
+            Order.delivered_at > cutoff,
+            Order.delivered_at.is_(None) & Order.status.notin_(_NO_DELIVERY_DATE_COMING),
+        ),
+    )
     under_return = select(ReturnRequest.order_id).where(
         ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES),
     )
-    held_orders = union(recently_settled, under_return).subquery()
+    held_orders = union(recently_settled, window_open, under_return).subquery()
     per_order = (
         select(func.sum(VendorWalletTransaction.amount).label("net"))
         .where(
