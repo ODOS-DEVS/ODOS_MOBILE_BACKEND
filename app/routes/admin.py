@@ -486,6 +486,20 @@ def admin_kpi_metrics(
     return get_kpi_metrics(db, current_user)
 
 
+@router.get("/email-outbox")
+def get_email_outbox(
+    current_user: RequireUsersAdmin,
+    to: Annotated[str | None, Query(max_length=254)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """Email staging kept instead of sending, newest first. 404 in production."""
+    from app.services.email_outbox import list_emails, outbox_is_active
+
+    if not outbox_is_active():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="There is no email outbox here.")
+    return {"items": list_emails(to=to, limit=limit)}
+
+
 @router.get("/users", response_model=AdminPageRead[AdminUserRead])
 def get_users(
     current_user: RequireUsersAdmin,

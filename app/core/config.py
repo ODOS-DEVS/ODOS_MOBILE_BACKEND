@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     #: audience, which is the one check stopping a token minted for someone
     #: else's app from being accepted as ours.
     apple_audiences: str = ""
+    #: Keep email in the admin "Email outbox" instead of sending it. Staging
+    #: turns this on by itself (COOLIFY_BRANCH=staging); production never does,
+    #: whatever this says. See app/services/email_outbox.py.
+    email_outbox_enabled: bool = False
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
