@@ -253,3 +253,72 @@ def test_a_quote_booking_with_no_start_cannot_be_completed(db, world):
     with pytest.raises(BookingTransitionError):
         record_status_change(db, booking, to_status="completed", actor_role="provider")
 
+
+# --- D23: policy-sized refunds on a customer's own late cancellation -------------
+
+def _paid_confirmed(db, service, customer, *, starts_in):
+    booking = _booking(db, service, customer, status="confirmed", paid=250.0, deadline_in=None)
+    booking.scheduled_start_at = datetime.now(UTC) + starts_in
+    db.flush()
+    return booking
+
+
+def _refund_credits(db, user_id):
+    from app.models import CustomerWalletTransaction
+
+    return [t.amount for t in db.scalars(select(CustomerWalletTransaction).where(
+        CustomerWalletTransaction.user_id == user_id, CustomerWalletTransaction.kind == "credit_booking_refund"))]
+
+
+def _provider_fee(db, booking_id):
+    from app.models import VendorWalletTransaction
+
+    return [(t.kind, t.amount, t.gross_amount) for t in db.scalars(select(VendorWalletTransaction).where(
+        VendorWalletTransaction.booking_id == booking_id))]
+
+
+def test_a_late_customer_cancel_follows_the_terms(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    service.cancellation_free_hours, service.cancellation_fee_percent = 24, 50
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(hours=3))
+    record_status_change(db, booking, to_status="cancelled", actor_role="customer")
+    db.flush()
+    assert _refund_credits(db, customer.id) == [125.0]
+    assert booking.payment_status == "partially_refunded"
+    assert _provider_fee(db, booking.id) == [("booking_cancellation_fee", 123.75, 125.0)]
+
+
+def test_an_early_customer_cancel_is_refunded_in_full(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    service.cancellation_free_hours, service.cancellation_fee_percent = 24, 50
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(days=3))
+    record_status_change(db, booking, to_status="cancelled", actor_role="customer")
+    db.flush()
+    assert _refund_credits(db, customer.id) == [250.0]
+    assert booking.payment_status == "refunded"
+    assert _provider_fee(db, booking.id) == []
+
+
+def test_a_provider_cancel_always_refunds_in_full(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    service.cancellation_free_hours, service.cancellation_fee_percent = 24, 100
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(hours=1))
+    record_status_change(db, booking, to_status="cancelled", actor_role="provider")
+    db.flush()
+    assert _refund_credits(db, customer.id) == [250.0]
+
+
+def test_no_terms_means_a_full_refund(db, world):
+    from app.services.service_booking_service import record_status_change
+
+    _, customer, service = world
+    booking = _paid_confirmed(db, service, customer, starts_in=timedelta(hours=1))
+    record_status_change(db, booking, to_status="cancelled", actor_role="customer")
+    db.flush()
+    assert _refund_credits(db, customer.id) == [250.0]

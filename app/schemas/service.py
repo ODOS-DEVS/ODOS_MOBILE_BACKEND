@@ -283,6 +283,9 @@ class ServiceDetailRead(ServiceSummaryRead):
     max_advance_days: int
     requirements_note: str | None = None
     cancellation_policy: str | None = None
+    #: D23: the refund terms. Both null = no policy, full refund.
+    cancellation_free_hours: int | None = None
+    cancellation_fee_percent: int | None = None
     booking_count: int = 0
     packages: list[ServicePackageRead] = []
     addons: list[ServiceAddonRead] = []
@@ -315,6 +318,10 @@ class ServiceWrite(BaseModel):
     max_advance_days: int = Field(default=60, ge=1, le=365)
     requirements_note: str | None = None
     cancellation_policy: str | None = None
+    #: D23: free to cancel up to this many hours before the start ...
+    cancellation_free_hours: int | None = Field(default=None, ge=0, le=720)
+    #: ... after which the provider keeps this share of the payment.
+    cancellation_fee_percent: int | None = Field(default=None, ge=0, le=100)
 
     @field_validator("pricing_model")
     @classmethod

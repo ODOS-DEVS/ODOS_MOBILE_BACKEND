@@ -257,6 +257,11 @@ class Service(Base):
 
     requirements_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancellation_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The terms a refund follows (D23). Free to cancel up to this many hours
+    #: before the start; after that the provider keeps cancellation_fee_percent
+    #: of the payment. Both null means no policy: a full refund.
+    cancellation_free_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cancellation_fee_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     #: draft | pending_review | active | paused | rejected | archived.
     #: Only 'active' is publicly bookable; enforced in the booking service.

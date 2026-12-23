@@ -246,12 +246,24 @@ def record_status_change(
         # cancelled it, a dispute ruling included (BIZ-029, D15). Before this,
         # nothing refunded it and the escrow held the payment for good.
         if (booking.amount_paid or 0) > 0:
-            from app.services.booking_refund_service import refund_booking_to_wallet
+            from app.services.booking_refund_service import policy_refund_share, refund_booking_to_wallet
 
+            # D23: a customer's own cancellation follows the service's
+            # cancellation terms. Provider declines and cancellations, expiry,
+            # late payments and admin rulings always refund in full.
+            share = 1.0
+            if to_status == "cancelled" and actor_role == "customer":
+                share = policy_refund_share(booking, booking.service or db.get(Service, booking.service_id), now=now)
             refund_booking_to_wallet(
                 db,
                 booking,
-                reason="The booking was cancelled, so its payment has been returned.",
+                reason=(
+                    "The booking was cancelled, so its payment has been returned."
+                    if share >= 1
+                    else "The booking was cancelled inside the provider's notice window, "
+                    "so part of the payment is kept as a cancellation fee."
+                ),
+                share=share,
             )
 
     return event
