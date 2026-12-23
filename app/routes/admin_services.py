@@ -204,6 +204,11 @@ def post_provider_decision(
     notify_provider_application_decided(
         db, store, decision=payload.resolved_decision, reason=payload.reason
     )
+    # create_notification_event only flushes and get_db never commits, so the
+    # vendor's notice was rolled back at the end of every request (INT-005).
+    # Every other service notifier is followed by a commit; this one was not.
+    db.commit()
+    db.refresh(store)
     return store
 
 
