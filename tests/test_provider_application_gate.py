@@ -261,7 +261,7 @@ def test_an_approved_provider_may_submit():
     assert service.status == "pending_review"
 
 
-@pytest.mark.parametrize("target", ["draft", "paused", "archived"])
+@pytest.mark.parametrize("target", ["draft", "archived"])
 def test_drafting_and_withdrawing_are_never_gated(target):
     """A vendor waiting on a decision should be building, and must always be
     able to take their own listing down."""
@@ -269,6 +269,15 @@ def test_drafting_and_withdrawing_are_never_gated(target):
     service = make_service(store, status="draft")
     set_service_status(FakeDb(store, service), service.id, target, user_for(store))
     assert service.status == target
+
+
+def test_pausing_a_live_listing_is_never_gated():
+    """Pausing is only for a live listing (D24: paused means "paused as
+    approved"), and taking a live listing down is never gated."""
+    store = make_store(offerings=["products", "services"], provider_verification="pending")
+    service = make_service(store, status="active")
+    set_service_status(FakeDb(store, service), service.id, "paused", user_for(store))
+    assert service.status == "paused"
 
 
 def test_unpausing_is_gated_too():

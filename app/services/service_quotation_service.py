@@ -117,7 +117,7 @@ def _quote_amount(amount) -> float:
     try:
         parsed = parse_price(amount)
     except ValueError as exc:
-        raise QuotationError(str(exc)) from exc
+        raise QuotationError(f"Check the amount: {exc}") from exc
     if parsed is None or parsed <= 0:
         raise QuotationError("Enter the amount you are quoting, above GH₵0.")
     return parsed
