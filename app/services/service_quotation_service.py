@@ -126,8 +126,9 @@ def send_quotation(
 
     if quotation.status not in ("requested", "sent"):
         raise QuotationError("This request can no longer be quoted.")
-    if amount is None or amount < 0:
-        raise QuotationError("Enter the amount you are quoting.")
+    if amount is None or amount <= 0:
+        # A GHS 0 quote made a booking nobody could pay or confirm (BIZ-033).
+        raise QuotationError("Enter the amount you are quoting, above GHS 0.")
 
     moment = now or datetime.now(UTC)
     days = validity_days or DEFAULT_QUOTE_VALIDITY_DAYS
@@ -175,8 +176,8 @@ def place_offer(
 
     if actor_role not in ("customer", "provider"):
         raise QuotationError("An offer comes from the customer or the provider.")
-    if amount is None or amount < 0:
-        raise QuotationError("Enter an amount.")
+    if amount is None or amount <= 0:
+        raise QuotationError("Enter an amount above GHS 0.")
 
     moment = now or datetime.now(UTC)
 

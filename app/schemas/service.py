@@ -1032,7 +1032,9 @@ class QuotationSendWrite(BaseModel):
 
     # Capped at what the payment row can hold. Without it a typo-sized quote was accepted,
     # became a booking, and crashed checkout with a 500 -- see MAX_AMOUNT.
-    amount: float = Field(ge=0, le=MAX_AMOUNT)
+    # And above zero: a GHS 0 quote became a booking that could never be paid
+    # or confirmed and held its slot for good (BIZ-033).
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
     estimated_duration_minutes: int | None = Field(default=None, gt=0)
     validity_days: int | None = Field(default=None, ge=1, le=90)

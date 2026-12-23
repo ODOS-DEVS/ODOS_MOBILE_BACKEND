@@ -66,7 +66,10 @@ class TestThePrice:
         with pytest.raises(ValidationError):
             QuotationSendWrite(amount=-1.0)
 
-    def test_zero_is_allowed(self):
-        """A provider waiving the fee is a real answer, and not the same as
-        declining to quote."""
-        assert QuotationSendWrite(amount=0.0).amount == 0.0
+    def test_zero_is_refused(self):
+        """D15 (BIZ-033): a GHS 0 quote became a booking that could never be
+        paid or confirmed and held its slot for good. A provider waiving the
+        fee is real, but no zero-value booking path exists to carry it, so
+        the quote is refused rather than half-honoured."""
+        with pytest.raises(ValidationError):
+            QuotationSendWrite(amount=0.0)
