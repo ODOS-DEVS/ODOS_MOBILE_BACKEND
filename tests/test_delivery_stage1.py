@@ -22,7 +22,6 @@ from app.core.database import get_db
 from app.models import (
     Courier,
     CourierApplication,
-    Delivery,
     DeliveryEvent,
     DeliveryOffer,
     DeliveryZone,
@@ -709,7 +708,8 @@ def test_assign_unassign_cancel_rules(db, client_as, make_vendor, make_paid_orde
     body = assigned.json()
     assert body["status"] == "accepted" and body["rider"]["courier_id"] == str(odos_rider.id)
     assert body["fleet"] == "odos"
-    assert body["allowed_actions"] == ["unassign", "cancel"]
+    # Stage 2 adds the pickup-code reset while a rider is collecting.
+    assert body["allowed_actions"] == ["unassign", "cancel", "reset_pickup_code"]
     assert any(e["kind"] == "assign" and e["note"] == "nearest" for e in body["events"])
     db.refresh(offer)
     assert offer.status == "closed" and offer.closed_reason == "admin_assigned"
