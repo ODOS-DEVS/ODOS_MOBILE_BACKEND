@@ -373,6 +373,24 @@ class Store(Base):
         Boolean, default=True, server_default="true", nullable=False
     )
 
+    # --- Who carries this shop's orders ------------------------------------
+    # own    the shop's own riders / its own dispatch (the original flow)
+    # odos   ODOS riders carry every order once it is marked ready
+    # hybrid the shop's own riders on the ODOS app get first refusal; after
+    #        `hybrid_fallback_minutes` unclaimed the offer widens to ODOS riders
+    # A CHECK constraint, not a native enum: see app/models/delivery.py.
+    delivery_mode: Mapped[str] = mapped_column(
+        String(16), default="own", server_default="own", nullable=False
+    )
+    hybrid_fallback_minutes: Mapped[int] = mapped_column(
+        Integer, default=10, server_default="10", nullable=False
+    )
+    #: First time the shop handed deliveries to ODOS riders. Kept when it
+    #: switches back, so "customer since" survives a trial.
+    odos_delivery_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     is_active: Mapped[bool] = mapped_column(
         Boolean,

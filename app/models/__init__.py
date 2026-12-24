@@ -53,6 +53,7 @@ from app.models.delivery import (
     DeliveryStatus,
 )
 from app.models.delivery_settings import DeliverySettings
+from app.models.delivery_zone import DeliveryZone, VendorRiderInvite
 from app.models.guide import GuideVideo
 from app.models.homepage import (
     LAYOUT_ARCHIVED,
@@ -205,6 +206,8 @@ __all__ = [
     "CustomerWalletTopUp",
     "CustomerWalletTransaction",
     "DeliverySettings",
+    "DeliveryZone",
+    "VendorRiderInvite",
     "InventoryMovement",
     "SupportChatStatus",
     "Market",

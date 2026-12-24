@@ -11,11 +11,12 @@ for courier pay would be the mistake -- not a design choice.
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
     Enum,
     Float,
@@ -39,6 +40,12 @@ from app.core.database import Base
 if TYPE_CHECKING:
     from app.models.order import Order
     from app.models.user import User
+
+
+#: Courier.status values (operational standing, separate from the
+#: application/approval status that lives on users.courier_status).
+COURIER_ACTIVE = "active"
+COURIER_SUSPENDED = "suspended"
 
 
 class CourierStatus(str, enum.Enum):
@@ -107,6 +114,17 @@ class CourierApplication(Base):
     id_document_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     region: Mapped[str] = mapped_column(String(120), nullable=False)
     city: Mapped[str] = mapped_column(String(120), nullable=False)
+    licence_number: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    licence_document_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    licence_expires_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    vehicle_photo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: The vendor invitation this application answered, when the applicant's
+    #: verified phone matched one. That is what puts them in the vendor's fleet.
+    invite_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("vendor_rider_invites.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     rejection_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reviewed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -188,6 +206,23 @@ class Courier(Base):
     total_deliveries: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # 'active' | 'suspended'. A suspended rider cannot go online, see the pool,
+    # claim, or be assigned -- enforced server-side in courier_controller and
+    # the admin assign path, never left to the app. A vendor removing one of
+    # its riders suspends them too ("Removed by vendor") rather than quietly
+    # turning them into an ODOS rider.
+    status: Mapped[str] = mapped_column(
+        String(12), nullable=False, default=COURIER_ACTIVE, server_default=COURIER_ACTIVE
+    )
+    suspended_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    suspended_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -199,6 +234,9 @@ class Courier(Base):
     )
 
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
+    suspended_by_user: Mapped["User | None"] = relationship(
+        foreign_keys=[suspended_by_user_id]
+    )
     wallet: Mapped["CourierWallet | None"] = relationship(
         back_populates="courier", uselist=False
     )

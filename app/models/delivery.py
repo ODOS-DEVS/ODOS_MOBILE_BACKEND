@@ -35,6 +35,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -51,6 +52,7 @@ from app.core.database import Base
 # gives type checkers and editors the real types without that cost.
 if TYPE_CHECKING:
     from app.models.courier import Courier
+    from app.models.delivery_zone import DeliveryZone
     from app.models.order import Order
 
 
@@ -181,6 +183,33 @@ class Delivery(Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- Rider pay, frozen at creation ------------------------------------
+    # Computed once from the zone's rates when the delivery is created and
+    # never recomputed: an admin editing a zone's rates must not change what a
+    # rider was promised for work already in flight. See
+    # app/services/delivery_zone_service.py.
+    zone_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("delivery_zones.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    #: Straight-line pickup -> drop-off x 1.3 road factor. Null when either end
+    #: has no map pin.
+    distance_km: Mapped[float | None] = mapped_column(
+        Numeric(7, 2, asdecimal=False), nullable=True
+    )
+    rider_pay_amount: Mapped[float | None] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=True
+    )
+    rider_pay_breakdown: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    #: Who is meant to carry it: 'odos' (ODOS riders) or 'vendor' (the shop's
+    #: own riders on the ODOS app). Follows the open offer's scope, then the
+    #: courier who actually holds it.
+    fleet: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="odos", server_default="odos"
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -190,6 +219,7 @@ class Delivery(Base):
 
     order: Mapped[Order] = relationship()
     courier: Mapped[Courier | None] = relationship()
+    zone: Mapped[DeliveryZone | None] = relationship()
     events: Mapped[list[DeliveryEvent]] = relationship(
         back_populates="delivery",
         cascade="all, delete-orphan",
