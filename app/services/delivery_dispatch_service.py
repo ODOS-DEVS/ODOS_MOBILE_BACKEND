@@ -272,6 +272,10 @@ def open_offer(
     if delivery.courier_id is None:
         delivery.fleet = FLEET_VENDOR if scope_to_vendor else FLEET_ODOS
     db.flush()
+    # Riders who would see it in their pool hear about it (after commit).
+    from app.services.delivery_realtime import queue_offered
+
+    queue_offered(db, offer)
     return offer
 
 

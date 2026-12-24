@@ -61,6 +61,12 @@ def allowed_actions(delivery: Delivery) -> list[str]:
         actions.append("unassign")
     if delivery.status in CANCELLABLE_STATUSES:
         actions.append("cancel")
+    from app.services.delivery_codes import DROPOFF_CODE_VISIBLE, PICKUP_CODE_VISIBLE
+
+    if delivery.courier_id is not None and delivery.status in PICKUP_CODE_VISIBLE:
+        actions.append("reset_pickup_code")
+    if delivery.status in DROPOFF_CODE_VISIBLE:
+        actions.append("reset_dropoff_code")
     return actions
 
 
@@ -151,6 +157,12 @@ def assign_delivery(
     order = delivery.order
     order.courier_id = courier.id
     order.courier_assigned_at = now
+    # A fresh pickup code for the shop to give this rider.
+    from app.services.delivery_codes import issue_pickup_code
+    from app.services.delivery_realtime import queue_assigned
+
+    issue_pickup_code(delivery)
+    queue_assigned(db, delivery, by="admin")
     db.flush()
 
     notify_user(

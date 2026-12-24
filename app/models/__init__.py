@@ -283,6 +283,11 @@ from app.services.delivery_order_sync import install as _install_delivery_order_
 
 _install_delivery_order_sync()
 
+# Delivery events over /api/ws, published after commit (delivery stage 2).
+from app.services.delivery_realtime import install as _install_delivery_realtime  # noqa: E402
+
+_install_delivery_realtime()
+
 # Every committed store change clears that store's caches (UX-029, D19).
 from app.core.cache import install_store_cache_invalidation  # noqa: E402
 

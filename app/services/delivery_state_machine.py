@@ -80,6 +80,22 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         frozenset({S.DELIVERY_VERIFICATION.value}),
         S.DELIVERED.value,
     ),
+    # The order side finished the package another way while the parcel was
+    # with the rider: the shopper confirmed receipt (e.g. after a photo drop),
+    # ODOS support force-delivered, or the auto-release window closed. System
+    # only -- never a rider intent -- and only once the goods were collected.
+    "confirm_received": (
+        frozenset(
+            {
+                S.PICKED_UP.value,
+                S.EN_ROUTE_TO_CUSTOMER.value,
+                S.ARRIVED_AT_CUSTOMER.value,
+                S.DELIVERY_VERIFICATION.value,
+                S.CUSTOMER_UNAVAILABLE.value,
+            }
+        ),
+        S.DELIVERED.value,
+    ),
     # --- exceptions -------------------------------------------------------
     "report_customer_unavailable": (
         frozenset({S.ARRIVED_AT_CUSTOMER.value, S.DELIVERY_VERIFICATION.value}),
@@ -156,7 +172,10 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
 
 #: Intents a rider may trigger from their own app. Everything else in
 #: TRANSITIONS is reachable only by the system, a vendor, or an admin.
-#: `complete_pickup` and `complete_delivery` are deliberately absent.
+#: `complete_pickup` and `complete_delivery` are deliberately absent: the only
+#: way a rider reaches them is by typing the code its holder gave them
+#: (delivery_handover_service.verify_pickup / verify_dropoff), which applies
+#: them server-side after a constant-time match.
 COURIER_INTENTS: frozenset[str] = frozenset(
     {
         "start_pickup",
@@ -252,4 +271,9 @@ def apply_transition(
             context=context,
         )
     )
+    # Published only once the caller's transaction commits (see
+    # delivery_realtime); never fails the move itself.
+    from app.services.delivery_realtime import queue_status_changed
+
+    queue_status_changed(db, delivery, previous, next_status)
     return delivery

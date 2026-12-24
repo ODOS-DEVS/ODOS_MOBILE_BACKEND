@@ -65,6 +65,8 @@ FAILED = "failed"
 CONFIRMATION_CUSTOMER = "customer"
 CONFIRMATION_AUTO_RELEASE = "auto_release"
 CONFIRMATION_ADMIN_OVERRIDE = "admin_override"
+#: The ODOS rider typed the shopper's drop-off code (delivery stage 2).
+CONFIRMATION_COURIER_CODE = "courier_code"
 
 # --- Settlement status ---
 SETTLEMENT_NOT_ELIGIBLE = "not_eligible"
@@ -263,6 +265,94 @@ def dispatch_package(
     return True
 
 
+def dispatch_package_with_courier(
+    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None
+) -> bool:
+    """The ODOS rider has collected this bag (the shop's pickup code matched).
+
+    The courier-side twin of dispatch_package: the package goes
+    out_for_delivery with its own auto-release clock, and the timeline says a
+    rider collected it. Two differences, both deliberate:
+
+    * no fulfilment-ladder check -- the shop handed the parcel over and gave
+      the rider its code, which is the dispatch;
+    * no SMS. The shopper hears through the in-app notification and push that
+      carries their drop-off code (delivery_handover_service).
+
+    Idempotent: a package already out (the shop dispatched it themselves) or
+    finished is left alone.
+    """
+    if package.vendor_status == "cancelled" or package.delivery_status in (
+        OUT_FOR_DELIVERY,
+        DELIVERED,
+    ):
+        return False
+
+    now = datetime.now(UTC)
+    package.delivery_status = OUT_FOR_DELIVERY
+    package.vendor_status = "out_for_delivery"
+    package.dispatched_at = now
+    package.dispatch_attempt_count = (package.dispatch_attempt_count or 0) + 1
+    package.auto_release_at = now + timedelta(hours=AUTO_RELEASE_GRACE_HOURS)
+    package.delivery_reminder_sent_at = None
+    package.reschedule_requested_at = None
+    package.reschedule_note = None
+    package.tracking_eta = "Out for delivery · with your ODOS rider"
+
+    recompute_order_rollup(order)
+    _record_event(
+        db,
+        order,
+        status_value=OUT_FOR_DELIVERY,
+        actor_role="courier",
+        actor_id=rider_user_id,
+        note=_package_note(order, package, "collected by the ODOS rider"),
+        event_type="COURIER_PICKED_UP",
+        extra_metadata={
+            "attempt": package.dispatch_attempt_count,
+            "package_id": str(package.id),
+            "package_number": package.package_number,
+            "store_name": package.store_name,
+        },
+    )
+    return True
+
+
+def complete_package_by_courier_code(
+    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None
+) -> set[uuid.UUID]:
+    """The rider typed the shopper's drop-off code: the package is delivered
+    through the one completion path, so vendor settlement (and the rider's
+    own credit, see on_package_completed) fire exactly once. The caller
+    commits."""
+    if package.vendor_status == "cancelled" or package.delivery_status == DELIVERED:
+        return set()
+    changed = _complete_package(
+        db,
+        order,
+        package,
+        confirmation_method=CONFIRMATION_COURIER_CODE,
+        actor_role="courier",
+        actor_id=rider_user_id,
+        note=_package_note(order, package, "handed over · delivery code confirmed"),
+        event_type="COURIER_CODE_VERIFIED",
+    )
+    remaining = [
+        p for p in order.packages if p.vendor_status != "cancelled" and p.delivery_status != DELIVERED
+    ]
+    _notify_customer_delivered(
+        db,
+        order,
+        title="Order delivered" if not remaining else "Package delivered",
+        body=(
+            f"Order #{order.order_number} has arrived. Thanks for shopping with ODOS."
+            if not remaining
+            else f"Part of order #{order.order_number} has arrived. {len(remaining)} more on the way."
+        ),
+    )
+    return changed
+
+
 def _package_note(order: Order, package: OrderPackage, verb: str) -> str:
     """Timeline copy that names the shop when there is more than one.
 
@@ -356,6 +446,21 @@ def _complete_package(
     # transaction, same commit) rather than a separate async pipeline —
     # crediting a wallet is pure Postgres arithmetic here, not an external
     # payment-gateway call, so there's nothing to make "pending" about it.
+    # An ODOS rider carrying this bag finishes with it, whoever completed the
+    # package (their verified code, the shopper, support, auto-release), and
+    # is paid exactly once. Before vendor settlement on purpose: settlement
+    # reads whether ODOS carried the bag to decide who keeps the delivery fee.
+    from app.services.delivery_settlement_service import on_package_completed
+
+    on_package_completed(
+        db,
+        order,
+        package,
+        confirmation_method=confirmation_method,
+        actor_role=actor_role,
+        actor_id=actor_id,
+    )
+
     changed_wallet_vendor_ids: set[uuid.UUID] = set()
     if package.vendor_user_id:
         changed_wallet_vendor_ids = settle_vendor_wallets_for_order(

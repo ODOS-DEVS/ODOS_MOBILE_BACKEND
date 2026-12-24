@@ -484,6 +484,7 @@ def _delivery_fee_by_vendor(
     order: Order,
     *,
     vendor_scope: set[uuid.UUID] | None = None,
+    db: Session | None = None,
 ) -> dict[uuid.UUID, float]:
     """What each vendor is owed for carrying their own package.
 
@@ -491,13 +492,23 @@ def _delivery_fee_by_vendor(
     from the store's current settings: a shop that raises its delivery price
     on Tuesday must not be paid the new price for a Monday order the customer
     was charged the old one for.
+
+    A package an ODOS rider carried (delivery.fleet == 'odos') earns the shop
+    no delivery fee: the shop paid no rider, ODOS did, and ODOS keeps the fee
+    (delivery stage 2). The shop's own riders on the ODOS app are still the
+    shop's cost, so a vendor-fleet delivery leaves the fee with the shop.
     """
+    from app.services.delivery_settlement_service import odos_carried
+
     fees: dict[uuid.UUID, float] = {}
     for package in getattr(order, "packages", []) or []:
         vendor_user_id = package.vendor_user_id
         if not vendor_user_id:
             continue
         if vendor_scope and vendor_user_id not in vendor_scope:
+            continue
+        if db is not None and odos_carried(db, order, package):
+            fees[vendor_user_id] = 0.0
             continue
         fees[vendor_user_id] = float(package.delivery_fee or 0.0)
     return fees
@@ -528,7 +539,7 @@ def settle_vendor_wallets_for_order(
     if not allocations:
         return set()
 
-    delivery_fees = _delivery_fee_by_vendor(order, vendor_scope=vendor_scope)
+    delivery_fees = _delivery_fee_by_vendor(order, vendor_scope=vendor_scope, db=db)
 
     changed_vendor_ids: set[uuid.UUID] = set()
     for vendor_user_id, allocation in allocations.items():
