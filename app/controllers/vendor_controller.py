@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
 from app.controllers.order_cancellation_controller import settle_cancelled_package
+from app.controllers.vendor_fleet_controller import apply_delivery_mode, delivery_mode_fields
 from app.controllers.wallet_controller import publish_vendor_wallet_updates
 from app.core.admin_pagination import normalize_page_params, paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
@@ -555,7 +556,75 @@ def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, f
     }
 
 
-def _serialize_vendor_order(db: Session, user: User, order: Order) -> VendorOrderRead | None:
+def _rider_display_name(full_name: str | None) -> str | None:
+    parts = (full_name or "").split()
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return f"{parts[0]} {parts[-1][0].upper()}."
+
+
+def vendor_delivery_summaries(
+    db: Session, user: User, order_ids: list
+) -> dict:
+    """order_id -> VendorOrderDeliveryRead for this vendor's stores, in three
+    queries whatever the number of orders (deliveries, couriers, riders).
+
+    Per order: the latest delivery that wasn't cancelled, else the latest.
+    """
+    from app.models import ACTIVE_STATUSES, Courier, Delivery
+    from app.schemas.vendor import VendorOrderDeliveryRead
+
+    if not order_ids:
+        return {}
+    store_ids = select(Store.id).where(Store.vendor_user_id == user.id)
+    deliveries = db.scalars(
+        select(Delivery)
+        .where(Delivery.order_id.in_(order_ids), Delivery.vendor_id.in_(store_ids))
+        .order_by(Delivery.created_at.desc(), Delivery.id.desc())
+    ).all()
+    chosen: dict = {}
+    for delivery in deliveries:
+        current = chosen.get(delivery.order_id)
+        if current is None or (current.status == "cancelled" and delivery.status != "cancelled"):
+            chosen[delivery.order_id] = delivery
+    courier_ids = {d.courier_id for d in chosen.values() if d.courier_id}
+    couriers = (
+        {c.id: c for c in db.scalars(select(Courier).where(Courier.id.in_(courier_ids))).all()}
+        if courier_ids
+        else {}
+    )
+    rider_ids = {c.user_id for c in couriers.values()}
+    riders = (
+        {u.id: u for u in db.scalars(select(User).where(User.id.in_(rider_ids))).all()}
+        if rider_ids
+        else {}
+    )
+    result = {}
+    for order_id, delivery in chosen.items():
+        courier = couriers.get(delivery.courier_id) if delivery.courier_id else None
+        rider = riders.get(courier.user_id) if courier else None
+        holding = delivery.status in ACTIVE_STATUSES
+        result[order_id] = VendorOrderDeliveryRead(
+            id=delivery.id,
+            status=delivery.status,
+            fleet=delivery.fleet,
+            rider_name=_rider_display_name(rider.full_name) if rider else None,
+            rider_phone=rider.phone_number if rider and holding else None,
+            vehicle_type=getattr(courier.vehicle_type, "value", courier.vehicle_type)
+            if courier
+            else None,
+            accepted_at=delivery.accepted_at,
+            picked_up_at=delivery.picked_up_at,
+            delivered_at=delivery.delivered_at,
+        )
+    return result
+
+
+def _serialize_vendor_order(
+    db: Session, user: User, order: Order, delivery_map: dict | None = None
+) -> VendorOrderRead | None:
     matching_items = _matching_vendor_items(db, user, order)
     if not matching_items:
         return None
@@ -622,6 +691,10 @@ def _serialize_vendor_order(db: Session, user: User, order: Order) -> VendorOrde
         cancellation_reason_code=order.cancellation_reason_code,
         cancellation_reason=order.cancellation_reason,
         refund_status=order.refund_status or "not_applicable",
+        delivery=(
+            delivery_map if delivery_map is not None
+            else vendor_delivery_summaries(db, user, [order.id])
+        ).get(order.id),
         timeline=[
             OrderStatusEventRead.model_validate(event) for event in order.timeline
         ],
@@ -683,6 +756,8 @@ def list_vendor_orders_payloads(
     )
 
     payloads: list[VendorOrderRead] = []
+    # Batched: one lookup for every order's delivery, not one per order.
+    delivery_map = vendor_delivery_summaries(db, user, [order.id for order in orders])
     for order in orders:
         if (
             not include_unfulfillable
@@ -690,7 +765,7 @@ def list_vendor_orders_payloads(
             and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
         ):
             continue
-        payload = _serialize_vendor_order(db, user, order)
+        payload = _serialize_vendor_order(db, user, order, delivery_map)
         if payload:
             payloads.append(payload)
 
@@ -3286,7 +3361,7 @@ async def upload_vendor_business_certificate(
     return serialize_vendor_store(store)
 
 
-def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
+def _delivery_settings_read(store, config, db: Session | None = None) -> VendorDeliverySettingsRead:
     pricing = vendor_delivery_pricing(store, config)
     return VendorDeliverySettingsRead(
         economy_fee=store.delivery_fee_economy,
@@ -3303,6 +3378,7 @@ def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
         max_fee=MAX_VENDOR_DELIVERY_FEE,
         max_free_delivery_threshold=MAX_FREE_DELIVERY_THRESHOLD,
         is_custom=pricing.is_custom,
+        **(delivery_mode_fields(db, store) if db is not None else {}),
     )
 
 
@@ -3314,7 +3390,7 @@ def fetch_vendor_delivery_settings(db: Session, user: User) -> VendorDeliverySet
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
-    return _delivery_settings_read(store, get_delivery_config(db))
+    return _delivery_settings_read(store, get_delivery_config(db), db)
 
 
 #: Delivery tiers from slowest to fastest. A shopper paying more must get it sooner.
@@ -3409,6 +3485,15 @@ def update_vendor_delivery_settings(
 
     _reject_inverted_delivery_tiers(provided, store, get_delivery_config(db))
 
+    # Who delivers. Validated (422 when ODOS can't serve the shop) before any
+    # fee is written, so a refused mode change never half-saves the form.
+    apply_delivery_mode(
+        db,
+        store,
+        delivery_mode=provided.pop("delivery_mode", None),
+        hybrid_fallback_minutes=provided.pop("hybrid_fallback_minutes", None),
+    )
+
     field_map = {
         "economy_fee": "delivery_fee_economy",
         "express_fee": "delivery_fee_express",
@@ -3434,7 +3519,7 @@ def update_vendor_delivery_settings(
     # the fee it was quoted — recorded on its package at checkout — so a shop
     # raising its price today is never paid the new rate for yesterday's
     # delivery, and never paid less either.
-    return _delivery_settings_read(store, get_delivery_config(db))
+    return _delivery_settings_read(store, get_delivery_config(db), db)
 
 
 # Re-exported so every module and router importing from here keeps working

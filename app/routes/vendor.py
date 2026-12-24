@@ -75,6 +75,12 @@ from app.controllers.vendor_controller import (
     update_vendor_voucher,
     upload_vendor_business_certificate,
 )
+from app.controllers.vendor_fleet_controller import (
+    create_vendor_rider_invite,
+    list_vendor_riders,
+    remove_vendor_rider,
+    revoke_vendor_rider_invite,
+)
 from app.controllers.wallet_controller import (
     create_vendor_withdrawal_request,
     fetch_vendor_wallet,
@@ -121,6 +127,9 @@ from app.schemas.vendor import (
     VendorReturnRequestUpdate,
     VendorReviewRead,
     VendorReviewReplyUpdate,
+    VendorRiderInviteCreate,
+    VendorRiderInviteRead,
+    VendorRidersRead,
     VendorStoreRead,
     VendorStoreSectionCreate,
     VendorStoreSectionProductsReplace,
@@ -1012,6 +1021,50 @@ def patch_vendor_delivery_settings(
     go back to the ODOS default. New prices apply to future orders only.
     """
     return update_vendor_delivery_settings(db, current_user, payload)
+
+
+@router.get("/riders", response_model=VendorRidersRead)
+def get_vendor_riders(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """This shop's own riders on the ODOS Rider app, and its pending invites."""
+    return list_vendor_riders(db, current_user)
+
+
+@router.post(
+    "/riders/invites",
+    response_model=VendorRiderInviteRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_vendor_rider_invite(
+    payload: VendorRiderInviteCreate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Invite a rider by phone. When they apply in the ODOS Rider app with this
+    (verified) number they join this shop's fleet without waiting for review."""
+    return create_vendor_rider_invite(db, current_user, payload)
+
+
+@router.delete("/riders/invites/{invite_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_vendor_rider_invite(
+    invite_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    revoke_vendor_rider_invite(db, current_user, invite_id)
+
+
+@router.post("/riders/{courier_id}/remove", status_code=status.HTTP_204_NO_CONTENT)
+def post_vendor_rider_remove(
+    courier_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Stop a rider carrying this shop's deliveries. They are suspended, not
+    moved into ODOS's own pool."""
+    remove_vendor_rider(db, current_user, courier_id)
 
 
 @router.get("/store", response_model=VendorStoreRead)

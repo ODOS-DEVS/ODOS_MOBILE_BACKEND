@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -277,6 +278,17 @@ class VendorDeliverySettingsRead(BaseModel):
     #: True once the shop has set any of its own numbers.
     is_custom: bool = False
 
+    # --- Who delivers (stage 1) ---------------------------------------------
+    #: own | odos | hybrid
+    delivery_mode: str = "own"
+    hybrid_fallback_minutes: int = 10
+    #: Whether ODOS riders can serve this shop at all (courier product on, and
+    #: a zone covers the shop's pin or a default zone exists). When False the
+    #: odos/hybrid options are refused with 422.
+    odos_delivery_available: bool = False
+    #: The shop's own riders on the ODOS app who may currently work.
+    active_rider_count: int = 0
+
 
 class VendorDeliverySettingsUpdate(BaseModel):
     """Null clears an override and returns that field to the platform default.
@@ -292,6 +304,41 @@ class VendorDeliverySettingsUpdate(BaseModel):
     free_delivery_threshold: float | None = Field(default=None, ge=0)
     express_enabled: bool | None = None
     same_day_enabled: bool | None = None
+    delivery_mode: Literal["own", "odos", "hybrid"] | None = None
+    hybrid_fallback_minutes: int | None = Field(default=None, ge=2, le=120)
+
+
+class VendorRider(BaseModel):
+    courier_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+    vehicle_type: str
+    plate_number: str | None
+    #: active | suspended
+    status: str
+    is_online: bool
+    total_deliveries: int
+    rating: float | None
+    last_active_at: datetime | None
+
+
+class VendorRiderInviteRead(BaseModel):
+    id: uuid.UUID
+    full_name: str
+    phone_number: str
+    #: pending | accepted | revoked
+    status: str
+    created_at: datetime
+
+
+class VendorRidersRead(BaseModel):
+    riders: list[VendorRider]
+    invites: list[VendorRiderInviteRead]
+
+
+class VendorRiderInviteCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
+    phone_number: str = Field(min_length=9, max_length=30)
 
 
 class VendorVoucherRead(BaseModel):
@@ -772,6 +819,26 @@ class VendorOrderItemRead(BaseModel):
     selected_size: str | None = None
 
 
+class VendorOrderDeliveryRead(BaseModel):
+    """Who is carrying this shop's package, when ODOS delivery is involved.
+
+    The rider is named as "First L." and their phone is shared only while they
+    hold the delivery (accepted, not yet finished) -- enough for the shop to
+    hand over the parcel, without keeping a rider's number on file forever.
+    """
+
+    id: uuid.UUID
+    status: str
+    #: odos | vendor
+    fleet: str
+    rider_name: str | None = None
+    rider_phone: str | None = None
+    vehicle_type: str | None = None
+    accepted_at: datetime | None = None
+    picked_up_at: datetime | None = None
+    delivered_at: datetime | None = None
+
+
 class VendorOrderRead(BaseModel):
     id: uuid.UUID
     order_number: str
@@ -825,6 +892,8 @@ class VendorOrderRead(BaseModel):
     #: The shopper's own words, where they gave any.
     cancellation_reason: str | None = None
     refund_status: str = "not_applicable"
+    #: The ODOS delivery for this shop's package, if one exists.
+    delivery: VendorOrderDeliveryRead | None = None
     items: list[VendorOrderItemRead]
     timeline: list[OrderStatusEventRead] = []
 
