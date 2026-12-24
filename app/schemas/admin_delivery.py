@@ -1,0 +1,361 @@
+"""Admin delivery desk: request and response shapes.
+
+Conventions, matching the rest of the admin API:
+* Money is a JSON number in GH₵, rounded to pesewas (app/schemas/money.py's
+  compact form: 12.5, 12, 8.75). Rider pay input is parsed with Decimal and
+  refused (422) beyond 2 dp.
+* Datetimes are ISO-8601 with timezone; `licence_expires_at` is a date.
+* Lists are `{items, has_more, total}` paged by `limit`/`offset`
+  (app/routes/admin_list_params.py) -- `total` is the full match count.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Generic, Literal, TypeVar
+
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
+
+from app.schemas.money import OptionalPriceOut, PriceOut
+
+T = TypeVar("T")
+
+_CENT = Decimal("0.01")
+MAX_RIDER_RATE = Decimal("10000")
+
+
+def _parse_rate(value: object) -> float | None:
+    """A non-negative GH₵ amount with at most 2 dp. Zero is allowed (a zone
+    can pay nothing per km, or have no busy bonus)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Enter an amount in cedis, for example 8 or 8.50.")
+    text = repr(value) if isinstance(value, float) else str(value).strip()
+    if text == "":
+        return None
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("Enter an amount in cedis, for example 8 or 8.50.") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("The amount can't be negative.")
+    if amount > MAX_RIDER_RATE:
+        raise ValueError(f"The amount can be at most GH₵{MAX_RIDER_RATE:,.2f}.")
+    if amount != amount.quantize(_CENT):
+        raise ValueError("Amounts can have at most two decimal places (pesewas).")
+    return float(amount)
+
+
+RateIn = Annotated[float, BeforeValidator(_parse_rate)]
+OptionalRateIn = Annotated[float | None, BeforeValidator(_parse_rate)]
+
+
+class AdminDeliveryPage(BaseModel, Generic[T]):
+    items: list[T]
+    has_more: bool
+    total: int
+
+
+class Ref(BaseModel):
+    id: str
+    name: str
+
+
+class RiderRef(BaseModel):
+    courier_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+
+
+# --------------------------------------------------------------------------
+# Overview
+# --------------------------------------------------------------------------
+
+
+class RidersOnline(BaseModel):
+    odos: int
+    vendor: int
+
+
+class DeliveryOverview(BaseModel):
+    awaiting_rider: int
+    in_progress: int
+    delivered_today: int
+    failed_today: int
+    riders_online: RidersOnline
+    pending_applications: int
+    #: Minutes from delivery created to picked up, for pickups today. Null if none.
+    avg_minutes_to_pickup_today: float | None
+    #: Share (0..1) of deliveries completed in the last 7 days that were on time.
+    on_time_rate_7d: float | None
+    late_now: int
+
+
+# --------------------------------------------------------------------------
+# Deliveries
+# --------------------------------------------------------------------------
+
+
+class DeliveryListItem(BaseModel):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    order_number: str | None
+    status: str
+    fleet: str
+    store: Ref | None
+    rider: RiderRef | None
+    zone: Ref | None
+    dropoff_area: str | None
+    distance_km: float | None
+    rider_pay_amount: OptionalPriceOut = None
+    created_at: datetime
+    accepted_at: datetime | None
+    picked_up_at: datetime | None
+    delivered_at: datetime | None
+    is_late: bool
+
+
+class DeliveryEventItem(BaseModel):
+    id: uuid.UUID
+    kind: str
+    from_status: str | None
+    to_status: str | None
+    actor_role: str
+    actor_name: str | None
+    note: str | None
+    created_at: datetime
+
+
+class DeliveryOfferItem(BaseModel):
+    id: uuid.UUID
+    status: str
+    vendor_id: str | None
+    created_at: datetime
+    sla_deadline: datetime
+    claimed_at: datetime | None
+    claimed_by_courier_id: uuid.UUID | None
+    closed_reason: str | None
+
+
+class DeliveryDetail(DeliveryListItem):
+    pickup_name: str | None
+    pickup_address: str | None
+    pickup_latitude: float | None
+    pickup_longitude: float | None
+    #: Null unless the admin holds delivery.view_proof or
+    #: orders.view_customer_details (customer_details_visible says which).
+    dropoff_address: str | None
+    dropoff_latitude: float | None
+    dropoff_longitude: float | None
+    customer_name: str | None
+    customer_phone: str | None
+    customer_details_visible: bool
+    rider_pay_breakdown: dict | None
+    failure_reason: str | None
+    failure_note: str | None
+    attempt_count: int
+    events: list[DeliveryEventItem]
+    offers: list[DeliveryOfferItem]
+    allowed_actions: list[str]
+
+
+class AssignRequest(BaseModel):
+    courier_id: uuid.UUID
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ReasonRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=255)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+# --------------------------------------------------------------------------
+# Riders
+# --------------------------------------------------------------------------
+
+
+class RiderListItem(BaseModel):
+    courier_id: uuid.UUID
+    user_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+    fleet: str
+    vendor: Ref | None
+    vehicle_type: str
+    plate_number: str | None
+    status: str
+    is_online: bool
+    location_updated_at: datetime | None
+    total_deliveries: int
+    rating: float | None
+    active_delivery_id: uuid.UUID | None
+    joined_at: datetime
+
+
+class RiderStats(BaseModel):
+    delivered: int
+    failed: int
+    cancelled: int
+    on_time_rate: float | None
+    #: Minutes from accepting to picking up.
+    avg_minutes_to_pickup: float | None
+    #: Sum of frozen rider pay on deliveries completed in the window.
+    earnings: PriceOut
+
+
+class RiderDetail(RiderListItem):
+    stats_30d: RiderStats
+    current_latitude: float | None
+    current_longitude: float | None
+    suspended_reason: str | None
+    suspended_at: datetime | None
+    licence_expires_at: date | None
+    application_id: uuid.UUID | None
+    recent_deliveries: list[DeliveryListItem]
+
+
+# --------------------------------------------------------------------------
+# Applications
+# --------------------------------------------------------------------------
+
+
+class ApplicationListItem(BaseModel):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    full_name: str
+    phone_number: str
+    vehicle_type: str
+    region: str
+    city: str
+    status: str
+    submitted_at: datetime
+    vendor: Ref | None
+
+
+class ApplicationDetail(ApplicationListItem):
+    plate_number: str | None
+    ghana_card_number: str | None
+    licence_number: str | None
+    licence_expires_at: date | None
+    #: Document links are null unless the admin holds delivery.manage_personnel.
+    id_document_url: str | None
+    licence_document_url: str | None
+    vehicle_photo_url: str | None
+    documents_visible: bool
+    invite_id: uuid.UUID | None
+    rejection_reason: str | None
+    reviewed_at: datetime | None
+    reviewed_by_name: str | None
+    #: The rider profile created on approval, if any.
+    courier_id: uuid.UUID | None
+
+
+# --------------------------------------------------------------------------
+# Vendor fleets
+# --------------------------------------------------------------------------
+
+
+class VendorFleetItem(BaseModel):
+    store_id: str
+    store_name: str
+    delivery_mode: str
+    hybrid_fallback_minutes: int
+    odos_delivery_since: datetime | None
+    rider_count: int
+    riders_online: int
+    deliveries_30d: int
+    city: str | None
+
+
+class VendorFleetUpdate(BaseModel):
+    delivery_mode: Literal["own", "odos", "hybrid"] | None = None
+    hybrid_fallback_minutes: int | None = Field(default=None, ge=2, le=120)
+
+
+# --------------------------------------------------------------------------
+# Zones
+# --------------------------------------------------------------------------
+
+
+class ZoneRead(BaseModel):
+    id: uuid.UUID
+    name: str
+    region: str | None
+    city: str | None
+    center_latitude: float
+    center_longitude: float
+    radius_km: float
+    is_active: bool
+    is_default: bool
+    rider_base_pay: PriceOut
+    rider_per_km: PriceOut
+    rider_min_pay: PriceOut
+    busy_bonus: PriceOut
+    busy_active: bool
+    #: Active riders whose approved application is for this zone's city.
+    active_rider_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class _ZoneFields(BaseModel):
+    @field_validator("name", "region", "city", mode="before", check_fields=False)
+    @classmethod
+    def _strip(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            return value or None
+        return value
+
+
+class ZoneCreate(_ZoneFields):
+    name: str = Field(min_length=2, max_length=80)
+    region: str | None = Field(default=None, max_length=120)
+    city: str | None = Field(default=None, max_length=120)
+    center_latitude: float = Field(ge=-90, le=90)
+    center_longitude: float = Field(ge=-180, le=180)
+    radius_km: float = Field(gt=0, le=500)
+    is_active: bool = True
+    is_default: bool = False
+    rider_base_pay: RateIn
+    rider_per_km: RateIn
+    rider_min_pay: RateIn
+    busy_bonus: RateIn = 0
+    busy_active: bool = False
+
+
+class ZoneUpdate(_ZoneFields):
+    name: str | None = Field(default=None, min_length=2, max_length=80)
+    region: str | None = Field(default=None, max_length=120)
+    city: str | None = Field(default=None, max_length=120)
+    center_latitude: float | None = Field(default=None, ge=-90, le=90)
+    center_longitude: float | None = Field(default=None, ge=-180, le=180)
+    radius_km: float | None = Field(default=None, gt=0, le=500)
+    is_active: bool | None = None
+    is_default: bool | None = None
+    rider_base_pay: OptionalRateIn = None
+    rider_per_km: OptionalRateIn = None
+    rider_min_pay: OptionalRateIn = None
+    busy_bonus: OptionalRateIn = None
+    busy_active: bool | None = None
+
+
+class QuoteRequest(BaseModel):
+    pickup_latitude: float = Field(ge=-90, le=90)
+    pickup_longitude: float = Field(ge=-180, le=180)
+    dropoff_latitude: float = Field(ge=-90, le=90)
+    dropoff_longitude: float = Field(ge=-180, le=180)
+
+
+class QuoteRead(BaseModel):
+    zone: Ref | None
+    distance_km: float | None
+    rider_pay_amount: OptionalPriceOut = None
+    rider_pay_breakdown: dict | None
