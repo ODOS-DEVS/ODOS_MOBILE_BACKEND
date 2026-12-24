@@ -158,3 +158,12 @@ def financial_integrity_check() -> str:
     from app.services.financial_integrity_service import run_financial_integrity_check
 
     return _run("financial_integrity_check", run_financial_integrity_check)
+
+
+@celery_app.task(name="app.tasks.shopper_alerts")
+def shopper_alerts() -> str:
+    """Price-drop notices and the daily saved-search digest. Idempotent: each
+    alert records what it last announced, and each saved search when."""
+    from app.services.shopper_alerts_service import run_shopper_alerts
+
+    return _run("shopper_alerts", run_shopper_alerts)

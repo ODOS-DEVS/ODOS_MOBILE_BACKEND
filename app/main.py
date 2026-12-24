@@ -52,6 +52,7 @@ from app.routes import (
     reviews,
     saved_stores,
     services,
+    shopper_alerts,
     vendor,
     vendor_analytics,
     vendor_campaigns,
@@ -69,6 +70,7 @@ from app.services.refund_escalation_service import process_refund_escalations
 from app.services.return_auto_approval_service import process_return_auto_approvals
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
+from app.services.shopper_alerts_service import run_shopper_alerts
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
 
 # Before anything that might log. Defaults to WARNING, which reproduces the previous
@@ -102,6 +104,9 @@ DELIVERY_AUTO_RELEASE_INTERVAL_SECONDS = 1800
 RETURN_AUTO_APPROVAL_INTERVAL_SECONDS = 3600
 REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
+# Price drops and saved-search digests. Hourly: price drops caused by a sale window
+# opening are caught within the hour; edits are caught immediately by the hook.
+SHOPPER_ALERTS_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
 
@@ -316,6 +321,15 @@ async def _services_maintenance_loop() -> None:
         await asyncio.sleep(SERVICES_MAINTENANCE_INTERVAL_SECONDS)
 
 
+async def _shopper_alerts_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_shopper_alerts)
+        except Exception:
+            logger.exception("Shopper alerts loop failed")
+        await asyncio.sleep(SHOPPER_ALERTS_INTERVAL_SECONDS)
+
+
 def _bootstrap_admin_rbac() -> None:
     """Sync the permission catalogue and seed default roles.
 
@@ -378,6 +392,7 @@ async def on_startup() -> None:
     asyncio.create_task(_financial_integrity_loop())
     asyncio.create_task(_booking_escrow_loop())
     asyncio.create_task(_services_maintenance_loop())
+    asyncio.create_task(_shopper_alerts_loop())
 
 
 @app.on_event("shutdown")
@@ -451,5 +466,7 @@ app.include_router(promo_analytics.router, prefix="/api")
 app.include_router(negotiations.router, prefix="/api")
 app.include_router(saved_stores.router, prefix="/api")
 app.include_router(wishlist.router, prefix="/api")
+app.include_router(shopper_alerts.search_router, prefix="/api")
+app.include_router(shopper_alerts.me_router, prefix="/api")
 
 app.mount("/uploads", StaticFiles(directory=uploads_directory), name="uploads")

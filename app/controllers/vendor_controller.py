@@ -1482,6 +1482,12 @@ async def update_vendor_product(
     db.commit()
     db.refresh(product)
     broadcast_catalog_product_change(product)
+    # After the commit: a shopper watching this price hears about a drop now,
+    # not at the next scheduled sweep. Never raises.
+    from app.services.shopper_alerts_service import notify_price_drop
+
+    notify_price_drop(db, product.id)
+    db.refresh(product)
     serialized_product = serialize_vendor_product(product)
     realtime_manager.publish_user_event_sync(
         str(user.id),

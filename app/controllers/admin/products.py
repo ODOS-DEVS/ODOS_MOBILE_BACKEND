@@ -406,6 +406,10 @@ async def update_admin_product(
     product.is_active = payload.status == "active"
 
     db.commit()
+    # Shoppers watching this price hear about a drop now. Never raises.
+    from app.services.shopper_alerts_service import notify_price_drop
+
+    notify_price_drop(db, product.id)
     db.refresh(product)
     log_admin_product_mutation(
         db,
