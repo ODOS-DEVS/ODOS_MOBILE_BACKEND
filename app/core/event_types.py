@@ -63,3 +63,11 @@ ACTOR_USER = "user"
 ACTOR_ADMIN = "admin"
 ACTOR_SYSTEM = "system"
 ACTOR_ANONYMOUS = "anonymous"
+
+# Delivery (realtime over /api/ws; see app/services/delivery_realtime.py).
+# Payloads never carry a handover code, an address or a customer's contact.
+DELIVERY_OFFERED = "delivery.offered"
+DELIVERY_OFFER_CLOSED = "delivery.offer_closed"
+DELIVERY_ASSIGNED = "delivery.assigned"
+DELIVERY_STATUS_CHANGED = "delivery.status_changed"
+DELIVERY_CODE_LOCKED = "delivery.code_locked"

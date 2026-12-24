@@ -210,6 +210,30 @@ class Delivery(Base):
         String(8), nullable=False, default="odos", server_default="odos"
     )
 
+    # --- Handover proof ----------------------------------------------------
+    # The pickup code is held by the vendor and typed by the rider. Stored as
+    # a Fernet token (app/services/delivery_codes.py), never plaintext, and no
+    # rider-facing serializer reads this column.
+    pickup_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pickup_code_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    pickup_code_locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    pickup_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dropoff_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Private storage key (media_service.save_private_document_upload) of the
+    #: photo a rider takes when the customer can't be reached.
+    dropoff_photo_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    dropoff_photo_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -313,11 +337,27 @@ class DeliveryAttempt(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The customer's drop-off code for this attempt, as a Fernet token. A new
+    #: attempt gets a new code, so a code from a failed attempt is dead.
+    dropoff_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    code_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    code_locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     delivery: Mapped[Delivery] = relationship(back_populates="attempts")
 
     __table_args__ = (
         UniqueConstraint(
             "delivery_id", "attempt_number", name="uq_delivery_attempts_delivery_number"
+        ),
+        Index(
+            "uq_delivery_attempts_one_in_progress",
+            "delivery_id",
+            unique=True,
+            postgresql_where=text("outcome = 'in_progress'"),
         ),
     )

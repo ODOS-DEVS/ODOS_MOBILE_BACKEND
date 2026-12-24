@@ -147,6 +147,8 @@ class Settings(BaseSettings):
     #: real KutanaPay rate, so nothing is silently deducted on a guess.
     refund_gateway_fee_rate: float = 0.0
     vendor_withdrawal_minimum: float = 20.0
+    #: Smallest MoMo payout a rider may request from their ODOS wallet.
+    courier_withdrawal_minimum: float = 10.0
 
     # Loyalty tier discounts (silver 5%, gold 10%) are ADVERTISED in the app's
     # loyalty screen but have never been applied to an order. Applying them
