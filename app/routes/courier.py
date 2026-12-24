@@ -1,20 +1,27 @@
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.controllers.courier_controller import (
     advance_delivery,
     claim_delivery_offer,
     create_courier_profile,
+    decline_offer,
     fetch_active_delivery,
     fetch_courier_profile,
     fetch_delivery,
+    fetch_home,
     list_delivery_history,
     list_delivery_pool,
+    record_dropoff_photo,
     update_courier_location,
     update_courier_status,
+    upload_application_document,
+    verify_dropoff,
+    verify_pickup,
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
@@ -22,16 +29,34 @@ from app.models import User
 from app.schemas.courier import (
     CourierApplicationCreate,
     CourierApplicationRead,
+    CourierDocumentRead,
+    CourierEarningsRead,
+    CourierHomeRead,
     CourierLocationUpdate,
     CourierProfileCreate,
     CourierProfileRead,
     CourierStatusUpdate,
+    CourierWalletTransactionPage,
+    CourierWithdrawalCreate,
+    CourierWithdrawalPage,
+    CourierWithdrawalRead,
     DeliveryIntentRequest,
     DeliveryOfferRead,
     DeliveryRead,
     DeliveryTimelineRead,
+    DocumentKind,
+    HandoverCodeRequest,
+    OfferDeclineRead,
+    OfferDeclineRequest,
 )
 from app.services.courier_application_service import fetch_my_application, submit_application
+from app.services.courier_wallet_service import (
+    create_withdrawal,
+    earnings,
+    list_withdrawals,
+    wallet_transactions,
+)
+from app.services.delivery_handover_service import HandoverCodeRejected
 
 router = APIRouter(prefix="/courier", tags=["courier"])
 
@@ -175,3 +200,138 @@ _intent_route(
 _intent_route("fail-delivery", "fail_delivery", "Delivery could not be completed")
 _intent_route("start-return", "start_return", "Taking the order back to the vendor")
 _intent_route("release", "release", "Hand the delivery back to the pool")
+
+
+# --------------------------------------------------------------------------
+# Stage 2
+# --------------------------------------------------------------------------
+
+
+def _working_rider(db: Session, user: User):
+    from app.controllers.courier_controller import _require_courier
+
+    return _require_courier(db, user)
+
+
+@router.post("/application/documents", response_model=CourierDocumentRead)
+async def post_application_document(
+    current_user: Annotated[User, Depends(get_current_user)],
+    kind: Annotated[DocumentKind, Form()],
+    file: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+):
+    """Upload one identity/licence/vehicle document privately. Returns the key
+    to send as `<kind>_document_key` in POST /courier/application."""
+    return await upload_application_document(db, current_user, kind, file)
+
+
+@router.post("/offers/{offer_id}/decline", response_model=OfferDeclineRead)
+def post_decline_offer(
+    offer_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    payload: OfferDeclineRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """Hide this offer from me. Other riders still see it."""
+    return decline_offer(db, current_user, offer_id, payload.reason if payload else None)
+
+
+@router.get("/home", response_model=CourierHomeRead)
+def get_courier_home(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return fetch_home(db, current_user)
+
+
+@router.get("/earnings", response_model=CourierEarningsRead)
+def get_courier_earnings(
+    current_user: Annotated[User, Depends(get_current_user)],
+    period: Literal["day", "week", "month"] = "day",
+    db: Session = Depends(get_db),
+):
+    return earnings(db, _working_rider(db, current_user), period)
+
+
+@router.get("/wallet/transactions", response_model=CourierWalletTransactionPage)
+def get_wallet_transactions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+):
+    return wallet_transactions(db, _working_rider(db, current_user), limit=limit, offset=offset)
+
+
+@router.get("/wallet/withdrawals", response_model=CourierWithdrawalPage)
+def get_wallet_withdrawals(
+    current_user: Annotated[User, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+):
+    return list_withdrawals(db, _working_rider(db, current_user), limit=limit, offset=offset)
+
+
+@router.post("/wallet/withdrawals", response_model=CourierWithdrawalRead, status_code=201)
+def post_wallet_withdrawal(
+    payload: CourierWithdrawalCreate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Ask ODOS to pay part of the wallet to MoMo. The amount is held at once;
+    an admin pays it by hand and marks it paid."""
+    return create_withdrawal(db, current_user, _working_rider(db, current_user), payload)
+
+
+def _code_refused(exc: HandoverCodeRejected) -> JSONResponse:
+    return JSONResponse(status_code=422, content=exc.body())
+
+
+@router.post(
+    "/deliveries/{delivery_id}/verify-pickup",
+    response_model=DeliveryRead,
+    responses={422: {"description": "Wrong or locked code: {detail, attempts_left, locked}"}},
+)
+def post_verify_pickup(
+    delivery_id: UUID,
+    payload: HandoverCodeRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Type the shop's pickup code. A match collects the parcel (picked_up)."""
+    try:
+        return verify_pickup(db, current_user, delivery_id, payload.code)
+    except HandoverCodeRejected as exc:
+        return _code_refused(exc)
+
+
+@router.post(
+    "/deliveries/{delivery_id}/verify-dropoff",
+    response_model=DeliveryRead,
+    responses={422: {"description": "Wrong or locked code: {detail, attempts_left, locked}"}},
+)
+def post_verify_dropoff(
+    delivery_id: UUID,
+    payload: HandoverCodeRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Type the customer's delivery code. A match completes the delivery."""
+    try:
+        return verify_dropoff(db, current_user, delivery_id, payload.code)
+    except HandoverCodeRejected as exc:
+        return _code_refused(exc)
+
+
+@router.post("/deliveries/{delivery_id}/dropoff-photo", response_model=DeliveryRead)
+async def post_dropoff_photo(
+    delivery_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    photo: Annotated[UploadFile, File()],
+    note: Annotated[str | None, Form(max_length=500)] = None,
+    db: Session = Depends(get_db),
+):
+    """The customer can't be reached: leave the parcel with photo proof. Moves
+    the delivery to customer_unavailable (not delivered)."""
+    return await record_dropoff_photo(db, current_user, delivery_id, photo, note)

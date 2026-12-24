@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.money import OptionalPriceOut
+from app.schemas.money import OptionalPriceOut, PriceIn, PriceOut
 
 
 class CourierProfileCreate(BaseModel):
@@ -75,8 +76,50 @@ class DeliveryOfferRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class RiderPickupRead(BaseModel):
+    name: str | None
+    address: str | None
+    lat: float | None
+    lng: float | None
+    #: The shop's phone, so the rider can call ahead.
+    phone: str | None
+
+
+class RiderDropoffRead(BaseModel):
+    """`area` always; the rest only once the rider has collected the parcel."""
+
+    area: str | None
+    address: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    customer_first_name: str | None = None
+    customer_phone: str | None = None
+    instructions: str | None = None
+
+
+class RiderPackageRead(BaseModel):
+    item_count: int
+    #: small | medium | large -- from the item count until items carry sizes.
+    size_hint: str
+
+
+class RiderStepRead(BaseModel):
+    index: int
+    label: str
+
+
+class CodeAttemptsLeftRead(BaseModel):
+    pickup: int
+    #: Null until the parcel is collected (no drop-off code exists before).
+    dropoff: int | None
+
+
 class DeliveryRead(BaseModel):
-    """Post-claim, and only for the rider who holds it."""
+    """Post-claim, and only for the rider who holds it.
+
+    The flat address/customer fields are null until the parcel is picked up,
+    exactly like `dropoff` -- the rider needs the shop first, the customer
+    only once they are carrying the order."""
 
     id: uuid.UUID
     order_id: uuid.UUID
@@ -106,6 +149,16 @@ class DeliveryRead(BaseModel):
     arrived_at_customer_at: datetime | None
     delivered_at: datetime | None
     created_at: datetime
+    # --- Stage 2: everything the rider's screens need, in one place --------
+    pickup: RiderPickupRead | None = None
+    dropoff: RiderDropoffRead | None = None
+    package: RiderPackageRead | None = None
+    step: RiderStepRead | None = None
+    #: Wrong-code tries left. Never the codes themselves.
+    code_attempts_left: CodeAttemptsLeftRead | None = None
+    #: What the rider may do next: intent names (start_pickup, ...) plus
+    #: verify_pickup, verify_dropoff and dropoff_photo.
+    allowed_intents: list[str] = []
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -160,6 +213,12 @@ class CourierApplicationCreate(BaseModel):
     vehicle_photo_url: str | None = Field(default=None, max_length=500)
     region: str = Field(min_length=2, max_length=120)
     city: str = Field(min_length=2, max_length=120)
+    # Private keys returned by POST /courier/application/documents.
+    id_front_document_key: str | None = Field(default=None, max_length=300)
+    id_back_document_key: str | None = Field(default=None, max_length=300)
+    licence_document_key: str | None = Field(default=None, max_length=300)
+    vehicle_document_key: str | None = Field(default=None, max_length=300)
+    selfie_document_key: str | None = Field(default=None, max_length=300)
 
     _strip_required = field_validator("full_name", "region", "city", mode="before")(_strip)
     _blank_optional = field_validator(
@@ -169,6 +228,11 @@ class CourierApplicationCreate(BaseModel):
         "licence_number",
         "licence_document_url",
         "vehicle_photo_url",
+        "id_front_document_key",
+        "id_back_document_key",
+        "licence_document_key",
+        "vehicle_document_key",
+        "selfie_document_key",
         mode="before",
     )(_blank_to_none)
 
@@ -201,3 +265,123 @@ class CourierApplicationRead(BaseModel):
     submitted_at: datetime
     reviewed_at: datetime | None
     vendor: NamedRef | None
+    #: Document kinds on file (id_front, id_back, licence, vehicle, selfie).
+    documents: list[str] = []
+
+
+# --------------------------------------------------------------------------
+# Stage 2: documents, handover codes, offers, earnings, wallet, home
+# --------------------------------------------------------------------------
+
+DocumentKind = Literal["id_front", "id_back", "licence", "vehicle", "selfie"]
+DOCUMENT_KINDS: tuple[str, ...] = ("id_front", "id_back", "licence", "vehicle", "selfie")
+
+
+class CourierDocumentRead(BaseModel):
+    key: str
+    kind: str
+
+
+class HandoverCodeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=12)
+
+
+class OfferDeclineRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=160)
+
+
+class OfferDeclineRead(BaseModel):
+    offer_id: uuid.UUID
+    declined: bool = True
+
+
+class EarningsPoint(BaseModel):
+    date: date
+    amount: PriceOut
+    deliveries: int
+
+
+class WalletSummary(BaseModel):
+    balance: PriceOut
+    withdrawable: PriceOut
+    pending_withdrawals: PriceOut
+
+
+class CourierEarningsRead(BaseModel):
+    period: str
+    from_: date = Field(serialization_alias="from")
+    to: date
+    total: PriceOut
+    delivery_pay: PriceOut
+    bonus: PriceOut
+    tips: PriceOut
+    deliveries: int
+    online_minutes: int | None
+    series: list[EarningsPoint]
+    wallet: WalletSummary
+    next_payout_note: str | None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class CourierWalletTransactionRead(BaseModel):
+    id: uuid.UUID
+    kind: str
+    amount: PriceOut
+    delivery_id: uuid.UUID | None
+    note: str | None
+    created_at: datetime
+
+
+class CourierWalletTransactionPage(BaseModel):
+    items: list[CourierWalletTransactionRead]
+    has_more: bool
+
+
+MomoNetwork = Literal["mtn", "telecel", "airteltigo"]
+
+
+class CourierWithdrawalCreate(BaseModel):
+    amount: PriceIn
+    momo_number: str = Field(min_length=9, max_length=20)
+    network: MomoNetwork
+
+
+class CourierWithdrawalRead(BaseModel):
+    id: uuid.UUID
+    status: str
+    amount: PriceOut
+    network: str | None
+    momo_number_masked: str
+    account_name: str
+    admin_note: str | None
+    reference: str | None
+    reviewed_at: datetime | None
+    paid_at: datetime | None
+    created_at: datetime
+
+
+class CourierWithdrawalPage(BaseModel):
+    items: list[CourierWithdrawalRead]
+    has_more: bool
+
+
+class HomeToday(BaseModel):
+    earnings: PriceOut
+    deliveries: int
+    online_minutes: int | None
+
+
+class HomeNotice(BaseModel):
+    kind: str
+    text: str
+    action: str | None
+
+
+class CourierHomeRead(BaseModel):
+    is_online: bool
+    today: HomeToday
+    rating: float | None
+    active_delivery_id: uuid.UUID | None
+    open_offers_count: int
+    notices: list[HomeNotice]

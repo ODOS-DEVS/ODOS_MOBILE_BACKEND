@@ -62,7 +62,28 @@ def serialize_application(db: Session, application: CourierApplication) -> Couri
         submitted_at=application.submitted_at,
         reviewed_at=application.reviewed_at,
         vendor=NamedRef(id=store.id, name=store.title) if store else None,
+        documents=documents_on_file(application),
     )
+
+
+def documents_on_file(application: CourierApplication) -> list[str]:
+    from app.schemas.courier import DOCUMENT_KINDS
+
+    return [kind for kind in DOCUMENT_KINDS if getattr(application, f"{kind}_document_key", None)]
+
+
+def _own_document_key(user: User, key: str | None) -> str | None:
+    """A document key the applicant uploaded themselves. Keys are stored under
+    a folder named for the uploader (upload_application_document), so a key
+    lifted from someone else's application is refused rather than attached."""
+    if key is None:
+        return None
+    if not key.startswith(("s3:", "cloudinary:")) or f"/{user.id}/" not in key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Upload the document first and send the key it returned.",
+        )
+    return key
 
 
 def _phone_is_verified_for(db: Session, user: User, phone: str) -> bool:
@@ -111,6 +132,13 @@ def submit_application(
             detail=f"Unknown vehicle type. Use one of: {', '.join(v.value for v in VehicleType)}.",
         ) from None
     phone = normalize_ghana_phone(payload.phone_number)
+    # Checked before anything is written.
+    from app.schemas.courier import DOCUMENT_KINDS
+
+    document_keys = {
+        f"{kind}_document_key": _own_document_key(user, getattr(payload, f"{kind}_document_key"))
+        for kind in DOCUMENT_KINDS
+    }
 
     application = db.scalar(
         select(CourierApplication).where(CourierApplication.user_id == user.id).with_for_update()
@@ -141,6 +169,10 @@ def submit_application(
     application.licence_document_url = payload.licence_document_url
     application.licence_expires_at = payload.licence_expires_at
     application.vehicle_photo_url = payload.vehicle_photo_url
+    for field, supplied in document_keys.items():
+        # Re-submitting without a document keeps the one already on file.
+        if supplied is not None:
+            setattr(application, field, supplied)
     application.region = payload.region
     application.city = payload.city
     application.status = CourierStatus.PENDING

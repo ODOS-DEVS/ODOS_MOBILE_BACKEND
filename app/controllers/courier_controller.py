@@ -13,10 +13,14 @@ Three rules hold throughout this file:
 2. A rider never receives a status to set. They post an intent, and
    delivery_state_machine decides whether it is legal from where the delivery
    actually is.
-3. A rider cannot complete anything. `complete_pickup` and `complete_delivery`
-   are absent from COURIER_INTENTS, so the two transitions that would end a
-   delivery -- and eventually release money -- are unreachable from this app
-   until verification exists to guard them.
+3. A rider cannot complete anything by asking. `complete_pickup` and
+   `complete_delivery` are absent from COURIER_INTENTS; the only way a rider
+   reaches them is by typing the code the shop or the shopper holds
+   (verify_pickup / verify_dropoff below, delivery_handover_service), which is
+   checked server-side before the transition is applied.
+
+And one more since stage 2: nothing this file returns carries a handover code.
+The serializers below never read the code columns.
 """
 
 from __future__ import annotations
@@ -281,8 +285,22 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
     query = query.where(
         DeliveryOffer.order_id.in_(select(Order.id).where(Order.status.not_in(CLOSED_ORDER_STATUSES)))
     )
+    # An offer this rider declined stays hidden from them (only them).
+    query = query.where(~_declined_by(user).exists())
 
     return [_serialize_offer(db, offer) for offer in db.scalars(query).all()]
+
+
+def _declined_by(user: User):
+    from sqlalchemy import cast
+    from sqlalchemy.types import String
+
+    return select(DeliveryEvent.id).where(
+        DeliveryEvent.delivery_id == DeliveryOffer.delivery_id,
+        DeliveryEvent.event == "offer_declined",
+        DeliveryEvent.actor_user_id == user.id,
+        DeliveryEvent.context["offer_id"].astext == cast(DeliveryOffer.id, String),
+    )
 
 
 def claim_delivery_offer(
@@ -392,9 +410,41 @@ def claim_delivery_offer(
     order.courier_id = courier.id
     order.courier_assigned_at = now
 
+    # The shop's code for this rider's pickup; the rider never sees it.
+    from app.services.delivery_codes import issue_pickup_code
+    from app.services.delivery_realtime import queue_assigned
+
+    issue_pickup_code(delivery)
+    queue_assigned(db, delivery, by="claim")
+    _tell_vendor_rider_coming(db, delivery, user)
+
     db.commit()
     db.refresh(delivery)
     return _serialize_delivery(db, delivery)
+
+
+def _tell_vendor_rider_coming(db: Session, delivery: Delivery, rider: User) -> None:
+    store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
+    order = delivery.order
+    if store is None or not store.vendor_user_id or order is None:
+        return
+    first = (rider.full_name or "").strip().split(" ")[0] or "A rider"
+    from app.services.delivery_notifications import notify_user
+
+    notify_user(
+        db,
+        db.get(User, store.vendor_user_id),
+        kind="vendor_order_update",
+        title="A rider is on the way",
+        body=(
+            f"{first} is collecting order #{order.order_number}. Open the order for the pickup "
+            "code and give it to the rider when you hand over the package."
+        ),
+        accent="success",
+        action_label="View order",
+        route_type="vendor_order",
+        route_target_id=str(order.id),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -402,8 +452,80 @@ def claim_delivery_offer(
 # --------------------------------------------------------------------------
 
 
+#: The rider sees where the customer is, and how to reach them, only once the
+#: parcel is in their hands -- and stops seeing it once the run is over.
+DROPOFF_REVEALED = frozenset(
+    {
+        "picked_up",
+        "en_route_to_customer",
+        "arrived_at_customer",
+        "delivery_verification",
+        "customer_unavailable",
+    }
+)
+
+
+def _size_hint(item_count: int) -> str:
+    if item_count <= 2:
+        return "small"
+    if item_count <= 5:
+        return "medium"
+    return "large"
+
+
+def allowed_rider_intents(db: Session, delivery: Delivery) -> list[str]:
+    """What the rider may do next, as the screens need it: the plain intents
+    that are legal from here, plus the two code checks and the photo
+    fallback. Computed from the same rules the endpoints enforce."""
+    from app.services import delivery_codes as codes
+    from app.services.delivery_state_machine import can_apply
+
+    intents = [i for i in _INTENT_ORDER if can_apply(i, delivery.status)]
+    if delivery.status in codes.PICKUP_VERIFIABLE and delivery.pickup_code_locked_at is None:
+        intents.append("verify_pickup")
+    if delivery.status in codes.DROPOFF_VERIFIABLE:
+        attempt = codes.current_attempt(db, delivery)
+        if attempt is not None and attempt.code_locked_at is None:
+            intents.append("verify_dropoff")
+    if delivery.status in codes.DROPOFF_VERIFIABLE:
+        intents.append("dropoff_photo")
+    return intents
+
+
+#: Display order for allowed_intents (the forward action first).
+_INTENT_ORDER = (
+    "start_pickup",
+    "arrive_at_pickup",
+    "begin_pickup_verification",
+    "start_dropoff",
+    "arrive_at_customer",
+    "begin_delivery_verification",
+    "report_customer_unavailable",
+    "fail_delivery",
+    "start_return",
+    "release",
+)
+assert set(_INTENT_ORDER) == set(COURIER_INTENTS)
+
+
 def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
+    """The rider's view of a delivery they hold. Never reads a code column."""
+    from app.schemas.courier import (
+        CodeAttemptsLeftRead,
+        RiderDropoffRead,
+        RiderPackageRead,
+        RiderPickupRead,
+        RiderStepRead,
+    )
+    from app.services import delivery_codes as codes
+    from app.services.delivery_steps import rider_step
+
     order = delivery.order
+    revealed = delivery.status in DROPOFF_REVEALED
+    first_name = (order.address_full_name or "").strip().split(" ")[0] or None
+    store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
+    items = _item_count(db, order.id)
+    state = codes.code_state(db, delivery)
     return DeliveryRead(
         id=delivery.id,
         order_id=delivery.order_id,
@@ -415,14 +537,14 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         pickup_latitude=delivery.pickup_latitude,
         pickup_longitude=delivery.pickup_longitude,
         dropoff_area=delivery.dropoff_area,
-        dropoff_address=delivery.dropoff_address,
-        dropoff_latitude=delivery.dropoff_latitude,
-        dropoff_longitude=delivery.dropoff_longitude,
+        dropoff_address=delivery.dropoff_address if revealed else None,
+        dropoff_latitude=delivery.dropoff_latitude if revealed else None,
+        dropoff_longitude=delivery.dropoff_longitude if revealed else None,
         # First name only. A rider needs to know who to hand it to, not the
         # customer's full identity.
-        customer_name=(order.address_full_name or "").strip().split(" ")[0] or None,
-        delivery_instructions=order.delivery_instructions,
-        item_count=_item_count(db, order.id),
+        customer_name=first_name if revealed else None,
+        delivery_instructions=order.delivery_instructions if revealed else None,
+        item_count=items,
         attempt_count=delivery.attempt_count,
         failure_reason=delivery.failure_reason,
         rider_pay_amount=delivery.rider_pay_amount,
@@ -435,6 +557,29 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         arrived_at_customer_at=delivery.arrived_at_customer_at,
         delivered_at=delivery.delivered_at,
         created_at=delivery.created_at,
+        pickup=RiderPickupRead(
+            name=delivery.pickup_name,
+            address=delivery.pickup_address,
+            lat=delivery.pickup_latitude,
+            lng=delivery.pickup_longitude,
+            phone=store.phone if store else None,
+        ),
+        dropoff=RiderDropoffRead(
+            area=delivery.dropoff_area,
+            address=delivery.dropoff_address if revealed else None,
+            lat=delivery.dropoff_latitude if revealed else None,
+            lng=delivery.dropoff_longitude if revealed else None,
+            customer_first_name=first_name if revealed else None,
+            customer_phone=order.address_phone if revealed else None,
+            instructions=order.delivery_instructions if revealed else None,
+        ),
+        package=RiderPackageRead(item_count=items, size_hint=_size_hint(items)),
+        step=RiderStepRead(**rider_step(delivery.status)),
+        code_attempts_left=CodeAttemptsLeftRead(
+            pickup=state["pickup"]["attempts_left"],
+            dropoff=state["dropoff"]["attempts_left"] if state["dropoff"] else None,
+        ),
+        allowed_intents=allowed_rider_intents(db, delivery),
     )
 
 
@@ -568,6 +713,7 @@ def advance_delivery(
     if payload.note:
         context["note"] = payload.note
 
+    previous_status = delivery.status
     apply_transition(
         db,
         delivery,
@@ -581,6 +727,15 @@ def advance_delivery(
         delivery.failure_reason = payload.reason
         delivery.failure_note = payload.note
         delivery.attempt_count = (delivery.attempt_count or 0) + 1
+        # This attempt's code is dead; a later attempt gets a new one.
+        from app.services.delivery_codes import end_dropoff_attempt
+
+        end_dropoff_attempt(db, delivery, outcome="failed", reason=payload.reason or intent)
+
+    if intent == "start_dropoff" and previous_status == "customer_unavailable":
+        from app.services.delivery_handover_service import start_new_attempt
+
+        start_new_attempt(db, delivery, rider=user)
 
     if intent == "release":
         # Handing it back: the delivery returns to the pool and stops being
@@ -603,3 +758,176 @@ def advance_delivery(
     db.commit()
     db.refresh(delivery)
     return _serialize_delivery(db, delivery)
+
+
+# --------------------------------------------------------------------------
+# Stage 2: verified handovers, the photo fallback, declining an offer, home,
+# rider documents
+# --------------------------------------------------------------------------
+
+
+def verify_pickup(db: Session, user: User, delivery_id: uuid.UUID, code: str) -> DeliveryRead:
+    from app.services.delivery_handover_service import verify_pickup as _verify
+
+    courier = _require_courier(db, user)
+    delivery = _verify(db, user, courier, delivery_id, code)
+    return _serialize_delivery(db, delivery)
+
+
+def verify_dropoff(db: Session, user: User, delivery_id: uuid.UUID, code: str) -> DeliveryRead:
+    from app.controllers.wallet_controller import publish_vendor_wallet_updates
+    from app.services.delivery_handover_service import verify_dropoff as _verify
+
+    courier = _require_courier(db, user)
+    delivery, changed_vendor_ids = _verify(db, user, courier, delivery_id, code)
+    for vendor_user_id in changed_vendor_ids:
+        publish_vendor_wallet_updates(vendor_user_id)
+    return _serialize_delivery(db, delivery)
+
+
+async def record_dropoff_photo(
+    db: Session, user: User, delivery_id: uuid.UUID, photo, note: str | None
+) -> DeliveryRead:
+    from app.services.delivery_handover_service import record_dropoff_photo as _record
+    from app.services.media_service import save_private_document_upload
+
+    courier = _require_courier(db, user)
+    _own_delivery(db, courier, delivery_id)  # 404 before storing anything
+    content_type = (getattr(photo, "content_type", "") or "").split(";")[0].strip().lower()
+    if not content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The drop-off proof must be a photo (JPG, PNG or WEBP).",
+        )
+    key = await save_private_document_upload(photo, f"deliveries/proof/{delivery_id}")
+    delivery = _record(db, user, courier, delivery_id, key, note)
+    return _serialize_delivery(db, delivery)
+
+
+def decline_offer(db: Session, user: User, offer_id: uuid.UUID, reason: str | None) -> dict:
+    """Hide an open offer from this rider. Everyone else still sees it."""
+    courier = _require_courier(db, user)
+    offer = db.get(DeliveryOffer, offer_id)
+    if offer is None or offer.delivery_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Offer not found.")
+    in_scope = (offer.vendor_id == courier.vendor_id) if courier.vendor_id else offer.vendor_id is None
+    if not in_scope:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Offer not found.")
+    already = db.scalar(
+        select(DeliveryEvent.id).where(
+            DeliveryEvent.delivery_id == offer.delivery_id,
+            DeliveryEvent.event == "offer_declined",
+            DeliveryEvent.actor_user_id == user.id,
+            DeliveryEvent.context["offer_id"].astext == str(offer.id),
+        )
+    )
+    if already is None:
+        delivery = db.get(Delivery, offer.delivery_id)
+        context = {"offer_id": str(offer.id), "courier_id": str(courier.id)}
+        if reason:
+            context["reason"] = reason
+        db.add(
+            DeliveryEvent(
+                delivery_id=offer.delivery_id,
+                event="offer_declined",
+                from_status=delivery.status if delivery else None,
+                to_status=delivery.status if delivery else None,
+                actor_type="courier",
+                actor_user_id=user.id,
+                context=context,
+            )
+        )
+        db.commit()
+    return {"offer_id": offer.id, "declined": True}
+
+
+def _open_offer_count(db: Session, user: User, courier: Courier) -> int:
+    if courier.status == COURIER_SUSPENDED:
+        return 0
+    return len(list_delivery_pool(db, user))
+
+
+def fetch_home(db: Session, user: User):
+    from datetime import timedelta
+
+    from app.models import CourierApplication
+    from app.schemas.courier import CourierHomeRead, HomeNotice, HomeToday
+    from app.services.courier_wallet_service import earnings_between, today_bounds
+
+    courier = _require_courier(db, user)
+    start, end = today_bounds()
+    total, _bonus, deliveries, _series = earnings_between(db, courier, start, end)
+    active = db.scalar(
+        select(Delivery.id)
+        .where(Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES))
+        .order_by(Delivery.accepted_at.desc())
+        .limit(1)
+    )
+
+    notices: list[HomeNotice] = []
+    if courier.status == COURIER_SUSPENDED:
+        notices.append(
+            HomeNotice(
+                kind="suspended",
+                text=(
+                    "Your rider account is suspended"
+                    + (f": {courier.suspended_reason}" if courier.suspended_reason else ".")
+                ),
+                action="contact_support",
+            )
+        )
+    application = db.scalar(select(CourierApplication).where(CourierApplication.user_id == user.id))
+    expires = application.licence_expires_at if application else None
+    if expires is not None:
+        today = datetime.now(UTC).date()
+        if expires < today:
+            notices.append(
+                HomeNotice(
+                    kind="licence_expired",
+                    text=f"Your licence expired on {expires:%d %b %Y}. Upload your new licence.",
+                    action="update_documents",
+                )
+            )
+        elif expires <= today + timedelta(days=30):
+            days = (expires - today).days
+            notices.append(
+                HomeNotice(
+                    kind="licence_expiring",
+                    text=(
+                        f"Your licence expires in {days} day{'s' if days != 1 else ''} "
+                        f"({expires:%d %b %Y}). Upload your new licence."
+                    ),
+                    action="update_documents",
+                )
+            )
+    if not courier.is_online and courier.status != COURIER_SUSPENDED and active is None:
+        notices.append(
+            HomeNotice(kind="offline", text="You're offline. Go online to get delivery offers.", action="go_online")
+        )
+
+    return CourierHomeRead(
+        is_online=courier.is_online,
+        today=HomeToday(earnings=total, deliveries=deliveries, online_minutes=None),
+        rating=courier.rating,
+        active_delivery_id=active,
+        open_offers_count=_open_offer_count(db, user, courier),
+        notices=notices,
+    )
+
+
+async def upload_application_document(db: Session, user: User, kind: str, upload) -> dict:
+    """Store a rider's identity/licence/vehicle document privately and return
+    its key. The key goes into POST /courier/application; only an admin with
+    delivery.manage_personnel can read the document back."""
+    from app.schemas.courier import DOCUMENT_KINDS
+    from app.services.media_service import save_private_document_upload
+
+    if kind not in DOCUMENT_KINDS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown document kind. Use one of: {', '.join(DOCUMENT_KINDS)}.",
+        )
+    key = await save_private_document_upload(upload, f"couriers/documents/{user.id}")
+    # Deliberately not logged with the key.
+    logger.info("Rider document (%s) stored for user %s", kind, user.id)
+    return {"key": key, "kind": kind}
