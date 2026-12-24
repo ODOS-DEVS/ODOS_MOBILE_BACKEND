@@ -18,6 +18,7 @@ from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
 from app.routes import (
     account,
     admin,
+    admin_delivery,
     admin_homepage,
     admin_invitations_public,
     admin_rbac,
@@ -223,6 +224,21 @@ async def _delivery_sla_monitor_loop() -> None:
         await asyncio.sleep(DELIVERY_SLA_MONITOR_INTERVAL_SECONDS)
 
 
+async def _delivery_offer_expiry_loop() -> None:
+    """Widen hybrid offers past their fallback and retire offers past SLA.
+
+    Celery beat ran this every 60s, but the in-process scheduler never did, so
+    a deployment without Celery left unclaimed offers sitting forever."""
+    from app.services.delivery_dispatch_service import process_stale_offer_expiry
+
+    while True:
+        try:
+            await asyncio.to_thread(process_stale_offer_expiry)
+        except Exception:
+            logger.exception("Delivery offer expiry loop failed")
+        await asyncio.sleep(60)
+
+
 async def _promo_reminder_loop() -> None:
     while True:
         try:
@@ -382,6 +398,7 @@ async def on_startup() -> None:
 
     asyncio.create_task(_vendor_order_reminder_loop())
     asyncio.create_task(_delivery_sla_monitor_loop())
+    asyncio.create_task(_delivery_offer_expiry_loop())
     asyncio.create_task(_promo_reminder_loop())
     asyncio.create_task(_negotiation_reminder_loop())
     asyncio.create_task(_order_lifecycle_loop())
@@ -447,6 +464,7 @@ app.include_router(provider_projects.router, prefix="/api")
 app.include_router(admin_services.router, prefix="/api")
 app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")
+app.include_router(admin_delivery.router, prefix="/api")
 # Unauthenticated, token-gated: the account does not exist yet.
 app.include_router(admin_invitations_public.router, prefix="/api")
 app.include_router(customer_wallet.router, prefix="/api")

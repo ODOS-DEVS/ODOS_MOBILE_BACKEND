@@ -44,6 +44,7 @@ from app.models import (
     UserRole,
     VehicleType,
 )
+from app.models.courier import COURIER_SUSPENDED
 from app.schemas.courier import (
     CourierLocationUpdate,
     CourierProfileCreate,
@@ -92,6 +93,24 @@ def _require_courier(db: Session, user: User) -> Courier:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Set up your courier profile first.",
+        )
+    return courier
+
+
+def _require_working_courier(db: Session, user: User) -> Courier:
+    """A courier allowed to take new work: not suspended.
+
+    A suspended rider can still open the app, see why, and finish the run they
+    are physically carrying -- stranding a parcel mid-route helps nobody -- but
+    cannot go online, see the pool, or claim. The admin assign path enforces
+    the same rule from the other side (delivery_admin_actions).
+    """
+    courier = _require_courier(db, user)
+    if courier.status == COURIER_SUSPENDED:
+        reason = f" Reason: {courier.suspended_reason}" if courier.suspended_reason else ""
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Your rider account is suspended.{reason}",
         )
     return courier
 
@@ -149,7 +168,9 @@ def create_courier_profile(
 def update_courier_status(
     db: Session, user: User, payload: CourierStatusUpdate
 ) -> CourierProfileRead:
-    courier = _require_courier(db, user)
+    courier = (
+        _require_working_courier(db, user) if payload.is_online else _require_courier(db, user)
+    )
     courier.is_online = payload.is_online
     db.commit()
     db.refresh(courier)
@@ -193,7 +214,9 @@ def update_courier_location(
 
 
 def _serialize_offer(db: Session, offer: DeliveryOffer) -> DeliveryOfferRead:
-    """Pre-claim view. No street address, no customer, no order value."""
+    """Pre-claim view. No street address, no customer, no order value --
+    only what a rider needs to decide: where from (name + area), where to
+    (area), how far, and what it pays (H1, H2)."""
     delivery = db.get(Delivery, offer.delivery_id) if offer.delivery_id else None
     order = offer.order
 
@@ -221,6 +244,8 @@ def _serialize_offer(db: Session, offer: DeliveryOffer) -> DeliveryOfferRead:
             or None
         ),
         item_count=_item_count(db, order.id),
+        rider_pay_amount=delivery.rider_pay_amount if delivery else None,
+        distance_km=delivery.distance_km if delivery else None,
         status=offer.status,
         sla_deadline=offer.sla_deadline,
         created_at=offer.created_at,
@@ -233,9 +258,9 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
     A vendor-dedicated courier sees only that vendor's offers. An open-pool
     courier sees only offers that are *not* scoped to a vendor -- the previous
     version let them see every vendor's dedicated work too, which defeated the
-    point of a dedicated fleet.
+    point of a dedicated fleet (H3).
     """
-    courier = _require_courier(db, user)
+    courier = _require_working_courier(db, user)
 
     query = (
         select(DeliveryOffer)
@@ -273,7 +298,7 @@ def claim_delivery_offer(
     by someone else, so the second courier sees "gone" immediately, correctly,
     without waiting on a stranger's transaction.
     """
-    courier = _require_courier(db, user)
+    courier = _require_working_courier(db, user)
     if not courier.is_online:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -352,6 +377,7 @@ def claim_delivery_offer(
     offer.closed_at = now
 
     delivery.courier_id = courier.id
+    delivery.fleet = "vendor" if courier.vendor_id else "odos"
     apply_transition(
         db,
         delivery,
@@ -399,6 +425,9 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         item_count=_item_count(db, order.id),
         attempt_count=delivery.attempt_count,
         failure_reason=delivery.failure_reason,
+        rider_pay_amount=delivery.rider_pay_amount,
+        distance_km=delivery.distance_km,
+        fleet=delivery.fleet,
         offered_at=delivery.offered_at,
         accepted_at=delivery.accepted_at,
         arrived_at_pickup_at=delivery.arrived_at_pickup_at,

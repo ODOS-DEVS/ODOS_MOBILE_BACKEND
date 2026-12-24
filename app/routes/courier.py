@@ -20,6 +20,8 @@ from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.models import User
 from app.schemas.courier import (
+    CourierApplicationCreate,
+    CourierApplicationRead,
     CourierLocationUpdate,
     CourierProfileCreate,
     CourierProfileRead,
@@ -29,8 +31,30 @@ from app.schemas.courier import (
     DeliveryRead,
     DeliveryTimelineRead,
 )
+from app.services.courier_application_service import fetch_my_application, submit_application
 
 router = APIRouter(prefix="/courier", tags=["courier"])
+
+
+@router.post("/application", response_model=CourierApplicationRead)
+def post_courier_application(
+    payload: CourierApplicationCreate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Apply to ride with ODOS. Any signed-in account may apply; re-submitting
+    after a rejection updates the same application and sends it back to review.
+    A verified phone matching a shop's invite is approved straight away into
+    that shop's fleet."""
+    return submit_application(db, current_user, payload)
+
+
+@router.get("/application", response_model=CourierApplicationRead)
+def get_courier_application(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return fetch_my_application(db, current_user)
 
 
 @router.get("/me", response_model=CourierProfileRead)

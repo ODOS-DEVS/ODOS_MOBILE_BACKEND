@@ -15,6 +15,7 @@ vendor on the platform. Opt-in leaves the existing path exactly as it is.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -23,10 +24,12 @@ from fastapi import status as http_status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import (
     TERMINAL_STATUSES,
     Courier,
     Delivery,
+    DeliveryEvent,
     DeliveryOffer,
     DeliveryStatus,
     Order,
@@ -34,7 +37,20 @@ from app.models import (
     Store,
     User,
 )
+from app.models.courier import COURIER_ACTIVE
 from app.services.delivery_state_machine import apply_transition
+from app.services.delivery_zone_service import dropoff_pin_for_order, freeze_rider_pay
+
+logger = logging.getLogger(__name__)
+
+#: Store.delivery_mode values.
+MODE_OWN = "own"
+MODE_ODOS = "odos"
+MODE_HYBRID = "hybrid"
+DELIVERY_MODES = (MODE_OWN, MODE_ODOS, MODE_HYBRID)
+
+FLEET_ODOS = "odos"
+FLEET_VENDOR = "vendor"
 
 #: How long a rider has to claim an offer before the sweep retires it and the
 #: delivery goes back to pending_assignment for admin attention. The value the
@@ -104,9 +120,12 @@ def create_delivery_for_order(
         )
 
     store = _order_store(db, order)
+    dropoff_latitude, dropoff_longitude = dropoff_pin_for_order(db, order)
     delivery = Delivery(
         order_id=order.id,
         vendor_id=store.id if store else None,
+        dropoff_latitude=dropoff_latitude,
+        dropoff_longitude=dropoff_longitude,
         status=DeliveryStatus.PENDING_ASSIGNMENT.value,
         pickup_name=store.title if store else None,
         pickup_address=store.address if store else None,
@@ -123,6 +142,9 @@ def create_delivery_for_order(
         )
         or None,
     )
+    # Rider pay is priced now and frozen: a later zone edit must never move
+    # what a rider was promised for this run.
+    freeze_rider_pay(db, delivery)
     db.add(delivery)
     db.flush()
 
@@ -139,20 +161,29 @@ def create_delivery_for_order(
 
 
 def _event(delivery: Delivery, **kwargs):
-    from app.models import DeliveryEvent
-
     return DeliveryEvent(delivery_id=delivery.id, **kwargs)
 
 
 def _has_dedicated_fleet(db: Session, vendor_id: str | None) -> bool:
-    """Does this vendor run their own riders on ODOS?"""
+    """Does this vendor run their own riders on ODOS -- any that may work?
+
+    Suspended riders (including ones the vendor removed) do not count: an
+    offer scoped to a fleet nobody in it can claim is an offer nobody sees.
+    """
     if not vendor_id:
         return False
     return bool(
         db.scalar(
-            select(Courier.id).where(Courier.vendor_id == vendor_id).limit(1)
+            select(Courier.id)
+            .where(Courier.vendor_id == vendor_id, Courier.status == COURIER_ACTIVE)
+            .limit(1)
         )
     )
+
+
+def store_delivery_mode(store: Store | None) -> str:
+    mode = getattr(store, "delivery_mode", None) or MODE_OWN
+    return mode if mode in DELIVERY_MODES else MODE_OWN
 
 
 def open_offer(
@@ -209,11 +240,26 @@ def open_offer(
             actor_user_id=actor.id if actor else None,
         )
 
-    scope_to_vendor = (
-        None
-        if force_open_pool
-        else (delivery.vendor_id if _has_dedicated_fleet(db, delivery.vendor_id) else None)
-    )
+    # Who gets first refusal follows the shop's delivery mode:
+    #   odos    ODOS riders only, always.
+    #   hybrid  the shop's own riders first, widened to ODOS riders after
+    #           hybrid_fallback_minutes by widen_hybrid_offers().
+    #   own     unchanged from before modes existed: the shop's own riders if
+    #           it has any on the app, else the ODOS pool; an unclaimed
+    #           vendor-scoped offer escalates at SLA expiry.
+    store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
+    mode = store_delivery_mode(store)
+    if force_open_pool or mode == MODE_ODOS:
+        scope_to_vendor = None
+    else:
+        scope_to_vendor = (
+            delivery.vendor_id if _has_dedicated_fleet(db, delivery.vendor_id) else None
+        )
+
+    if scope_to_vendor is not None and mode == MODE_HYBRID and store is not None:
+        # The widening job, not SLA expiry, is what should move a hybrid offer
+        # on -- so its deadline must not fall before the fallback does.
+        sla_minutes = max(sla_minutes, int(store.hybrid_fallback_minutes or 0) + 1)
 
     offer = DeliveryOffer(
         order_id=delivery.order_id,
@@ -223,6 +269,8 @@ def open_offer(
         sla_deadline=now + timedelta(minutes=sla_minutes),
     )
     db.add(offer)
+    if delivery.courier_id is None:
+        delivery.fleet = FLEET_VENDOR if scope_to_vendor else FLEET_ODOS
     db.flush()
     return offer
 
@@ -245,19 +293,120 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
     return delivery
 
 
+def _single_store_for_order(db: Session, order: Order) -> Store | None:
+    """The order's store when every item comes from one store, else None.
+
+    A delivery collects from one place. An order spanning shops stays on the
+    shops' own dispatch until multi-leg deliveries exist, rather than sending
+    one rider to the first shop and stranding the rest.
+    """
+    store_ids = set(
+        db.scalars(
+            select(OrderItem.store_id).where(
+                OrderItem.order_id == order.id, OrderItem.store_id.is_not(None)
+            )
+        ).all()
+    )
+    if len(store_ids) != 1:
+        return None
+    return db.get(Store, next(iter(store_ids)))
+
+
 def offer_ready_order(db: Session, order: Order, *, actor: User) -> DeliveryOffer | None:
     """Called when a vendor moves an order to `ready`.
 
-    Returns None -- and does nothing at all -- for orders the vendor never
-    asked ODOS to deliver. That is what keeps the existing vendor-dispatch flow
-    byte-for-byte unchanged for everyone who hasn't opted in.
+    For a shop in `own` mode this does nothing unless the vendor already asked
+    ODOS to deliver this order -- the existing vendor-dispatch flow stays
+    byte-for-byte unchanged. For `odos` and `hybrid` shops it creates the
+    delivery (if there isn't a live one) and opens the offer, scoped by mode in
+    open_offer.
+
+    Idempotent: a live delivery that is already offered or held is left alone,
+    so marking ready twice never produces a second open offer.
     """
     delivery = active_delivery_for_order(db, order.id)
     if delivery is None:
-        return None
+        store = _single_store_for_order(db, order)
+        if store_delivery_mode(store) == MODE_OWN:
+            return None
+        if not settings.courier_dispatch_enabled:
+            return None
+        if order.payment_status != "paid" or order.status in {
+            "cancelled",
+            "refunded",
+            "expired",
+            "payment_failed",
+        }:
+            # Never fail the vendor's "ready" action over a delivery that
+            # cannot exist yet; the order stays on the shop's own flow.
+            return None
+        delivery = create_delivery_for_order(db, order, actor=actor, actor_type="vendor")
     if delivery.status != DeliveryStatus.PENDING_ASSIGNMENT.value:
         return None
     return open_offer(db, delivery, actor=actor, actor_type="vendor")
+
+
+def widen_hybrid_offers(db: Session, *, now: datetime | None = None) -> int:
+    """Hand unclaimed hybrid offers to ODOS riders after the shop's fallback.
+
+    A hybrid shop's own riders get first refusal for `hybrid_fallback_minutes`.
+    After that the vendor-scoped offer is closed (closed_reason "widened") and a
+    pool offer replaces it in the same transaction, with a DeliveryEvent saying
+    so. The partial unique index on open offers per delivery guarantees there
+    are never two open at once; closing first and flushing keeps us inside it.
+
+    Rows are taken FOR UPDATE SKIP LOCKED so a rider claiming the vendor offer
+    at this very moment wins cleanly instead of racing the sweep.
+    """
+    now = now or datetime.now(UTC)
+    candidates = db.execute(
+        select(DeliveryOffer, Store)
+        .join(Delivery, Delivery.id == DeliveryOffer.delivery_id)
+        .join(Store, Store.id == DeliveryOffer.vendor_id)
+        .where(
+            DeliveryOffer.status == "open",
+            DeliveryOffer.vendor_id.is_not(None),
+            Store.delivery_mode == MODE_HYBRID,
+            Delivery.status == DeliveryStatus.OFFERED.value,
+        )
+        .with_for_update(of=DeliveryOffer, skip_locked=True)
+    ).all()
+
+    widened = 0
+    for offer, store in candidates:
+        fallback = timedelta(minutes=int(store.hybrid_fallback_minutes or 10))
+        created = offer.created_at
+        if created is None or created.tzinfo is None:
+            continue
+        if created + fallback > now:
+            continue
+        delivery = db.get(Delivery, offer.delivery_id)
+        if delivery is None:
+            continue
+        offer.status = "closed"
+        offer.closed_reason = "widened"
+        offer.closed_at = now
+        db.flush()
+        pool_offer = open_offer(db, delivery, actor_type="system", force_open_pool=True)
+        db.add(
+            _event(
+                delivery,
+                event="widened_to_odos_pool",
+                from_status=delivery.status,
+                to_status=delivery.status,
+                actor_type="system",
+                context={
+                    "from_offer_id": str(offer.id),
+                    "offer_id": str(pool_offer.id),
+                    "after_minutes": int(store.hybrid_fallback_minutes or 10),
+                },
+            )
+        )
+        widened += 1
+
+    if widened:
+        db.flush()
+    return widened
 
 
 def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
@@ -311,6 +460,9 @@ def process_stale_offer_expiry() -> None:
 
     db = SessionLocal()
     try:
+        # Widen first: a hybrid offer past its fallback should become a pool
+        # offer, not an expired one.
+        widen_hybrid_offers(db)
         expire_stale_offers(db)
         db.commit()
     except Exception:

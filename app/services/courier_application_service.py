@@ -1,0 +1,301 @@
+"""Rider applications: submit, auto-approve from a vendor invite, approve, reject.
+
+Mirrors how a vendor becomes a vendor (VendorApplication -> Store): the
+application is the history, the Courier row is the operational profile created
+only on approval, and `users.courier_status` is the flag the rest of the app
+(require_courier_access, User.roles) already reads.
+
+The invite shortcut
+-------------------
+A shop can invite a rider by phone number. When someone applies with that
+number, the shop has already vouched for them, so the application is approved
+on the spot and the courier is placed in that shop's fleet. That shortcut is
+only taken when the number is *verified on the applicant's account* -- typing
+someone else's number into a form must not be enough to join a shop's fleet.
+An unverified match still links the invite (so the admin sees which shop
+vouched) but waits for normal review.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.phone import normalize_ghana_phone
+from app.models import (
+    Courier,
+    CourierApplication,
+    CourierStatus,
+    Store,
+    User,
+    VehicleType,
+    VendorRiderInvite,
+)
+from app.models.courier import COURIER_ACTIVE
+from app.models.delivery_zone import INVITE_ACCEPTED, INVITE_PENDING
+from app.models.user_verified_phone import UserVerifiedPhone
+from app.schemas.courier import CourierApplicationCreate, CourierApplicationRead, NamedRef
+from app.services.delivery_notifications import notify_user
+
+
+def _status_value(value) -> str:
+    return value.value if hasattr(value, "value") else str(value)
+
+
+def serialize_application(db: Session, application: CourierApplication) -> CourierApplicationRead:
+    store = db.get(Store, application.vendor_id) if application.vendor_id else None
+    return CourierApplicationRead(
+        id=application.id,
+        status=_status_value(application.status),
+        full_name=application.full_name,
+        phone_number=application.phone_number,
+        vehicle_type=_status_value(application.vehicle_type),
+        plate_number=application.plate_number,
+        region=application.region,
+        city=application.city,
+        licence_expires_at=application.licence_expires_at,
+        rejection_reason=application.rejection_reason,
+        submitted_at=application.submitted_at,
+        reviewed_at=application.reviewed_at,
+        vendor=NamedRef(id=store.id, name=store.title) if store else None,
+    )
+
+
+def _phone_is_verified_for(db: Session, user: User, phone: str) -> bool:
+    if user.phone_verified and user.phone_number:
+        try:
+            if normalize_ghana_phone(user.phone_number) == phone:
+                return True
+        except HTTPException:
+            pass
+    return bool(
+        db.scalar(
+            select(UserVerifiedPhone.id)
+            .where(UserVerifiedPhone.user_id == user.id, UserVerifiedPhone.phone == phone)
+            .limit(1)
+        )
+    )
+
+
+def _pending_invite_for(db: Session, phone: str) -> VendorRiderInvite | None:
+    return db.scalar(
+        select(VendorRiderInvite)
+        .where(VendorRiderInvite.phone_number == phone, VendorRiderInvite.status == INVITE_PENDING)
+        .order_by(VendorRiderInvite.created_at.desc())
+        .limit(1)
+        .with_for_update()
+    )
+
+
+def fetch_my_application(db: Session, user: User) -> CourierApplicationRead:
+    application = db.scalar(select(CourierApplication).where(CourierApplication.user_id == user.id))
+    if application is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="You haven't applied to ride yet."
+        )
+    return serialize_application(db, application)
+
+
+def submit_application(
+    db: Session, user: User, payload: CourierApplicationCreate
+) -> CourierApplicationRead:
+    try:
+        vehicle_type = VehicleType(payload.vehicle_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown vehicle type. Use one of: {', '.join(v.value for v in VehicleType)}.",
+        ) from None
+    phone = normalize_ghana_phone(payload.phone_number)
+
+    application = db.scalar(
+        select(CourierApplication).where(CourierApplication.user_id == user.id).with_for_update()
+    )
+    if application is not None and _status_value(application.status) == CourierStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You're already an approved ODOS rider.",
+        )
+    if user.courier_status == CourierStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Rider access is suspended for this account. Contact ODOS support.",
+        )
+
+    now = datetime.now(UTC)
+    if application is None:
+        application = CourierApplication(user_id=user.id, submitted_at=now)
+        db.add(application)
+
+    application.full_name = payload.full_name
+    application.phone_number = phone
+    application.vehicle_type = vehicle_type
+    application.plate_number = payload.plate_number
+    application.ghana_card_number = payload.ghana_card_number
+    application.id_document_url = payload.id_document_url
+    application.licence_number = payload.licence_number
+    application.licence_document_url = payload.licence_document_url
+    application.licence_expires_at = payload.licence_expires_at
+    application.vehicle_photo_url = payload.vehicle_photo_url
+    application.region = payload.region
+    application.city = payload.city
+    application.status = CourierStatus.PENDING
+    application.rejection_reason = None
+    application.reviewed_at = None
+    application.reviewed_by_user_id = None
+    application.submitted_at = now
+    application.vendor_id = None
+    application.invite_id = None
+
+    user.courier_status = CourierStatus.PENDING
+    user.courier_rejection_reason = None
+    db.flush()
+
+    invite = _pending_invite_for(db, phone)
+    if invite is not None:
+        application.invite_id = invite.id
+        application.vendor_id = invite.vendor_id
+        if _phone_is_verified_for(db, user, phone):
+            _approve(db, application, reviewer=None, invite=invite)
+
+    db.commit()
+    db.refresh(application)
+    return serialize_application(db, application)
+
+
+def _approve(
+    db: Session,
+    application: CourierApplication,
+    *,
+    reviewer: User | None,
+    invite: VendorRiderInvite | None = None,
+) -> Courier:
+    now = datetime.now(UTC)
+    user = db.get(User, application.user_id)
+    courier = db.scalar(select(Courier).where(Courier.user_id == application.user_id))
+    if courier is None:
+        courier = Courier(
+            user_id=application.user_id,
+            vendor_id=application.vendor_id,
+            vehicle_type=application.vehicle_type,
+            plate_number=application.plate_number,
+            status=COURIER_ACTIVE,
+        )
+        db.add(courier)
+    else:
+        courier.vendor_id = application.vendor_id
+        courier.vehicle_type = application.vehicle_type
+        courier.plate_number = application.plate_number
+
+    application.status = CourierStatus.APPROVED
+    application.reviewed_at = now
+    application.reviewed_by_user_id = reviewer.id if reviewer else None
+    application.rejection_reason = None
+    if user is not None:
+        user.courier_status = CourierStatus.APPROVED
+        user.courier_rejection_reason = None
+    db.flush()
+
+    store = db.get(Store, application.vendor_id) if application.vendor_id else None
+    if invite is not None:
+        invite.status = INVITE_ACCEPTED
+        invite.accepted_user_id = application.user_id
+        invite.accepted_at = now
+        if store is not None and store.vendor_user_id:
+            notify_user(
+                db,
+                db.get(User, store.vendor_user_id),
+                kind="vendor_rider_joined",
+                title="Your rider joined ODOS",
+                body=f"{application.full_name} accepted your invite and can now carry your deliveries.",
+                icon="bicycle-outline",
+                accent="success",
+                action_label="See your riders",
+                route_type="vendor_riders",
+            )
+
+    notify_user(
+        db,
+        user,
+        kind="courier_application_approved",
+        title="You're approved to ride with ODOS",
+        body=(
+            f"You're riding for {store.title}. Go online to start receiving their deliveries."
+            if store
+            else "Go online to start receiving deliveries near you."
+        ),
+        accent="success",
+        action_label="Go online",
+        route_type="courier_home",
+    )
+    db.flush()
+    return courier
+
+
+def approve_application(db: Session, admin: User, application_id: uuid.UUID) -> CourierApplication:
+    application = db.scalar(
+        select(CourierApplication).where(CourierApplication.id == application_id).with_for_update()
+    )
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+    if _status_value(application.status) not in {
+        CourierStatus.PENDING.value,
+        CourierStatus.UNDER_REVIEW.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a pending application can be approved.",
+        )
+    invite = None
+    if application.invite_id:
+        candidate = db.get(VendorRiderInvite, application.invite_id)
+        if candidate is not None and candidate.status == INVITE_PENDING:
+            invite = candidate
+        elif candidate is not None and candidate.status != INVITE_PENDING:
+            # The shop withdrew the invite while the application waited: the
+            # rider joins ODOS's own pool, never a fleet that no longer wants them.
+            application.vendor_id = None
+    _approve(db, application, reviewer=admin, invite=invite)
+    return application
+
+
+def reject_application(
+    db: Session, admin: User, application_id: uuid.UUID, reason: str
+) -> CourierApplication:
+    application = db.scalar(
+        select(CourierApplication).where(CourierApplication.id == application_id).with_for_update()
+    )
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+    if _status_value(application.status) not in {
+        CourierStatus.PENDING.value,
+        CourierStatus.UNDER_REVIEW.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a pending application can be rejected.",
+        )
+    application.status = CourierStatus.REJECTED
+    application.rejection_reason = reason
+    application.reviewed_at = datetime.now(UTC)
+    application.reviewed_by_user_id = admin.id
+    user = db.get(User, application.user_id)
+    if user is not None:
+        user.courier_status = CourierStatus.REJECTED
+        user.courier_rejection_reason = reason
+    db.flush()
+    notify_user(
+        db,
+        user,
+        kind="courier_application_rejected",
+        title="Your rider application wasn't approved",
+        body=f"Reason: {reason} You can fix this and apply again from the rider app.",
+        accent="warning",
+        action_label="Update application",
+        route_type="courier_application",
+    )
+    return application

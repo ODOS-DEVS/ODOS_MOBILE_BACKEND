@@ -120,6 +120,20 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         ),
         S.PENDING_ASSIGNMENT.value,
     ),
+    # An admin taking a delivery off a rider. Same window as `release` --
+    # before the goods are in the rider's hands -- but a different intent so
+    # the audit trail says who decided it.
+    "unassign": (
+        frozenset(
+            {
+                S.ACCEPTED.value,
+                S.EN_ROUTE_TO_PICKUP.value,
+                S.ARRIVED_AT_PICKUP.value,
+                S.PICKUP_VERIFICATION.value,
+            }
+        ),
+        S.PENDING_ASSIGNMENT.value,
+    ),
     "expire_offer": (frozenset({S.OFFERED.value}), S.PENDING_ASSIGNMENT.value),
     "cancel": (
         frozenset(
