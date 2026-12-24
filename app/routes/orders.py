@@ -55,7 +55,15 @@ def get_order_by_id(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return get_order(db, current_user, order_id)
+    order = get_order(db, current_user, order_id)
+    # The ODOS rider carrying each bag, and the shopper's own drop-off code
+    # while it is useful (delivery stage 2). get_order is owner-scoped, and
+    # this is attached here -- not inside get_order -- so no internal caller
+    # (the assistant, returns) ever has the code in hand.
+    from app.services.delivery_views import attach_shopper_deliveries
+
+    attach_shopper_deliveries(db, order, current_user)
+    return order
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)

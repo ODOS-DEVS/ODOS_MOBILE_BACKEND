@@ -21,10 +21,11 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.controllers import admin_delivery_controller as desk
-from app.core.admin_permissions import require_permission
+from app.core.admin_permissions import require_admin_feature, require_permission
 from app.core.database import get_db
 from app.models import User
 from app.routes.admin_list_params import AdminListParams
@@ -36,11 +37,15 @@ from app.schemas.admin_delivery import (
     DeliveryDetail,
     DeliveryListItem,
     DeliveryOverview,
+    PayoutApproveRequest,
+    PayoutPaidRequest,
     QuoteRead,
     QuoteRequest,
     ReasonRequest,
+    ResetCodeRequest,
     RiderDetail,
     RiderListItem,
+    RiderPayoutItem,
     VendorFleetItem,
     VendorFleetUpdate,
     ZoneCreate,
@@ -54,7 +59,27 @@ CanView = Annotated[User, Depends(require_permission("delivery.view"))]
 CanAssign = Annotated[User, Depends(require_permission("delivery.assign"))]
 CanManageRiders = Annotated[User, Depends(require_permission("delivery.manage_personnel"))]
 CanManageSettings = Annotated[User, Depends(require_permission("delivery.manage_settings"))]
+CanViewProof = Annotated[User, Depends(require_permission("delivery.view_proof"))]
+# Rider payouts use the vendor payout flow's permissions exactly: reaching the
+# payouts area (the list), deciding (payouts.approve), paying (payouts.process).
+CanSeePayouts = Annotated[User, Depends(require_admin_feature("payouts"))]
+CanApprovePayouts = Annotated[User, Depends(require_permission("payouts.approve"))]
+CanProcessPayouts = Annotated[User, Depends(require_permission("payouts.process"))]
 DB = Annotated[Session, Depends(get_db)]
+
+
+def _stream(body: bytes, content_type: str, filename: str) -> Response:
+    # Attachment + no-store, like the business certificate stream: a
+    # user-supplied file rendered inline on our origin is an XSS surface, and
+    # a cached copy outlives the permission check.
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # --- Overview ---------------------------------------------------------------
@@ -116,6 +141,19 @@ def post_unassign(delivery_id: uuid.UUID, payload: ReasonRequest, admin: CanAssi
 @router.post("/deliveries/{delivery_id}/cancel", response_model=DeliveryDetail)
 def post_cancel(delivery_id: uuid.UUID, payload: ReasonRequest, admin: CanAssign, db: DB):
     return desk.cancel(db, admin, delivery_id, payload.reason)
+
+
+@router.post("/deliveries/{delivery_id}/reset-code", response_model=DeliveryDetail)
+def post_reset_code(delivery_id: uuid.UUID, payload: ResetCodeRequest, admin: CanAssign, db: DB):
+    """Issue a new pickup or drop-off code (after a lock, or a lost code). The
+    holder -- the shop or the shopper -- is told; the rider never sees it."""
+    return desk.reset_code(db, admin, delivery_id, payload.which)
+
+
+@router.get("/deliveries/{delivery_id}/dropoff-photo")
+async def get_dropoff_photo(delivery_id: uuid.UUID, admin: CanViewProof, db: DB):
+    body, content_type = await desk.dropoff_photo(db, admin, delivery_id)
+    return _stream(body, content_type, f"dropoff-{delivery_id}")
 
 
 # --- Riders -------------------------------------------------------------------
@@ -182,6 +220,18 @@ def get_application(application_id: uuid.UUID, admin: CanView, db: DB):
     return desk.application_detail(db, admin, application_id)
 
 
+@router.get("/applications/{application_id}/documents/{kind}")
+async def get_application_document(
+    application_id: uuid.UUID,
+    kind: Literal["id_front", "id_back", "licence", "vehicle", "selfie"],
+    admin: CanManageRiders,
+    db: DB,
+):
+    """Stream one of the applicant's private documents (never a URL)."""
+    body, content_type = await desk.application_document(db, admin, application_id, kind)
+    return _stream(body, content_type, f"{kind}-{application_id}")
+
+
 @router.post("/applications/{application_id}/approve", response_model=ApplicationDetail)
 def post_approve_application(application_id: uuid.UUID, admin: CanManageRiders, db: DB):
     return desk.approve(db, admin, application_id)
@@ -244,3 +294,51 @@ def patch_zone(zone_id: uuid.UUID, payload: ZoneUpdate, admin: CanManageSettings
 def delete_zone(zone_id: uuid.UUID, admin: CanManageSettings, db: DB):
     """Deactivates; never deletes (deliveries keep pointing at their zone)."""
     return desk.deactivate_zone(db, admin, zone_id)
+
+
+# --- Rider payouts ------------------------------------------------------------------
+
+
+@router.get("/payouts", response_model=AdminDeliveryPage[RiderPayoutItem])
+def get_rider_payouts(
+    admin: CanSeePayouts,
+    db: DB,
+    page: AdminListParams,
+    status: Literal["pending", "approved", "paid", "rejected"] | None = None,
+):
+    from app.services.courier_wallet_service import admin_list_payouts
+
+    limit, offset = page
+    return admin_list_payouts(db, admin, status_=status, limit=limit, offset=offset)
+
+
+@router.post("/payouts/{request_id}/approve", response_model=RiderPayoutItem)
+def post_approve_rider_payout(
+    request_id: uuid.UUID,
+    admin: CanApprovePayouts,
+    db: DB,
+    payload: PayoutApproveRequest | None = None,
+):
+    from app.services.courier_wallet_service import admin_approve
+
+    return admin_approve(db, admin, request_id, payload.note if payload else None)
+
+
+@router.post("/payouts/{request_id}/reject", response_model=RiderPayoutItem)
+def post_reject_rider_payout(
+    request_id: uuid.UUID, payload: ReasonRequest, admin: CanApprovePayouts, db: DB
+):
+    """Decline and return the held amount to the rider's wallet."""
+    from app.services.courier_wallet_service import admin_reject
+
+    return admin_reject(db, admin, request_id, payload.reason)
+
+
+@router.post("/payouts/{request_id}/mark-paid", response_model=RiderPayoutItem)
+def post_mark_rider_payout_paid(
+    request_id: uuid.UUID, payload: PayoutPaidRequest, admin: CanProcessPayouts, db: DB
+):
+    """Record a MoMo payout sent by hand (no automatic transfer for riders)."""
+    from app.services.courier_wallet_service import admin_mark_paid
+
+    return admin_mark_paid(db, admin, request_id, payload.reference)

@@ -92,6 +92,11 @@ class DeliveryOverview(BaseModel):
     #: Share (0..1) of deliveries completed in the last 7 days that were on time.
     on_time_rate_7d: float | None
     late_now: int
+    #: Delivered ODOS runs with no frozen rider pay (no zone priced them), so
+    #: the rider was not credited. Shown as a tile when > 0.
+    pay_missing_count: int = 0
+    #: Rider payout requests waiting for a decision (Rider payouts badge).
+    pending_rider_payouts: int = 0
 
 
 # --------------------------------------------------------------------------
@@ -140,6 +145,40 @@ class DeliveryOfferItem(BaseModel):
     closed_reason: str | None
 
 
+class CodeProof(BaseModel):
+    attempts_left: int
+    #: Wrong tries so far (5 locks the code).
+    failed_attempts: int
+    locked: bool
+    locked_at: datetime | None
+
+
+class DropoffCodeProof(CodeProof):
+    attempt_number: int
+
+
+class DeliveryProof(BaseModel):
+    pickup_verified_at: datetime | None
+    dropoff_verified_at: datetime | None
+    #: True when the rider left a photo because the customer couldn't be
+    #: reached; fetch it from /deliveries/{id}/dropoff-photo (delivery.view_proof).
+    dropoff_photo_available: bool
+    dropoff_photo_at: datetime | None
+    pickup_code: CodeProof
+    #: Null until the parcel is collected (no drop-off code exists before).
+    dropoff_code: DropoffCodeProof | None
+
+
+class DeliverySettlement(BaseModel):
+    #: odos riders are paid into their ODOS wallet; vendor riders by the shop.
+    paid_by: Literal["odos", "vendor"]
+    rider_credited: bool
+    credited_amount: OptionalPriceOut = None
+    credited_at: datetime | None
+    #: Delivered by an ODOS rider with no frozen pay: not credited.
+    pay_missing: bool
+
+
 class DeliveryDetail(DeliveryListItem):
     pickup_name: str | None
     pickup_address: str | None
@@ -159,7 +198,14 @@ class DeliveryDetail(DeliveryListItem):
     attempt_count: int
     events: list[DeliveryEventItem]
     offers: list[DeliveryOfferItem]
+    #: assign | unassign | cancel | reset_pickup_code | reset_dropoff_code
     allowed_actions: list[str]
+    proof: DeliveryProof | None = None
+    settlement: DeliverySettlement | None = None
+
+
+class ResetCodeRequest(BaseModel):
+    which: Literal["pickup", "dropoff"]
 
 
 class AssignRequest(BaseModel):
@@ -255,6 +301,10 @@ class ApplicationDetail(ApplicationListItem):
     reviewed_by_name: str | None
     #: The rider profile created on approval, if any.
     courier_id: uuid.UUID | None
+    #: Private documents on file, by kind (id_front, id_back, licence, vehicle,
+    #: selfie). Stream one from /applications/{id}/documents/{kind}
+    #: (delivery.manage_personnel). Empty unless documents_visible.
+    documents: list[str] = []
 
 
 # --------------------------------------------------------------------------
@@ -359,3 +409,52 @@ class QuoteRead(BaseModel):
     distance_km: float | None
     rider_pay_amount: OptionalPriceOut = None
     rider_pay_breakdown: dict | None
+
+
+# --------------------------------------------------------------------------
+# Rider payouts
+# --------------------------------------------------------------------------
+
+
+class RiderPayoutWallet(BaseModel):
+    available_balance: PriceOut
+    pending_withdrawal_balance: PriceOut
+    lifetime_earnings: PriceOut
+    total_withdrawn: PriceOut
+
+
+class RiderPayoutItem(BaseModel):
+    id: uuid.UUID
+    #: pending | approved | paid | rejected
+    status: str
+    amount: PriceOut
+    currency: str
+    rider: RiderRef
+    #: mtn | telecel | airteltigo
+    network: str | None
+    account_name: str
+    momo_number_masked: str
+    #: The full MoMo number, only for admins holding payouts.process (they
+    #: send the money by hand).
+    momo_number: str | None
+    admin_note: str | None
+    reference: str | None
+    reviewed_by_name: str | None
+    reviewed_at: datetime | None
+    paid_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    wallet: RiderPayoutWallet
+
+
+class PayoutApproveRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PayoutPaidRequest(BaseModel):
+    reference: str = Field(min_length=3, max_length=120)
+
+    @field_validator("reference", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        return value.strip() if isinstance(value, str) else value

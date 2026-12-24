@@ -575,6 +575,8 @@ def vendor_delivery_summaries(
     """
     from app.models import ACTIVE_STATUSES, Courier, Delivery
     from app.schemas.vendor import VendorOrderDeliveryRead
+    from app.services.delivery_steps import public_step_label
+    from app.services.delivery_views import vendor_code_fields
 
     if not order_ids:
         return {}
@@ -618,6 +620,8 @@ def vendor_delivery_summaries(
             accepted_at=delivery.accepted_at,
             picked_up_at=delivery.picked_up_at,
             delivered_at=delivery.delivered_at,
+            step_label=public_step_label(delivery.status),
+            **vendor_code_fields(db, delivery),
         )
     return result
 

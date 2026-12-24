@@ -837,6 +837,14 @@ class VendorOrderDeliveryRead(BaseModel):
     accepted_at: datetime | None = None
     picked_up_at: datetime | None = None
     delivered_at: datetime | None = None
+    #: The code the shop gives the rider at handover. Only while a rider is
+    #: collecting (accepted .. pickup_verification); never sent to the rider.
+    pickup_code: str | None = None
+    #: Wrong pickup-code tries the rider has left (5 locks the code); null
+    #: outside the pickup window.
+    code_attempts_left: int | None = None
+    #: Plain-words step for the seller order page.
+    step_label: str | None = None
 
 
 class VendorOrderRead(BaseModel):

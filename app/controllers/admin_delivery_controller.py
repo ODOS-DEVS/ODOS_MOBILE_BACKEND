@@ -38,11 +38,15 @@ from app.schemas.admin_delivery import (
     AdminDeliveryPage,
     ApplicationDetail,
     ApplicationListItem,
+    CodeProof,
     DeliveryDetail,
     DeliveryEventItem,
     DeliveryListItem,
     DeliveryOfferItem,
     DeliveryOverview,
+    DeliveryProof,
+    DeliverySettlement,
+    DropoffCodeProof,
     QuoteRead,
     QuoteRequest,
     Ref,
@@ -60,9 +64,15 @@ from app.schemas.admin_delivery import (
 from app.services import delivery_admin_actions as actions
 from app.services import delivery_zone_service as zones
 from app.services.admin_rbac import has_any_permission
-from app.services.courier_application_service import approve_application, reject_application
+from app.services.courier_application_service import (
+    approve_application,
+    documents_on_file,
+    reject_application,
+)
+from app.services.courier_wallet_service import pending_payout_count
 from app.services.delivery_dispatch_service import OFFER_SLA_MINUTES
 from app.services.delivery_notifications import notify_user
+from app.services.delivery_settlement_service import pay_missing_count, settlement_for_delivery
 from app.services.event_log_service import record_admin_event
 
 S = DeliveryStatus
@@ -249,6 +259,8 @@ def delivery_overview(db: Session) -> DeliveryOverview:
             else None
         ),
         late_now=sum(1 for d in live if is_late(d, now)),
+        pay_missing_count=pay_missing_count(db),
+        pending_rider_payouts=pending_payout_count(db),
     )
 
 
@@ -444,7 +456,75 @@ def delivery_detail(db: Session, admin: User, delivery_id: uuid.UUID) -> Deliver
             for o in offers
         ],
         allowed_actions=actions.allowed_actions(delivery),
+        proof=_proof(db, delivery),
+        settlement=_settlement(db, delivery),
     )
+
+
+def _proof(db: Session, delivery: Delivery) -> DeliveryProof:
+    """Counts, stamps and lock state only -- the codes themselves are never
+    shown to staff either; a stuck handover is fixed by resetting."""
+    from app.services import delivery_codes as codes
+
+    attempt = codes.current_attempt(db, delivery)
+    return DeliveryProof(
+        pickup_verified_at=delivery.pickup_verified_at,
+        dropoff_verified_at=delivery.dropoff_verified_at,
+        dropoff_photo_available=bool(delivery.dropoff_photo_key),
+        dropoff_photo_at=delivery.dropoff_photo_at,
+        pickup_code=CodeProof(
+            attempts_left=codes.attempts_left(delivery.pickup_code_failed_attempts),
+            failed_attempts=int(delivery.pickup_code_failed_attempts or 0),
+            locked=delivery.pickup_code_locked_at is not None,
+            locked_at=delivery.pickup_code_locked_at,
+        ),
+        dropoff_code=(
+            DropoffCodeProof(
+                attempts_left=codes.attempts_left(attempt.code_failed_attempts),
+                failed_attempts=int(attempt.code_failed_attempts or 0),
+                locked=attempt.code_locked_at is not None,
+                locked_at=attempt.code_locked_at,
+                attempt_number=attempt.attempt_number,
+            )
+            if attempt is not None
+            else None
+        ),
+    )
+
+
+def _settlement(db: Session, delivery: Delivery) -> DeliverySettlement:
+    courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    paid_by = "vendor" if (delivery.fleet == "vendor" or (courier and courier.vendor_id)) else "odos"
+    credit = settlement_for_delivery(db, delivery)
+    return DeliverySettlement(
+        paid_by=paid_by,
+        rider_credited=credit is not None,
+        credited_amount=credit.amount if credit else None,
+        credited_at=credit.created_at if credit else None,
+        pay_missing=(
+            paid_by == "odos"
+            and delivery.status == S.DELIVERED.value
+            and delivery.rider_pay_amount is None
+        ),
+    )
+
+
+def reset_code(db: Session, admin: User, delivery_id: uuid.UUID, which: str) -> DeliveryDetail:
+    from app.services.delivery_handover_service import reset_code as _reset
+
+    delivery = _reset(db, admin, delivery_id, which)
+    _audit(db, admin, "delivery.reset_code", "delivery", delivery.id, which=which)
+    db.commit()
+    return delivery_detail(db, admin, delivery.id)
+
+
+async def dropoff_photo(db: Session, admin: User, delivery_id: uuid.UUID) -> tuple[bytes, str]:
+    from app.services.media_service import fetch_private_document
+
+    delivery = _get_delivery(db, delivery_id)
+    if not delivery.dropoff_photo_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No drop-off photo on file.")
+    return await fetch_private_document(delivery.dropoff_photo_key)
 
 
 def _snapshot(delivery: Delivery) -> dict:
@@ -780,7 +860,30 @@ def application_detail(db: Session, admin: User, application_id: uuid.UUID) -> A
         reviewed_at=app_.reviewed_at,
         reviewed_by_name=reviewer.full_name if reviewer else None,
         courier_id=courier_id,
+        documents=documents_on_file(app_) if documents else [],
     )
+
+
+async def application_document(
+    db: Session, admin: User, application_id: uuid.UUID, kind: str
+) -> tuple[bytes, str]:
+    from app.schemas.courier import DOCUMENT_KINDS
+    from app.services.media_service import fetch_private_document
+
+    if kind not in DOCUMENT_KINDS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown document kind. Use one of: {', '.join(DOCUMENT_KINDS)}.",
+        )
+    app_ = db.get(CourierApplication, application_id)
+    if app_ is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+    key = getattr(app_, f"{kind}_document_key", None)
+    if not key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That document isn't on file.")
+    _audit(db, admin, "delivery.application_document_read", "courier_application", app_.id, kind=kind)
+    db.commit()
+    return await fetch_private_document(key)
 
 
 def approve(db: Session, admin: User, application_id: uuid.UUID) -> ApplicationDetail:

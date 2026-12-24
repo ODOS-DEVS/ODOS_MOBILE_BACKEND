@@ -226,6 +226,23 @@ class OrderDeliveryProblemRequest(BaseModel):
         return cleaned or None
 
 
+class ShopperPackageDeliveryRead(BaseModel):
+    """An ODOS rider carrying this bag, as the shopper sees it.
+
+    `dropoff_code` is the shopper's own handover code: present only on the
+    owner's order, and only from pickup until it has been handed over.
+    `rider_phone` only while the rider is heading to them.
+    """
+
+    status: str
+    step_label: str
+    rider_first_name: str | None = None
+    vehicle_type: str | None = None
+    rider_phone: str | None = None
+    dropoff_code: str | None = None
+    eta_minutes: int | None = None
+
+
 class OrderPackageRead(BaseModel):
     """One vendor's bag, as the customer and vendor apps see it.
 
@@ -267,6 +284,8 @@ class OrderPackageRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     item_ids: list[uuid.UUID] = []
+    #: Set on GET /orders/{id} when an ODOS rider is (or was) carrying it.
+    delivery: ShopperPackageDeliveryRead | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
