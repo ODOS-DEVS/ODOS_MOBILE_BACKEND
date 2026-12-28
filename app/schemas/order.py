@@ -2,9 +2,9 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.core.ghana_regions import require_ghana_region
+from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
 
 
 class OrderItemCreate(BaseModel):
@@ -52,6 +52,9 @@ class OrderCreate(BaseModel):
     address_city: str = Field(min_length=1, max_length=120)
     address_region: str = Field(min_length=1, max_length=120)
     delivery_instructions: str | None = Field(default=None, max_length=280)
+    #: Where the shopper put the pin. Optional: a written address is enough.
+    address_latitude: float | None = None
+    address_longitude: float | None = None
 
     payment_type: str = Field(min_length=1, max_length=30)
     payment_label: str = Field(min_length=1, max_length=120)
@@ -86,6 +89,24 @@ class OrderCreate(BaseModel):
     def validate_address_region(cls, value: str | None) -> str | None:
         # BIZ-025: one of Ghana's 16 regions, stored under its proper name.
         return require_ghana_region(value)
+
+    @model_validator(mode="after")
+    def validate_address_pin(self) -> "OrderCreate":
+        if (self.address_latitude is None) != (self.address_longitude is None):
+            raise ValueError("Send both the latitude and the longitude of the map pin.")
+        if self.address_latitude is not None:
+            require_pin_in_ghana(self.address_latitude, self.address_longitude)
+        return self
+
+
+class OrderLocationUpdate(BaseModel):
+    latitude: float
+    longitude: float
+
+    @model_validator(mode="after")
+    def validate_pin(self) -> "OrderLocationUpdate":
+        require_pin_in_ghana(self.latitude, self.longitude)
+        return self
 
 
 class OrderItemRead(BaseModel):
@@ -318,6 +339,8 @@ class OrderRead(BaseModel):
     refund_status: str = "not_applicable"
     refunds: list["OrderRefundRead"] = []
     delivery_instructions: str | None
+    #: A rider can be guided straight there, not just told the written address.
+    has_map_pin: bool = False
     delivery_rating: int | None
     delivery_rated_at: datetime | None
     delivery_status: str

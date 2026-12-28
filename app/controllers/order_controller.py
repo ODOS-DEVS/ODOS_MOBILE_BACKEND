@@ -584,6 +584,8 @@ def prepare_order_for_checkout(
         address_street=payload.address_street,
         address_city=payload.address_city,
         address_region=payload.address_region,
+        address_latitude=payload.address_latitude,
+        address_longitude=payload.address_longitude,
         delivery_instructions=payload.delivery_instructions,
         payment_type=payload.payment_type,
         payment_label=payload.payment_label,

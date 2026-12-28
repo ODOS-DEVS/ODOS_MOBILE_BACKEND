@@ -30,6 +30,7 @@ from app.schemas.order import (
     OrderCreate,
     OrderDeliveryProblemRequest,
     OrderDeliveryRatingUpdate,
+    OrderLocationUpdate,
     OrderRead,
     OrderRescheduleRequest,
     ReturnRequestCreate,
@@ -77,6 +78,23 @@ def get_order_tracking(
     from app.services.delivery_tracking_service import shopper_tracking
 
     return shopper_tracking(db, current_user, order_id)
+
+
+@router.put("/{order_id}/location", response_model=OrderRead)
+def put_order_location(
+    order_id: UUID,
+    payload: OrderLocationUpdate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The shopper pins where their own order is going, after ordering."""
+    from app.services.delivery_views import attach_shopper_deliveries
+    from app.services.order_location_service import set_order_location
+
+    set_order_location(db, current_user, order_id, payload.latitude, payload.longitude)
+    order = get_order(db, current_user, str(order_id))
+    attach_shopper_deliveries(db, order, current_user)
+    return order
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)

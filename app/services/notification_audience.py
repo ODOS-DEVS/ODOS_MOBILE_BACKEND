@@ -43,7 +43,6 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "vendor_order_acknowledged",
         "vendor_return_requested",
         "customer_payment_received",
-        "customer_chat_message",
         "delivery_problem_reported",
         # Stock
         "vendor_product_approved",
@@ -73,6 +72,11 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "booking_released",
     }
 )
+
+#: These quote what somebody wrote in a private chat. They belong to the person
+#: they were sent to; an admin reads a conversation through support or a report,
+#: where the permission is checked, never through a feed of everyone's alerts.
+PRIVATE_KINDS: frozenset[str] = frozenset({"customer_chat_message", "vendor_chat_message", "support_chat_message"})
 
 
 def audience_for(kind: str) -> str:

@@ -60,6 +60,14 @@ REFUND_SUCCESSFUL = "successful"
 REFUND_FAILED = "failed"
 REFUND_PARTIAL = "partially_refunded"
 
+#: Money ODOS holds and keeps: paid for, and not called off. Every revenue figure
+#: uses this. An order's `status` is never "paid", so filtering on that word
+#: silently leaves out every paid order until it is delivered.
+EARNED_REVENUE = (
+    Order.payment_status.in_((PAYMENT_PAID, REFUND_PARTIAL)),
+    Order.status != ORDER_CANCELLED,
+)
+
 #: Vendor fulfilment stages, mirroring the mobile client's own ladder.
 FULFILMENT_LADDER = ("pending", "confirmed", "processing", "ready", "out_for_delivery")
 

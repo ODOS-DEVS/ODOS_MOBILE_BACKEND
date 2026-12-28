@@ -166,6 +166,11 @@ class Order(Base):
     #: The address's map pin as it was at checkout, if it had one.
     address_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     address_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    @property
+    def has_map_pin(self) -> bool:
+        return self.address_latitude is not None and self.address_longitude is not None
+
     #: The shopper removed this cancelled order from their list.
     hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

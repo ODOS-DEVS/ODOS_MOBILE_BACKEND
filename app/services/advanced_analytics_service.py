@@ -6,6 +6,7 @@ from sqlalchemy import and_, desc, func, select
 from sqlalchemy.orm import Session
 
 from app.models import Order, OrderItem, Product, Store, User, UserBehaviorEvent
+from app.services.order_state_service import EARNED_REVENUE
 
 #: Order states that represent money actually earned.
 #:
@@ -87,14 +88,14 @@ class AdvancedAnalyticsService:
         # Total revenue (all time)
         total_revenue = db.scalar(
             select(func.coalesce(func.sum(Order.total_amount), 0))
-            .where(Order.status.in_(["completed", "delivered"]))
+            .where(*EARNED_REVENUE)
         ) or 0.0
 
         # Revenue today
         revenue_today = db.scalar(
             select(func.coalesce(func.sum(Order.total_amount), 0))
             .where(
-                Order.status.in_(["completed", "delivered"]),
+                *EARNED_REVENUE,
                 Order.created_at >= today_start,
             )
         ) or 0.0
@@ -104,7 +105,7 @@ class AdvancedAnalyticsService:
         revenue_7d = db.scalar(
             select(func.coalesce(func.sum(Order.total_amount), 0))
             .where(
-                Order.status.in_(["completed", "delivered"]),
+                *EARNED_REVENUE,
                 Order.created_at >= seven_days_ago,
             )
         ) or 0.0
@@ -113,7 +114,7 @@ class AdvancedAnalyticsService:
         revenue_30d = db.scalar(
             select(func.coalesce(func.sum(Order.total_amount), 0))
             .where(
-                Order.status.in_(["completed", "delivered"]),
+                *EARNED_REVENUE,
                 Order.created_at >= cutoff_date,
             )
         ) or 0.0
@@ -121,14 +122,14 @@ class AdvancedAnalyticsService:
         # Average order value
         avg_order_value = db.scalar(
             select(func.avg(Order.total_amount))
-            .where(Order.status.in_(["completed", "delivered"]))
+            .where(*EARNED_REVENUE)
         ) or 0.0
 
         # Orders today
         orders_today = db.scalar(
             select(func.count(Order.id))
             .where(
-                Order.status.in_(["completed", "delivered"]),
+                *EARNED_REVENUE,
                 Order.created_at >= today_start,
             )
         ) or 0

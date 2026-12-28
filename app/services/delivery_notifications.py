@@ -233,6 +233,16 @@ def tell_vendor_coming_back(db: Session, delivery) -> None:
     )
 
 
+def tell_rider_pin_added(db: Session, delivery) -> None:
+    order = _order(db, delivery)
+    notify_user(
+        db, _rider(db, delivery), kind="courier_delivery_pinned", title="The customer added their location",
+        body=f"Order #{order.order_number} is now on your map.",
+        icon="location-outline", accent="info", action_label="Open delivery",
+        route_type="courier_delivery", route_target_id=str(delivery.id),
+    )
+
+
 def tell_rider_return_confirmed(db: Session, delivery, *, earned: float | None = None) -> None:
     order = _order(db, delivery)
     pay = f" GH₵{earned:.2f} for the trip is in your ODOS wallet." if earned else ""
