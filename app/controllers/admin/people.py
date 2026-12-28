@@ -65,6 +65,7 @@ from app.schemas.pagination import AdminPageRead
 from app.schemas.user import AuthToken, UserLogin
 from app.services.event_log_service import record_admin_event
 from app.services.finance_math import round_money
+from app.services.notification_audience import PRIVATE_KINDS
 from app.services.realtime_service import realtime_manager
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
@@ -176,7 +177,11 @@ def _serialize_user_detail(db: Session, user: User) -> AdminUserDetailRead:
     )
     cart_items = sorted(user.cart_items, key=lambda item: item.updated_at, reverse=True)
     wishlist_items = sorted(user.wishlist_items, key=lambda item: item.created_at, reverse=True)
-    notifications = sorted(user.notification_events, key=lambda event: event.created_at, reverse=True)
+    notifications = sorted(
+        (event for event in user.notification_events if event.kind not in PRIVATE_KINDS),
+        key=lambda event: event.created_at,
+        reverse=True,
+    )
     review_products, review_store_name_map = _resolve_review_context(db, reviews)
     behavior_event_count = db.scalar(
         select(func.count()).select_from(UserBehaviorEvent).where(UserBehaviorEvent.user_id == user.id)
@@ -249,7 +254,7 @@ def _serialize_user_detail(db: Session, user: User) -> AdminUserDetailRead:
             total_saved_payment_methods=len(user.saved_payment_methods),
             total_cart_items=len(user.cart_items),
             total_wishlist_items=len(user.wishlist_items),
-            total_notifications=len(user.notification_events),
+            total_notifications=len(notifications),
             total_spent=float(sum(order.total_amount for order in user.orders)),
             last_order_at=orders[0].created_at if orders else None,
             last_review_at=reviews[0].updated_at if reviews else None,

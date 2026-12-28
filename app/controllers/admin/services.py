@@ -241,21 +241,39 @@ def set_provider_verification(
     return store
 
 
+def awaiting_provider_decision() -> tuple:
+    """A provider who applied and has had no answer.
+
+    Stores switched on before applications existed are `pending` with no
+    `provider_applied_at`. They answered no questions, so there is nothing to
+    decide, and counting them kept a queue open that nobody could clear. The
+    list and both counts ask here so they always agree.
+    """
+    return (
+        Store.offerings.any("services"),
+        Store.provider_verification == "pending",
+        Store.provider_applied_at.is_not(None),
+    )
+
+
 def list_provider_applications(
     db: Session, *, verification: str = "pending", limit: int = 100
 ) -> list[Store]:
     """Providers waiting on a decision, oldest ask first.
 
     Ordered by when they applied rather than by name, because a queue people
-    are waiting in should be worked in the order they joined it. Stores that
-    were switched on before applications existed have no `provider_applied_at`
-    and sort last -- there is nothing to read on them, so they are not what an
-    administrator should be looking at first.
+    are waiting in should be worked in the order they joined it.
     """
 
     stmt = (
         select(Store)
-        .where(Store.provider_verification == verification)
+        .where(
+            *(
+                awaiting_provider_decision()
+                if verification == "pending"
+                else (Store.provider_verification == verification,)
+            )
+        )
         .order_by(Store.provider_applied_at.asc().nullslast())
         .limit(limit)
     )
@@ -595,9 +613,7 @@ def services_marketplace_overview(db: Session, *, window_days: int = 30) -> dict
         select(func.count(Store.id)).where(Store.offerings.any("services"))
     )
     awaiting_verification = _count(
-        select(func.count(Store.id)).where(
-            Store.offerings.any("services"), Store.provider_verification == "pending"
-        )
+        select(func.count(Store.id)).where(*awaiting_provider_decision())
     )
     pending_listings = _count(
         select(func.count(Service.id)).where(Service.status == "pending_review")

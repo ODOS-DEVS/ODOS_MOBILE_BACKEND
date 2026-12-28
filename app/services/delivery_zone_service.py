@@ -209,6 +209,16 @@ def dropoff_pin_for_order(db: Session, order) -> tuple[float | None, float | Non
     return row[0], row[1]
 
 
+def reprice_before_a_rider_takes_it(db: Session, delivery: Delivery) -> None:
+    """A pin added while the delivery still waits for a rider: nobody has agreed
+    to a price yet, so the pay is worked out again with the real distance."""
+    if delivery.courier_id is not None:
+        return
+    delivery.rider_pay_amount = None
+    delivery.rider_pay_breakdown = None
+    freeze_rider_pay(db, delivery)
+
+
 def freeze_rider_pay(db: Session, delivery: Delivery) -> None:
     """Resolve zone, distance and pay for a new delivery and store them.
 

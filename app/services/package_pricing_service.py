@@ -433,4 +433,6 @@ def annotate_store_delivery(
     for store in rows:
         pricing = vendor_delivery_pricing(store, config)
         store.delivery_badge = store_delivery_badge(store, config)
-        store.delivery_fee_from = round(pricing.economy_fee, 2)
+        # A shop that always delivers free charges nothing, whatever fee is stored
+        # behind it. Sending that fee put "Delivery from GH₵1" under "Free delivery".
+        store.delivery_fee_from = 0.0 if pricing.free_threshold <= 0 else round(pricing.economy_fee, 2)

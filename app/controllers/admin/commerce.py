@@ -59,7 +59,7 @@ from app.schemas.payment import (
 )
 from app.services.delivery_lifecycle_service import admin_override_deliver, dispatch_order
 from app.services.delivery_service import delivery_method_label, get_delivery_config
-from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND, PRIVATE_KINDS
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import (
@@ -758,7 +758,11 @@ def list_admin_notifications(
     offset: int = 0,
 ) -> AdminPageRead[AdminNotificationRead]:
     require_admin(current_user)
-    statement = select(NotificationEvent).order_by(NotificationEvent.created_at.desc())
+    statement = (
+        select(NotificationEvent)
+        .where(NotificationEvent.kind.notin_(PRIVATE_KINDS))
+        .order_by(NotificationEvent.created_at.desc())
+    )
     notifications, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     read_keys = set(
         db.scalars(

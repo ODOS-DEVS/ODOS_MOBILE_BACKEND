@@ -36,6 +36,8 @@ from app.schemas.admin import (
 from app.schemas.user import AuthToken, UserCreate
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
 from app.services.media_service import remove_media_file, save_image_upload
+from app.services.notification_audience import PRIVATE_KINDS
+from app.services.order_state_service import EARNED_REVENUE
 from app.services.support_desk import count_waiting
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
@@ -305,14 +307,19 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         )
         or 0,
         total_revenue=round(
-            float(db.scalar(select(func.coalesce(func.sum(Order.total_amount), 0.0))) or 0.0),
+            float(
+                db.scalar(
+                    select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(*EARNED_REVENUE)
+                )
+                or 0.0
+            ),
             2,
         ),
         revenue_today=round(
             float(
                 db.scalar(
                     select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(
-                        Order.created_at >= today_start
+                        Order.created_at >= today_start, *EARNED_REVENUE
                     )
                 )
                 or 0.0
@@ -359,9 +366,7 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         )
         or 0,
         pending_service_providers=db.scalar(
-            select(func.count(Store.id)).where(
-                Store.offerings.any("services"), Store.provider_verification == "pending"
-            )
+            select(func.count(Store.id)).where(*awaiting_provider_decision())
         )
         or 0,
     )
@@ -377,6 +382,7 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
     recent_notifications = list(
         db.scalars(
             select(NotificationEvent)
+            .where(NotificationEvent.kind.notin_(PRIVATE_KINDS))
             .order_by(NotificationEvent.created_at.desc())
             .limit(5)
         ).all()
@@ -689,6 +695,7 @@ from app.controllers.admin.promotions import (  # noqa: E402,F401  (re-exported)
     update_admin_flash_sale_event,
     update_admin_promo_banner,
 )
+from app.controllers.admin.services import awaiting_provider_decision  # noqa: E402
 from app.controllers.admin.vouchers import (  # noqa: E402,F401  (re-exported)
     _apply_voucher_upsert,
     _get_admin_voucher,
