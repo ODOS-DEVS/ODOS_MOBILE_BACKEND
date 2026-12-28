@@ -29,6 +29,9 @@ class AdminDashboardStatsRead(BaseModel):
     open_return_requests: int = 0
     support_waiting_on_admin: int = 0
     pending_withdrawals: int = 0
+    pending_flash_sale_nominations: int = 0
+    pending_service_listings: int = 0
+    pending_service_providers: int = 0
 
 
 class AdminUserRead(BaseModel):

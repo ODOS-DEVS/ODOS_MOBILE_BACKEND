@@ -45,6 +45,7 @@ from app.controllers.service_controller import (
     get_owned_service,
     get_public_service_detail,
     get_service_slots,
+    list_availability_exceptions,
     list_availability_rules,
     list_categories,
     list_my_bookings,
@@ -62,6 +63,7 @@ from app.controllers.service_controller import (
     quotation_for_reader,
     quote_service,
     raise_booking_dispute,
+    remove_availability_exception,
     remove_team_member,
     replace_availability_rules,
     respond_to_booking_dispute,
@@ -76,10 +78,11 @@ from app.controllers.service_controller import (
     update_team_member,
     withdraw_booking_dispute,
 )
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, get_optional_current_user
 from app.core.database import get_db
 from app.models import User
 from app.schemas.service import (
+    AvailabilityExceptionRead,
     AvailabilityExceptionWrite,
     AvailabilityRuleRead,
     AvailabilityRuleWrite,
@@ -217,6 +220,7 @@ def get_service_reviews(
     service_id: str,
     limit: int = Query(default=10, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     """What customers said about this listing.
@@ -225,7 +229,9 @@ def get_service_reviews(
     behind it -- writing a review had an endpoint, reading them did not.
     Published rows only; anything held for moderation stays unpublished.
     """
-    return list_service_reviews(db, service_id, limit=limit, offset=offset)
+    return list_service_reviews(
+        db, service_id, limit=limit, offset=offset, viewer=current_user
+    )
 
 
 @router.get("/stores/{store_id}/team", response_model=list[PublicTeamMemberRead])
@@ -779,6 +785,28 @@ def post_availability_exception(
 ):
     row = add_availability_exception(db, payload, current_user)
     return {"id": str(row.id), "exception_date": row.exception_date}
+
+
+@vendor_router.delete(
+    "/availability/exceptions/{exception_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_availability_exception(
+    exception_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    remove_availability_exception(db, exception_id, current_user)
+
+
+@vendor_router.get(
+    "/{service_id}/availability/exceptions", response_model=list[AvailabilityExceptionRead]
+)
+def get_availability_exceptions(
+    service_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_availability_exceptions(db, service_id, current_user)
 
 
 @vendor_router.get("/bookings/all", response_model=list[BookingRead])

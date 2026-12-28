@@ -62,6 +62,14 @@ def delivery_offer_expiry() -> str:
     return _run("delivery_offer_expiry", process_stale_offer_expiry)
 
 
+@celery_app.task(name="app.tasks.delivery_watch")
+def delivery_watch() -> str:
+    """Chase deliveries that stopped moving, and forget where offline riders were."""
+    from app.services.delivery_watch_service import process_delivery_watch
+
+    return _run("delivery_watch", process_delivery_watch)
+
+
 @celery_app.task(name="app.tasks.promo_expiry_reminders")
 def promo_expiry_reminders() -> str:
     """Remind shoppers and vendors before a saved voucher expires."""

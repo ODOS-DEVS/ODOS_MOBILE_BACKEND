@@ -149,6 +149,22 @@ class Settings(BaseSettings):
     vendor_withdrawal_minimum: float = 20.0
     #: Smallest MoMo payout a rider may request from their ODOS wallet.
     courier_withdrawal_minimum: float = 10.0
+    #: Share of a trip's pay an ODOS rider gets when the customer wasn't there to
+    #: take it and the rider brought the package back.
+    failed_trip_pay_percent: float = 50.0
+    # How many of our own proxies stand in front of the app. 0: unknown, so the
+    # first X-Forwarded-For entry is believed, which a caller can invent.
+    trusted_proxy_hops: int = 0
+    # Shared with the website, which signs people in through its own server. With it
+    # the address the site passes on is believed. Empty: never.
+    site_proxy_key: str = ""
+    # The longest trip a rider is paid for by distance. The customer's map pin sets
+    # the distance, so without a ceiling a pin in another region sets the pay.
+    rider_pay_max_km: float = 40.0
+    # A rider who accepted and hasn't reached the shop: warned, then the delivery
+    # goes to someone else.
+    late_pickup_warn_minutes: int = 25
+    late_pickup_release_minutes: int = 45
 
     # Loyalty tier discounts (silver 5%, gold 10%) are ADVERTISED in the app's
     # loyalty screen but have never been applied to an order. Applying them
@@ -165,6 +181,12 @@ class Settings(BaseSettings):
     courier_dispatch_enabled: bool = False
     # How many live deliveries one rider may hold at once (D16, BIZ-037).
     courier_max_active_deliveries: int = 1
+    #: OSRM-compatible server for rider routes; empty turns road routes off and
+    #: every route is a straight line. The default is a shared public server
+    #: limited to one request a second: run our own before volume grows.
+    routing_base_url: str = "https://routing.openstreetmap.de/routed-car"
+    #: The public server asks apps to say who they are.
+    routing_user_agent: str = "delivery-routing/1.0"
     # Per-order ceiling on the tier discount, in GHS. A gold customer placing a
     # GHS 5,000 order would otherwise take GHS 500 off a single basket.
     loyalty_tier_discount_cap: float = 50.0

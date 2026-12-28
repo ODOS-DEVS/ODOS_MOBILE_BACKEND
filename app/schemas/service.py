@@ -465,6 +465,19 @@ class AvailabilityExceptionWrite(BaseModel):
     service_id: str | None = None
 
 
+class AvailabilityExceptionRead(BaseModel):
+    id: uuid.UUID
+    exception_date: date
+    is_available: bool
+    start_time: time | None = None
+    end_time: time | None = None
+    note: str | None = None
+    #: Null when it covers every service the store runs.
+    service_id: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class SlotRead(BaseModel):
     start_at: datetime
     end_at: datetime

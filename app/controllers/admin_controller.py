@@ -14,6 +14,7 @@ from app.controllers.vendor_controller import (
 from app.core.auth import require_admin
 from app.core.security import hash_password
 from app.models import (
+    FlashSaleNomination,
     NotificationEvent,
     NotificationRead,
     Order,
@@ -26,6 +27,7 @@ from app.models import (
     VendorStatus,
 )
 from app.models.chat import ChatThread, ChatThreadType, SupportChatStatus
+from app.models.service import Service
 from app.models.wallet import VendorWithdrawalRequest
 from app.schemas.admin import (
     AdminBootstrapStatusRead,
@@ -347,6 +349,22 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         pending_withdrawals=db.scalar(
             select(func.count(VendorWithdrawalRequest.id)).where(
                 VendorWithdrawalRequest.status.in_(["pending", "approved"])
+            )
+        )
+        or 0,
+        pending_flash_sale_nominations=db.scalar(
+            select(func.count(FlashSaleNomination.id)).where(
+                FlashSaleNomination.status == "pending"
+            )
+        )
+        or 0,
+        pending_service_listings=db.scalar(
+            select(func.count(Service.id)).where(Service.status == "pending_review")
+        )
+        or 0,
+        pending_service_providers=db.scalar(
+            select(func.count(Store.id)).where(
+                Store.offerings.any("services"), Store.provider_verification == "pending"
             )
         )
         or 0,

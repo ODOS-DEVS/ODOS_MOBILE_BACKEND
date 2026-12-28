@@ -562,7 +562,10 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="That file doesn't look like a valid image. Try a different file.",
             )
-        ensure_safe_image_dimensions(content_type, file_bytes)
+        try:
+            ensure_safe_image_dimensions(content_type, file_bytes)
+        except ImageRejected as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     else:
         magic = ALLOWED_DOCUMENT_CONTENT_TYPES[content_type]
         if magic and not file_bytes.startswith(magic):
@@ -631,6 +634,35 @@ def _document_extension(content_type: str) -> str:
         "image/png": ".png",
         "image/webp": ".webp",
     }[content_type]
+
+
+def remove_private_document(storage_key: str | None) -> None:
+    """Destroy a document saved by save_private_document_upload. A failure is
+    logged, never raised: the caller has already let go of the key."""
+    key = (storage_key or "").strip()
+    try:
+        if key.startswith("s3:"):
+            directory, separator, _ = key[len("s3:") :].rpartition("/")
+            if separator:
+                object_storage.delete_prefix(f"{directory}/")
+        elif key.startswith("cloudinary:"):
+            payload = {
+                "public_id": key[len("cloudinary:") :],
+                "timestamp": str(int(time.time())),
+                "type": "authenticated",
+            }
+            requests.post(
+                _cloudinary_destroy_url().replace("/image/destroy", "/raw/destroy"),
+                data={
+                    **payload,
+                    "api_key": settings.cloudinary_api_key,
+                    "signature": _sign_cloudinary_payload(payload),
+                },
+                timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
+            ).raise_for_status()
+    except Exception as exc:
+        # The type only: a key names the person it belonged to.
+        logger.warning("A private document could not be deleted (%s)", type(exc).__name__)
 
 
 async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:

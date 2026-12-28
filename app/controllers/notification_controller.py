@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import NotificationEvent, NotificationRead, Order, User
@@ -93,12 +94,20 @@ def _audience_filter(user: User) -> tuple:
 
     The counts used to be unfiltered, so a shopper's badge and `total_count`
     included vendor rows the list then hid (INT-001).
+
+    A rider's withdrawals share their kinds with a shop's, so anything that
+    opens in the rider app stays, whatever its kind.
     """
     if _is_approved_vendor(user):
         return ()
     return (
-        NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
-        NotificationEvent.kind.not_like("vendor_%"),
+        or_(
+            NotificationEvent.route_type.like("courier!_%", escape="!"),
+            and_(
+                NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
+                NotificationEvent.kind.not_like("vendor_%"),
+            ),
+        ),
     )
 
 
@@ -344,15 +353,28 @@ def mark_notification_keys_read(
     return list_notification_read_keys(db, user)
 
 
-def register_expo_push_token(db: Session, user: User, expo_push_token: str) -> User:
-    user.expo_push_token = expo_push_token.strip()
+def register_expo_push_token(
+    db: Session, user: User, expo_push_token: str, *, session_key: str | None = None
+) -> User:
+    token = expo_push_token.strip()
+    if not token.startswith(("ExponentPushToken[", "ExpoPushToken[")):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="That isn't a push token."
+        )
+    # A phone belongs to whoever signed in on it last. Without this the person
+    # before them, signed out without a connection, kept sending theirs there.
+    db.execute(
+        update(User).where(User.expo_push_token == token, User.id != user.id).values(expo_push_token=None)
+    )
+    user.expo_push_token = token
+    user.push_session_key = session_key
     db.commit()
     db.refresh(user)
     return user
 
 
 def unregister_expo_push_token(db: Session, user: User) -> User:
-    user.expo_push_token = None
+    user.expo_push_token = user.push_session_key = None
     db.commit()
     db.refresh(user)
     return user

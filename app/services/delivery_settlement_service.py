@@ -12,6 +12,9 @@ Money rules (owner decisions, delivery stage 2):
   rider_pay_amount when the delivery is delivered.
 * Vendor fleet: unchanged for the shop (it keeps the fee and pays its own
   rider). No ODOS wallet credit; rider pay is informational.
+* A trip that failed through the customer (nobody there, wrong address): the
+  ODOS rider gets a share of that trip's pay once the shop confirms the
+  package is back. Nothing for one the rider damaged or gave up.
 * No frozen pay (no zone matched): no credit, a `pay_missing` DeliveryEvent,
   counted on the admin overview.
 
@@ -24,12 +27,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import (
     Courier,
     CourierWallet,
@@ -48,6 +52,10 @@ logger = logging.getLogger(__name__)
 S = DeliveryStatus
 
 KIND_DELIVERY_SETTLEMENT = "delivery_settlement"
+KIND_FAILED_TRIP = "failed_trip"
+
+#: Delivery.failed_trip_review
+REVIEW_PENDING, REVIEW_PAID, REVIEW_REFUSED = "pending", "paid", "refused"
 FLEET_ODOS = "odos"
 
 
@@ -72,7 +80,52 @@ def carried_delivery_for_package(
 ) -> Delivery | None:
     """The delivery whose rider actually collected this bag, if any: the
     latest one for the order and the bag's store with a pickup on record that
-    wasn't cancelled."""
+    wasn't cancelled. One the rider brought back doesn't count: whoever sends
+    the bag out again earns that trip."""
+    stmt = (
+        select(Delivery)
+        .where(
+            Delivery.order_id == order.id,
+            Delivery.picked_up_at.is_not(None),
+            Delivery.status.not_in((S.CANCELLED.value, S.RETURNED.value)),
+        )
+        .order_by(Delivery.picked_up_at.desc())
+    )
+    if package.store_id:
+        stmt = stmt.where(Delivery.vendor_id == package.store_id)
+    return db.scalars(stmt.limit(1)).first()
+
+
+#: The customer wasn't there to take it: not the rider's doing, nor the shop's.
+CUSTOMER_SIDE_REASONS = frozenset({"customer_unavailable", "address_not_found", "customer_refused"})
+
+#: The rider still has the package, with no handover to come unless they try again.
+_NOT_ARRIVING = frozenset(
+    {S.DELIVERY_FAILED.value, S.RETURN_REQUIRED.value, S.RETURNING_TO_VENDOR.value}
+)
+
+
+def is_coming_back(db: Session, order: Order, package: OrderPackage) -> bool:
+    """The rider failed to deliver this bag and is taking it back, so nobody can
+    have received it."""
+    delivery = carried_delivery_for_package(db, order, package)
+    return delivery is not None and delivery.status in _NOT_ARRIVING
+
+
+def handover_is_failing(db: Session, order: Order, package: OrderPackage) -> bool:
+    """is_coming_back, or the rider is at the door with nobody to take it. The
+    shopper's silence means nothing then, though they can still confirm it."""
+    delivery = carried_delivery_for_package(db, order, package)
+    return delivery is not None and (
+        delivery.status in _NOT_ARRIVING or delivery.status == S.CUSTOMER_UNAVAILABLE.value
+    )
+
+
+def returned_delivery(db: Session, order: Order, package: OrderPackage) -> Delivery | None:
+    """The delivery that brought this bag back, while the bag is on the shop's
+    shelf. None once it is out again."""
+    if package.delivery_status != "rescheduled":
+        return None
     stmt = (
         select(Delivery)
         .where(
@@ -84,7 +137,29 @@ def carried_delivery_for_package(
     )
     if package.store_id:
         stmt = stmt.where(Delivery.vendor_id == package.store_id)
-    return db.scalars(stmt.limit(1)).first()
+    delivery = db.scalars(stmt.limit(1)).first()
+    if delivery is None or delivery.status != S.RETURNED.value:
+        return None
+    # Sent out again since, by the shop itself.
+    if package.dispatched_at and package.dispatched_at > delivery.picked_up_at + timedelta(minutes=1):
+        return None
+    return delivery
+
+
+def returned_deliveries(db: Session, order: Order) -> list[Delivery]:
+    """One per live bag when every one of them is back at its shop, else none."""
+    live = [p for p in (getattr(order, "packages", None) or []) if (p.vendor_status or "") != "cancelled"]
+    back = [returned_delivery(db, order, p) for p in live]
+    return back if all(back) else []
+
+
+def odos_still_has_it(db: Session, order: Order, package: OrderPackage) -> bool:
+    """An ODOS rider collected this bag and nothing says it was handed over: no
+    code, no word from the shopper. Two days of silence is what a stolen package
+    sounds like too, so it pays nobody. ODOS is told instead
+    (delivery_watch_service), and the shopper or support can still complete it."""
+    delivery = carried_delivery_for_package(db, order, package)
+    return delivery is not None and delivery.fleet == FLEET_ODOS and delivery.status != S.DELIVERED.value
 
 
 def odos_carried(db: Session, order: Order, package: OrderPackage) -> bool:
@@ -122,12 +197,122 @@ def _has_event(db: Session, delivery: Delivery, event: str) -> bool:
     )
 
 
-def settlement_for_delivery(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
+def _credit_of(db: Session, delivery: Delivery, kind: str) -> CourierWalletTransaction | None:
     return db.scalar(
         select(CourierWalletTransaction).where(
             CourierWalletTransaction.delivery_id == delivery.id,
-            CourierWalletTransaction.kind == KIND_DELIVERY_SETTLEMENT,
+            CourierWalletTransaction.kind == kind,
         )
+    )
+
+
+def settlement_for_delivery(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
+    return _credit_of(db, delivery, KIND_DELIVERY_SETTLEMENT)
+
+
+def _credit(
+    db: Session, delivery: Delivery, courier: Courier, amount: float, *, kind: str, title: str, event: str
+) -> CourierWalletTransaction | None:
+    """Put money in the rider's wallet, once per delivery and kind."""
+    # Lock, then look (D22): a credit committed by a request we waited on is
+    # visible after the lock. The unique index backs it up.
+    wallet = lock_courier_wallet(db, courier.id)
+    if _credit_of(db, delivery, kind) is not None:
+        return None
+
+    wallet.available_balance = round_money(float(wallet.available_balance or 0) + amount)
+    wallet.lifetime_earnings = round_money(float(wallet.lifetime_earnings or 0) + amount)
+    order = delivery.order or db.get(Order, delivery.order_id)
+    credit = CourierWalletTransaction(
+        wallet_id=wallet.id,
+        courier_id=courier.id,
+        order_id=delivery.order_id,
+        delivery_id=delivery.id,
+        kind=kind,
+        title=f"{title} · order #{order.order_number}" if order else title,
+        amount=amount,
+        balance_after=wallet.available_balance,
+    )
+    db.add(credit)
+    db.add(
+        DeliveryEvent(
+            delivery_id=delivery.id,
+            event=event,
+            from_status=delivery.status,
+            to_status=delivery.status,
+            actor_type="system",
+            context={"amount": f"{amount:.2f}", "courier_id": str(courier.id)},
+        )
+    )
+    db.flush()
+    return credit
+
+
+def failed_trip_pay(db: Session, delivery: Delivery) -> float | None:
+    """What the rider gets for bringing this package back, or None. They must
+    have been at the customer's: a trip that never got there isn't one."""
+    if delivery.fleet != FLEET_ODOS or delivery.rider_pay_amount is None or delivery.courier_id is None:
+        return None
+    if delivery.arrived_at_customer_at is None or delivery.failure_reason not in CUSTOMER_SIDE_REASONS:
+        return None
+    courier = db.get(Courier, delivery.courier_id)
+    if courier is None or courier.vendor_id is not None:
+        return None
+    amount = round_money(float(delivery.rider_pay_amount) * settings.failed_trip_pay_percent / 100)
+    return amount if amount > 0 else None
+
+
+#: How near the customer's pin counts as being there, on top of what the phone
+#: says it might be off by.
+ARRIVED_WITHIN_M = 400
+ARRIVAL_POSITION_AGE = timedelta(minutes=5)
+
+
+def note_arrival(delivery: Delivery, courier: Courier) -> None:
+    """How far from the customer's pin the phone was when the rider tapped
+    "I've arrived". The tap alone proves nothing."""
+    from app.services.delivery_zone_service import haversine_km
+
+    here = (courier.current_latitude, courier.current_longitude)
+    there = (delivery.dropoff_latitude, delivery.dropoff_longitude)
+    taken = courier.location_updated_at
+    if None in (*here, *there, taken) or datetime.now(UTC) - taken > ARRIVAL_POSITION_AGE:
+        return
+    away = haversine_km(*here, *there) * 1000 - min(courier.location_accuracy or 0, 200)
+    delivery.arrival_distance_m = max(0, round(away))
+
+
+def failed_trip_needs_review(db: Session, delivery: Delivery) -> bool:
+    """Whether a person should look before this trip is paid: the phone wasn't
+    seen at the address, or the same order has paid for a failed trip before.
+    Otherwise a rider alone, or with a shopper, could earn by never delivering."""
+    if delivery.arrival_distance_m is None or delivery.arrival_distance_m > ARRIVED_WITHIN_M:
+        return True
+    return bool(
+        db.scalar(
+            select(CourierWalletTransaction.id)
+            .where(
+                CourierWalletTransaction.order_id == delivery.order_id,
+                CourierWalletTransaction.kind == KIND_FAILED_TRIP,
+                CourierWalletTransaction.delivery_id != delivery.id,
+            )
+            .limit(1)
+        )
+    )
+
+
+def credit_courier_for_failed_trip(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
+    """Pay for a trip the customer's side ended, once the shop has the package."""
+    amount = failed_trip_pay(db, delivery) if delivery.status == S.RETURNED.value else None
+    if amount is None:
+        return None
+    if delivery.failed_trip_review is None and failed_trip_needs_review(db, delivery):
+        delivery.failed_trip_review = REVIEW_PENDING
+    if delivery.failed_trip_review not in (None, REVIEW_PAID):
+        return None
+    return _credit(
+        db, delivery, db.get(Courier, delivery.courier_id), amount,
+        kind=KIND_FAILED_TRIP, title="Returned package", event="rider_credited_failed_trip",
     )
 
 
@@ -160,37 +345,12 @@ def credit_courier_for_delivery(db: Session, delivery: Delivery) -> CourierWalle
     if amount <= 0:
         return None
 
-    # Lock, then look (D22): a credit committed by a request we waited on is
-    # visible after the lock. The unique index backs it up.
-    wallet = lock_courier_wallet(db, courier.id)
-    if settlement_for_delivery(db, delivery) is not None:
+    credit = _credit(
+        db, delivery, courier, amount, kind=KIND_DELIVERY_SETTLEMENT, title="Delivery", event="rider_credited"
+    )
+    if credit is None:
         return None
-
-    wallet.available_balance = round_money(float(wallet.available_balance or 0) + amount)
-    wallet.lifetime_earnings = round_money(float(wallet.lifetime_earnings or 0) + amount)
     order = delivery.order or db.get(Order, delivery.order_id)
-    credit = CourierWalletTransaction(
-        wallet_id=wallet.id,
-        courier_id=courier.id,
-        order_id=delivery.order_id,
-        delivery_id=delivery.id,
-        kind=KIND_DELIVERY_SETTLEMENT,
-        title=f"Delivery · order #{order.order_number}" if order else "Delivery",
-        amount=amount,
-        balance_after=wallet.available_balance,
-    )
-    db.add(credit)
-    db.add(
-        DeliveryEvent(
-            delivery_id=delivery.id,
-            event="rider_credited",
-            from_status=delivery.status,
-            to_status=delivery.status,
-            actor_type="system",
-            context={"amount": f"{amount:.2f}", "courier_id": str(courier.id)},
-        )
-    )
-    db.flush()
 
     try:
         from app.services.delivery_notifications import notify_user
@@ -268,6 +428,9 @@ def on_package_completed(
             mark_delivered(db, delivery)
         with db.begin_nested():
             credit_courier_for_delivery(db, delivery)
+        from app.services.delivery_notifications import tell_vendor_delivered
+
+        tell_vendor_delivered(db, delivery)
     except Exception:
         logger.exception("Could not finish the delivery for package %s", package.id)
 

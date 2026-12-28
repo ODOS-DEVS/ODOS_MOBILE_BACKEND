@@ -30,7 +30,7 @@ def test_checkout_checks_the_shop_and_not_only_the_product():
 def test_it_reuses_the_catalogues_definition_rather_than_restating_it():
     """Two definitions of 'this shop can sell' is one more than can stay true."""
     source = inspect.getsource(_validate_checkout_items)
-    assert '"active"' not in source.split("sellable_store_ids")[-1][:400], (
+    assert '"active"' not in source.split("sellable = {")[-1][:400], (
         "status is compared against the shared tuple, not a literal"
     )
 

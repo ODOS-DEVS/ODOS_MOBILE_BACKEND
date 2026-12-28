@@ -67,6 +67,7 @@ from app.services.delivery_service import (
     get_delivery_config,
     tracking_eta_for_vendor_status,
 )
+from app.services.delivery_settlement_service import returned_delivery
 from app.services.email_service import (
     send_admin_vendor_application_email,
     send_vendor_application_approved_email,
@@ -85,6 +86,7 @@ from app.services.media_service import (
 from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
+    order_awaits_cancellation_answer,
     order_is_fulfilment_eligible,
     order_was_paid_then_cancelled,
 )
@@ -575,7 +577,7 @@ def vendor_delivery_summaries(
     """
     from app.models import ACTIVE_STATUSES, Courier, Delivery
     from app.schemas.vendor import VendorOrderDeliveryRead
-    from app.services.delivery_steps import public_step_label
+    from app.services.delivery_steps import shop_step_label
     from app.services.delivery_views import vendor_code_fields
 
     if not order_ids:
@@ -620,7 +622,7 @@ def vendor_delivery_summaries(
             accepted_at=delivery.accepted_at,
             picked_up_at=delivery.picked_up_at,
             delivered_at=delivery.delivered_at,
-            step_label=public_step_label(delivery.status),
+            step_label=shop_step_label(delivery.status),
             **vendor_code_fields(db, delivery),
         )
     return result
@@ -684,6 +686,7 @@ def _serialize_vendor_order(
         package_number=package.package_number if package else 1,
         package_count=len([p for p in order.packages if p.vendor_status != "cancelled"]) or 1,
         delivery_fee=round(float(package.delivery_fee), 2) if package else 0.0,
+        shop_delivery_share=round(float(package.shop_delivery_share or 0), 2) if package else 0.0,
         placed_at=order.placed_at,
         paid_at=order.paid_at,
         created_at=order.created_at,
@@ -732,7 +735,8 @@ def list_vendor_orders_payloads(
     Unpaid and closed orders are excluded by default. They are still real
     records — the shopper sees them, the admin desk sees them, reconciliation
     needs them — but a vendor queue is a to-do list, and an order nobody has
-    paid for is not a job. `include_unfulfillable` is for the places that are
+    paid for is not a job. One the shopper has asked to cancel stays in: the
+    shop has to answer it. `include_unfulfillable` is for the places that are
     explicitly auditing rather than dispatching.
     """
     order_ids = list(
@@ -766,6 +770,7 @@ def list_vendor_orders_payloads(
         if (
             not include_unfulfillable
             and not order_is_fulfilment_eligible(order)
+            and not order_awaits_cancellation_answer(order)
             and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
         ):
             continue
@@ -1770,7 +1775,6 @@ def patch_vendor_product_stock(
         note="Stock adjusted from Seller Center",
         actor=user,
     )
-    # Restock alone does not republish — vendor must explicitly set status active.
     db.commit()
     db.refresh(product)
     reserved = compute_reserved_stock_map(db, [product.id]).get(product.id, 0)
@@ -2293,6 +2297,13 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
             detail="That order was not found for this vendor.",
         )
 
+    ensure_packages(db, order)
+    package = package_for_vendor(db, order, user.id)
+    if package is not None and package.delivery_status in ("out_for_delivery", "delivered"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order has already left your shop, so there is nothing for a rider to collect.",
+        )
     delivery = request_courier_for_order(db, order, actor=user)
     db.commit()
     db.refresh(delivery)
@@ -2301,6 +2312,25 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
         "status": delivery.status,
         "order_number": order.order_number,
     }
+
+
+def fetch_vendor_order_tracking(db: Session, user: User, order_id: uuid.UUID) -> dict | None:
+    from app.services.delivery_tracking_service import vendor_tracking
+
+    require_vendor_access(user)
+    _require_owned_vendor_order(db, user, str(order_id))
+    return vendor_tracking(db, user, order_id)
+
+
+def confirm_vendor_order_return(db: Session, user: User, order_id: uuid.UUID) -> VendorOrderRead:
+    """The shop has the package the rider brought back."""
+    from app.services.delivery_return_service import confirm_return, vendor_return_delivery
+
+    require_vendor_access(user)
+    delivery = vendor_return_delivery(db, user, order_id)
+    confirm_return(db, delivery.id, actor=user, actor_type="vendor")
+    db.commit()
+    return get_vendor_order(db, user, str(order_id))
 
 
 def _package_status_note(order: Order, package, phrase: str) -> str:
@@ -2425,9 +2455,22 @@ def update_vendor_order_status(
         )
 
     current_status = package.vendor_status
+    if next_status == current_status == "cancelled":
+        # A second tap. The refund and the stock went back the first time.
+        already = _serialize_vendor_order(db, user, order)
+        if already is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="That order was not found for this vendor.",
+            )
+        return already
     if next_status != current_status:
         if next_status == "cancelled":
-            if current_status not in VENDOR_STATUS_CANCELLABLE_FROM:
+            # A package the rider brought back is on the shelf again.
+            if (
+                current_status not in VENDOR_STATUS_CANCELLABLE_FROM
+                and returned_delivery(db, order, package) is None
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(
@@ -2486,16 +2529,19 @@ def update_vendor_order_status(
             event_metadata={"package_id": str(package.id)},
         )
     elif next_status == "out_for_delivery":
-        # Not while an ODOS rider holds this order: two people would be
+        # Not while an ODOS rider holds this shop's package: two people would be
         # carrying one parcel, and the rider stays blocked (BIZ-036, D16).
-        from app.services.delivery_dispatch_service import active_delivery_for_order
+        # One nobody has taken yet is withdrawn.
+        from app.services.delivery_dispatch_service import (
+            active_delivery_for_order,
+            refuse_while_cancellation_is_open,
+            withdraw_unclaimed_delivery,
+        )
 
-        odos_run = active_delivery_for_order(db, order.id)
-        if odos_run is not None and odos_run.courier_id is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
-            )
+        refuse_while_cancellation_is_open(order)
+        odos_run = active_delivery_for_order(db, order.id, store_id=package.store_id)
+        if odos_run is not None:
+            withdraw_unclaimed_delivery(db, odos_run)
         # Delivery sub-state (delivery_status, dispatched_at, auto-release
         # scheduling, SMS, the DISPATCHED/REDISPATCHED audit event) is fully
         # owned by delivery_lifecycle_service — this only owns the vendor's

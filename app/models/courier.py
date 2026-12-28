@@ -28,7 +28,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -209,6 +209,12 @@ class Courier(Base):
     location_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: As the phone reported them with the current position: degrees from
+    #: north, metres a second, metres.
+    current_heading: Mapped[float | None] = mapped_column(Float, nullable=True)
+    current_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    location_accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Average delivery rating; app/services/courier_rating_service.py.
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     total_deliveries: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
@@ -302,6 +308,14 @@ class DeliveryOffer(Base):
     )
     claimed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    #: Couriers this has been put to so far, as text ids; null means everyone
+    #: `vendor_id` allows. See app/services/rider_matching.py.
+    invited_courier_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: 'auto', or 'shop' when the shop asked for one particular rider.
+    requested_by: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="auto", server_default="auto"
     )
     assigned_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),

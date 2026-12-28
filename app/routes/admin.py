@@ -1,5 +1,5 @@
 from datetime import UTC, date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -1794,10 +1794,15 @@ def post_bulk_vouchers(
 def get_flash_sale_nominations(
     current_user: RequirePromotionsAdmin,
     list_params: AdminListParams,
+    status_filter: Annotated[
+        Literal["pending", "approved", "rejected"] | None, Query(alias="status")
+    ] = None,
     db: Session = Depends(get_db),
 ):
     limit, offset = list_params
-    return list_admin_flash_sale_nominations(db, current_user, limit=limit, offset=offset)
+    return list_admin_flash_sale_nominations(
+        db, current_user, limit=limit, offset=offset, status_filter=status_filter
+    )
 
 
 @router.post(

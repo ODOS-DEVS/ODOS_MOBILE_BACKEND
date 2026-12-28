@@ -104,6 +104,10 @@ class VoucherWalletRead(BaseModel):
     source: str | None = None
 
 
+class VoucherCodeRequest(BaseModel):
+    code: str = Field(min_length=2, max_length=40)
+
+
 class StoreVoucherRead(BaseModel):
     id: uuid.UUID
     code: str

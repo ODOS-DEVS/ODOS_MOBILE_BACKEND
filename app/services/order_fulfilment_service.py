@@ -43,6 +43,19 @@ def order_was_paid_then_cancelled(order: Order) -> bool:
     return getattr(order, "paid_at", None) is not None or order_payment_is_settled(order)
 
 
+def order_awaits_cancellation_answer(order: Order) -> bool:
+    """A paid order the shopper has asked to cancel, with the shop still to answer.
+
+    Not work to be packed, but very much on the shop's list: left out of it, the
+    request can't be seen, let alone answered.
+    """
+    return (
+        (order.cancellation_status or "").strip().lower() == "requested"
+        and not order_is_closed(order)
+        and order_payment_is_settled(order)
+    )
+
+
 def order_is_closed(order: Order) -> bool:
     return (order.status or "").strip().lower() in CLOSED_ORDER_STATUSES
 

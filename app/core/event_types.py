@@ -29,6 +29,7 @@ ADMIN_REFUND_MUTATION = "admin.refund_mutation"
 ADMIN_VENDOR_MUTATION = "admin.vendor_mutation"
 ADMIN_FINANCE_MUTATION = "admin.finance_mutation"
 ADMIN_SETTINGS_MUTATION = "admin.settings_mutation"
+ADMIN_REPORT_RESOLVED = "admin.report_resolved"
 
 # Administration of administrators. Separated from ADMIN_ROLE_CHANGED (which
 # covers a user's platform role) because who may administer what is the thing

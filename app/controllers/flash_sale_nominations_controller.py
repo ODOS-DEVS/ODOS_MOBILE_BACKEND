@@ -240,11 +240,14 @@ def list_admin_flash_sale_nominations(
     *,
     limit: int = 30,
     offset: int = 0,
+    status_filter: str | None = None,
 ) -> AdminPageRead[AdminFlashSaleNominationRead]:
     from app.controllers.admin_controller import require_admin
 
     require_admin(current_user)
     statement = select(FlashSaleNomination).order_by(FlashSaleNomination.created_at.desc())
+    if status_filter:
+        statement = statement.where(FlashSaleNomination.status == status_filter)
     nominations, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     return AdminPageRead(
         items=[_serialize_admin_nomination(db, item) for item in nominations],

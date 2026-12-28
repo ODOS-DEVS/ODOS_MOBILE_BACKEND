@@ -35,6 +35,7 @@ from app.schemas.order import (
     ReturnRequestCreate,
     ReturnRequestRead,
 )
+from app.schemas.tracking import OrderTrackingRead
 from app.schemas.user import MessageResponse
 from app.services.media_service import save_image_uploads
 
@@ -64,6 +65,18 @@ def get_order_by_id(
 
     attach_shopper_deliveries(db, order, current_user)
     return order
+
+
+@router.get("/{order_id}/tracking", response_model=OrderTrackingRead)
+def get_order_tracking(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Where each package of the shopper's own order is, live while a rider has it."""
+    from app.services.delivery_tracking_service import shopper_tracking
+
+    return shopper_tracking(db, current_user, order_id)
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)

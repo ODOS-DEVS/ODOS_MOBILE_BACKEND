@@ -164,6 +164,23 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         ),
         S.CANCELLED.value,
     ),
+    # The package never came back from the rider: stolen, or lost on the way. An
+    # admin says so, and the shopper is refunded (delivery_loss_service).
+    "report_lost": (
+        frozenset(
+            {
+                S.PICKED_UP.value,
+                S.EN_ROUTE_TO_CUSTOMER.value,
+                S.ARRIVED_AT_CUSTOMER.value,
+                S.DELIVERY_VERIFICATION.value,
+                S.CUSTOMER_UNAVAILABLE.value,
+                S.DELIVERY_FAILED.value,
+                S.RETURN_REQUIRED.value,
+                S.RETURNING_TO_VENDOR.value,
+            }
+        ),
+        S.DISPUTED.value,
+    ),
     "dispute": (
         frozenset({S.DELIVERY_FAILED.value, S.RETURN_REQUIRED.value, S.RETURNED.value}),
         S.DISPUTED.value,
@@ -255,6 +272,13 @@ def apply_transition(
 
     previous = delivery.status
     delivery.status = next_status
+
+    if intent in {"release", "unassign"}:
+        # The next rider starts their own clock. Left in place, these made the
+        # next rider late on arrival, and a position they had before accepting
+        # look like one from this delivery.
+        delivery.accepted_at = None
+        delivery.arrived_at_pickup_at = None
 
     stamp = _STAMPS.get(next_status)
     if stamp and getattr(delivery, stamp, None) is None:

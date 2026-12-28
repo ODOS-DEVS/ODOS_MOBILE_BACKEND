@@ -362,7 +362,7 @@ def calculate_best_discount(
     include_auto_apply: bool = True,
 ) -> PromotionCalculationResult:
     """Evaluate manual code + auto-apply promos with priority/stacking rules."""
-    from app.services.pricing_service import resolve_cart_line_prices
+    from app.services.pricing_service import line_key, resolve_cart_line_prices
 
     if not items:
         raise HTTPException(
@@ -370,12 +370,15 @@ def calculate_best_discount(
             detail="Add at least one item before applying promotions.",
         )
 
-    pricing = resolve_cart_line_prices(db, items)
+    try:
+        pricing = resolve_cart_line_prices(db, items, user_id=user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     base_subtotal = round_money(
         sum(
-            pricing[item.product_id].sale_price * item.quantity
+            pricing[line_key(item)].sale_price * item.quantity
             for item in items
-            if item.product_id in pricing
+            if line_key(item) in pricing
         )
     )
 

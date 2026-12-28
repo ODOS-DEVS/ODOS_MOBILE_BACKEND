@@ -322,6 +322,40 @@ class VendorRider(BaseModel):
     last_active_at: datetime | None
 
 
+class RiderOption(BaseModel):
+    courier_id: uuid.UUID
+    name: str
+    vehicle_type: str
+    #: To reach the shop. Null when the rider's position isn't known.
+    minutes_away: int | None
+    rating: float | None
+    total_deliveries: int
+    #: online | busy | offline
+    state: str
+
+
+class RiderOptionsRead(BaseModel):
+    #: The order is packed and no rider has it.
+    can_choose: bool
+    own: list[RiderOption]
+    odos: list[RiderOption]
+
+
+class ChooseRiderRequest(BaseModel):
+    courier_id: uuid.UUID
+
+
+class ChangeRiderRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=160)
+
+
+class RiderChoiceRead(BaseModel):
+    delivery_id: uuid.UUID
+    status: str
+    #: assigned: the shop's own rider has it. asked: ODOS riders are being asked.
+    result: str
+
+
 class VendorRiderInviteRead(BaseModel):
     id: uuid.UUID
     full_name: str
@@ -864,6 +898,8 @@ class VendorOrderRead(BaseModel):
     #: What this vendor is paid for delivering their own package — on top of
     #: the goods, and never commissioned.
     delivery_fee: float = 0.0
+    #: What this shop pays towards the trip if an ODOS rider carries it.
+    shop_delivery_share: float = 0.0
     customer_name: str | None
     customer_phone: str | None = None
     delivery_method: str | None = None

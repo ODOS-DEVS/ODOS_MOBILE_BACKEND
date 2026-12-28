@@ -11,10 +11,10 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Courier, Delivery, DeliveryStatus, Order, User
+from app.models import Courier, Delivery, DeliveryStatus, Order, OrderPackage, Store, User
 from app.services import delivery_codes as codes
 from app.services.delivery_steps import public_step_label
-from app.services.delivery_zone_service import road_distance_km
+from app.services.delivery_tracking_service import eta_minutes_without_calling
 
 S = DeliveryStatus
 
@@ -27,42 +27,54 @@ RIDER_PHONE_TO_SHOPPER = frozenset(
         S.DELIVERY_VERIFICATION.value,
     }
 )
-#: Average urban speed for the ETA, in km per minute (~24 km/h).
-_KM_PER_MINUTE = 0.4
 
 
 def _first_name(full_name: str | None) -> str | None:
     return (full_name or "").strip().split(" ")[0] or None
 
 
-def _eta_minutes(delivery: Delivery, courier: Courier | None) -> int | None:
-    if delivery.status not in (S.PICKED_UP.value, S.EN_ROUTE_TO_CUSTOMER.value):
-        return None
-    if courier is None or courier.current_latitude is None or courier.current_longitude is None:
-        return None
-    km = road_distance_km(
-        courier.current_latitude,
-        courier.current_longitude,
-        delivery.dropoff_latitude,
-        delivery.dropoff_longitude,
+def _newest_first(*where):
+    return select(Delivery).where(*where).order_by(Delivery.created_at.desc(), Delivery.id.desc())
+
+
+def _supersedes(delivery: Delivery, current: Delivery | None) -> bool:
+    """Walking newest first: keep the latest that wasn't cancelled, else the latest."""
+    return current is None or (
+        current.status == S.CANCELLED.value and delivery.status != S.CANCELLED.value
     )
-    if km is None:
-        return None
-    return max(1, round(float(km) / _KM_PER_MINUTE))
 
 
 def _latest_per_store(db: Session, order: Order) -> dict[str | None, Delivery]:
-    """Per store: the latest delivery that wasn't cancelled, else the latest."""
-    rows = db.scalars(
-        select(Delivery)
-        .where(Delivery.order_id == order.id)
-        .order_by(Delivery.created_at.desc(), Delivery.id.desc())
-    ).all()
     chosen: dict[str | None, Delivery] = {}
-    for delivery in rows:
-        current = chosen.get(delivery.vendor_id)
-        if current is None or (current.status == S.CANCELLED.value and delivery.status != S.CANCELLED.value):
+    for delivery in db.scalars(_newest_first(Delivery.order_id == order.id)).all():
+        if _supersedes(delivery, chosen.get(delivery.vendor_id)):
             chosen[delivery.vendor_id] = delivery
+    return chosen
+
+
+def deliveries_by_package(db: Session, order: Order) -> list[tuple[OrderPackage, Delivery]]:
+    """Each package an ODOS delivery exists for, with that delivery."""
+    packages = list(order.packages or [])
+    chosen = _latest_per_store(db, order) if packages else {}
+    pairs = []
+    for package in packages:
+        delivery = chosen.get(package.store_id)
+        if delivery is None and len(packages) == 1 and len(chosen) == 1:
+            delivery = next(iter(chosen.values()))
+        if delivery is not None:
+            pairs.append((package, delivery))
+    return pairs
+
+
+def latest_delivery_for_vendor(db: Session, vendor: User, order_id) -> Delivery | None:
+    """The delivery collecting from this vendor's own shop on this order."""
+    own_shops = select(Store.id).where(Store.vendor_user_id == vendor.id)
+    chosen: Delivery | None = None
+    for delivery in db.scalars(
+        _newest_first(Delivery.order_id == order_id, Delivery.vendor_id.in_(own_shops))
+    ).all():
+        if _supersedes(delivery, chosen):
+            chosen = delivery
     return chosen
 
 
@@ -72,18 +84,7 @@ def attach_shopper_deliveries(db: Session, order: Order, viewer: User) -> None:
     from app.schemas.order import ShopperPackageDeliveryRead
 
     is_owner = order.user_id == viewer.id
-    packages = list(order.packages or [])
-    if not packages:
-        return
-    chosen = _latest_per_store(db, order)
-    if not chosen:
-        return
-    for package in packages:
-        delivery = chosen.get(package.store_id)
-        if delivery is None and len(packages) == 1 and len(chosen) == 1:
-            delivery = next(iter(chosen.values()))
-        if delivery is None:
-            continue
+    for package, delivery in deliveries_by_package(db, order):
         courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
         rider = db.get(User, courier.user_id) if courier else None
         package.delivery = ShopperPackageDeliveryRead(
@@ -95,7 +96,7 @@ def attach_shopper_deliveries(db: Session, order: Order, viewer: User) -> None:
                 rider.phone_number if rider and delivery.status in RIDER_PHONE_TO_SHOPPER else None
             ),
             dropoff_code=codes.dropoff_code_for_holder(db, delivery) if is_owner else None,
-            eta_minutes=_eta_minutes(delivery, courier),
+            eta_minutes=eta_minutes_without_calling(delivery, courier),
         )
 
 

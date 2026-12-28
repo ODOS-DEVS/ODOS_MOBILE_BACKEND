@@ -34,6 +34,7 @@ from app.core.database import Base
 INVITE_PENDING = "pending"
 INVITE_ACCEPTED = "accepted"
 INVITE_REVOKED = "revoked"
+INVITE_DECLINED = "declined"
 
 
 class DeliveryZone(Base):
@@ -87,10 +88,11 @@ class DeliveryZone(Base):
 class VendorRiderInvite(Base):
     """A shop vouching for a rider before they sign up.
 
-    When someone applies in the rider app with a verified phone that matches a
-    pending invite, the application is approved on the spot and the courier
-    lands in this shop's fleet -- the shop has already done the vetting an
-    admin would otherwise do.
+    When someone applies in the rider app with a phone that matches a pending
+    invite, they are asked whether they want to ride for this shop. If they say
+    yes and the phone is verified, the application is approved on the spot --
+    the shop has already done the vetting an admin would otherwise do. If they
+    say no, they apply to ODOS like anyone else.
     """
 
     __tablename__ = "vendor_rider_invites"

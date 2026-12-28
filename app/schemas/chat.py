@@ -102,6 +102,11 @@ class ChatThreadRead(BaseModel):
     last_message_text: str | None = None
     last_message_at: datetime | None = None
     unread_count: int = 0
+    #: False once either side has blocked the other.
+    can_message: bool = True
+    #: The reader's own block, for Unblock. Null when it was the other side:
+    #: they are told only that messages can't be sent.
+    my_block_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
 

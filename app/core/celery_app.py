@@ -119,7 +119,11 @@ celery_app.conf.beat_schedule = {
     },
     "delivery-offer-expiry": {
         "task": "app.tasks.delivery_offer_expiry",
-        "schedule": 60.0,
+        "schedule": 10.0,
+    },
+    "delivery-watch": {
+        "task": "app.tasks.delivery_watch",
+        "schedule": 120.0,
     },
     "promo-expiry-reminders": {
         "task": "app.tasks.promo_expiry_reminders",

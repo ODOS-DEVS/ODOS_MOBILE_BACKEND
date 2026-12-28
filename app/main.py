@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
 from app.core.error_reporting import init_error_reporting
+from app.core.log_redaction import hide_tokens_in_logs
 from app.core.redis_client import close_redis, get_redis
 from app.middleware.event_logging import EventLoggingMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
@@ -51,6 +52,7 @@ from app.routes import (
     recommendations,
     resources,
     reviews,
+    safety,
     saved_stores,
     services,
     shopper_alerts,
@@ -85,6 +87,7 @@ logging.basicConfig(
 )
 
 init_error_reporting("api")
+hide_tokens_in_logs()
 
 app = FastAPI(title="ODOS Mobile Backend")
 
@@ -227,7 +230,9 @@ async def _delivery_sla_monitor_loop() -> None:
 async def _delivery_offer_expiry_loop() -> None:
     """Widen hybrid offers past their fallback and retire offers past SLA.
 
-    Celery beat ran this every 60s, but the in-process scheduler never did, so
+    Offers last a minute, so this looks every few seconds.
+
+    Celery beat ran this, but the in-process scheduler never did, so
     a deployment without Celery left unclaimed offers sitting forever."""
     from app.services.delivery_dispatch_service import process_stale_offer_expiry
 
@@ -236,7 +241,18 @@ async def _delivery_offer_expiry_loop() -> None:
             await asyncio.to_thread(process_stale_offer_expiry)
         except Exception:
             logger.exception("Delivery offer expiry loop failed")
-        await asyncio.sleep(60)
+        await asyncio.sleep(10)
+
+
+async def _delivery_watch_loop() -> None:
+    from app.services.delivery_watch_service import process_delivery_watch
+
+    while True:
+        try:
+            await asyncio.to_thread(process_delivery_watch)
+        except Exception:
+            logger.exception("Delivery watch loop failed")
+        await asyncio.sleep(120)
 
 
 async def _promo_reminder_loop() -> None:
@@ -399,6 +415,7 @@ async def on_startup() -> None:
     asyncio.create_task(_vendor_order_reminder_loop())
     asyncio.create_task(_delivery_sla_monitor_loop())
     asyncio.create_task(_delivery_offer_expiry_loop())
+    asyncio.create_task(_delivery_watch_loop())
     asyncio.create_task(_promo_reminder_loop())
     asyncio.create_task(_negotiation_reminder_loop())
     asyncio.create_task(_order_lifecycle_loop())
@@ -470,6 +487,8 @@ app.include_router(admin_invitations_public.router, prefix="/api")
 app.include_router(customer_wallet.router, prefix="/api")
 app.include_router(realtime.router, prefix="/api")
 app.include_router(reviews.router, prefix="/api")
+app.include_router(safety.router, prefix="/api")
+app.include_router(safety.admin_router, prefix="/api")
 app.include_router(vouchers.router, prefix="/api")
 app.include_router(vendor.router, prefix="/api")
 app.include_router(courier.router, prefix="/api")

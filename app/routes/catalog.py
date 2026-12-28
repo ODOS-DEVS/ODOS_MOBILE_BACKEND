@@ -303,7 +303,7 @@ def get_store_sections(store_id: str, db: Session = Depends(get_db)):
                 description=section.description,
                 cover_image_url=section.cover_image_url,
                 sort_order=section.sort_order,
-                products=[ProductRead.model_validate(p) for p in products],
+                products=serialize_catalog_products(db, products),
             )
         )
     return payload
@@ -354,7 +354,7 @@ def get_store_section_detail(
         cover_image_url=section.cover_image_url,
         sort_order=section.sort_order,
         store=StoreRead.model_validate(store),
-        products=[ProductRead.model_validate(p) for p in products],
+        products=serialize_catalog_products(db, products),
     )
 
 

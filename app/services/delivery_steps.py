@@ -56,6 +56,23 @@ _PUBLIC_LABELS: dict[str, str] = {
 }
 
 
+#: Where the shop needs different words from the shopper.
+_SHOP_LABELS: dict[str, str] = {
+    S.ACCEPTED.value: "Rider is on the way to your shop",
+    S.EN_ROUTE_TO_PICKUP.value: "Rider is on the way to your shop",
+    S.ARRIVED_AT_PICKUP.value: "Rider is at your shop",
+    S.PICKUP_VERIFICATION.value: "Rider is at your shop",
+    S.PICKED_UP.value: "Rider has the package",
+    S.EN_ROUTE_TO_CUSTOMER.value: "Rider is on the way to the customer",
+    S.ARRIVED_AT_CUSTOMER.value: "Rider is with the customer",
+    S.DELIVERY_VERIFICATION.value: "Rider is with the customer",
+    S.CUSTOMER_UNAVAILABLE.value: "Rider couldn't reach the customer",
+    S.RETURN_REQUIRED.value: "Coming back to your shop",
+    S.RETURNING_TO_VENDOR.value: "Coming back to your shop",
+    S.RETURNED.value: "Returned to your shop",
+}
+
+
 def rider_step(status: str) -> dict:
     index, label = _RIDER_STEPS.get(status, (1, status.replace("_", " ").capitalize()))
     return {"index": index, "label": label}
@@ -63,3 +80,7 @@ def rider_step(status: str) -> dict:
 
 def public_step_label(status: str) -> str:
     return _PUBLIC_LABELS.get(status, status.replace("_", " ").capitalize())
+
+
+def shop_step_label(status: str) -> str:
+    return _SHOP_LABELS.get(status) or public_step_label(status)

@@ -136,6 +136,10 @@ class DeliveryEventItem(BaseModel):
 
 class DeliveryOfferItem(BaseModel):
     id: uuid.UUID
+    #: How many riders were asked; null when it was open to all of them.
+    asked: int | None = None
+    #: auto | shop (the shop asked for one rider)
+    requested_by: str = "auto"
     status: str
     vendor_id: str | None
     created_at: datetime
@@ -177,6 +181,11 @@ class DeliverySettlement(BaseModel):
     credited_at: datetime | None
     #: Delivered by an ODOS rider with no frozen pay: not credited.
     pay_missing: bool
+    #: Pay for a failed trip: null | pending | paid | refused.
+    failed_trip_review: str | None = None
+    failed_trip_amount: OptionalPriceOut = None
+    #: How far the phone was from the customer's pin on "I've arrived".
+    arrival_distance_m: int | None = None
 
 
 class DeliveryDetail(DeliveryListItem):
@@ -198,7 +207,8 @@ class DeliveryDetail(DeliveryListItem):
     attempt_count: int
     events: list[DeliveryEventItem]
     offers: list[DeliveryOfferItem]
-    #: assign | unassign | cancel | reset_pickup_code | reset_dropoff_code
+    #: assign | unassign | cancel | reset_pickup_code | reset_dropoff_code |
+    #: confirm_return | report_lost | review_trip_pay
     allowed_actions: list[str]
     proof: DeliveryProof | None = None
     settlement: DeliverySettlement | None = None
@@ -213,6 +223,46 @@ class AssignRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class ConfirmReturnRequest(BaseModel):
+    """Who at the shop said they have it. Confirming can pay the rider and lets
+    the shopper be refunded, so it is never done on the rider's word."""
+
+    note: str = Field(min_length=3, max_length=255)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class TripPayDecision(BaseModel):
+    pay: bool
+    note: str | None = Field(default=None, max_length=255)
+
+
+class RiderCandidate(BaseModel):
+    courier_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+    fleet: str
+    vehicle_type: str
+    #: Road distance and time to the shop. Null when their position isn't known.
+    distance_km: float | None
+    minutes_away: int | None
+    #: Their vehicle suits a trip this long.
+    suited: bool
+    #: Turned this delivery down, or handed it back.
+    declined: bool
+    rating: float | None
+    total_deliveries: int
+    recommended: bool = False
+
+
+class RiderCandidates(BaseModel):
+    #: Free, online riders, best first.
+    items: list[RiderCandidate]
+
+
 class ReasonRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=255)
 
@@ -220,6 +270,12 @@ class ReasonRequest(BaseModel):
     @classmethod
     def _strip(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+
+class ReportLostRequest(ReasonRequest):
+    suspend_rider: bool = True
+    #: Repay the shop for the sale. Only means something for an ODOS rider.
+    pay_shop: bool = True
 
 
 # --------------------------------------------------------------------------
@@ -285,6 +341,16 @@ class ApplicationListItem(BaseModel):
     vendor: Ref | None
 
 
+class ApplicationMatch(BaseModel):
+    """Another rider account with one of the same details."""
+
+    application_id: uuid.UUID
+    full_name: str
+    status: str
+    #: Which details: phone | ghana_card | licence | plate
+    same: list[str]
+
+
 class ApplicationDetail(ApplicationListItem):
     plate_number: str | None
     ghana_card_number: str | None
@@ -305,6 +371,9 @@ class ApplicationDetail(ApplicationListItem):
     #: selfie). Stream one from /applications/{id}/documents/{kind}
     #: (delivery.manage_personnel). Empty unless documents_visible.
     documents: list[str] = []
+    #: Other accounts with the same phone, card, licence or plate: someone rejected
+    #: or suspended may be trying again.
+    matches: list[ApplicationMatch] = []
 
 
 # --------------------------------------------------------------------------
@@ -430,6 +499,8 @@ class RiderPayoutItem(BaseModel):
     amount: PriceOut
     currency: str
     rider: RiderRef
+    #: Set when the rider is suspended: look into it before sending money.
+    rider_suspended_reason: str | None = None
     #: mtn | telecel | airteltigo
     network: str | None
     account_name: str

@@ -50,6 +50,7 @@ from app.services.media_service import (
     save_chat_attachment_upload,
     save_image_uploads,
 )
+from app.services.safety_service import blocked_by
 from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
@@ -419,6 +420,9 @@ def create_customer_booking(
     )
     if existing is not None:
         return existing
+
+    if db.scalar(select(Store.is_on_vacation).where(Store.id == service.store_id)):
+        raise _bad_request("This provider is on vacation and isn't taking bookings right now.")
 
     request = BookingRequest(
         service_id=service.id,
@@ -1439,9 +1443,56 @@ def add_availability_exception(
     return row
 
 
+def list_availability_exceptions(
+    db: Session, service_id: str, current_user: User
+) -> list[ServiceAvailabilityException]:
+    """The days from today on that differ from this service's normal week,
+    those set for the whole store included."""
+    service = _owned_service(db, service_id, current_user)
+    return list(
+        db.scalars(
+            select(ServiceAvailabilityException)
+            .where(
+                ServiceAvailabilityException.store_id == service.store_id,
+                or_(
+                    ServiceAvailabilityException.service_id == service.id,
+                    ServiceAvailabilityException.service_id.is_(None),
+                ),
+                # Accra keeps UTC all year.
+                ServiceAvailabilityException.exception_date >= datetime.now(UTC).date(),
+            )
+            .order_by(ServiceAvailabilityException.exception_date)
+        ).all()
+    )
+
+
+def remove_availability_exception(db: Session, exception_id: uuid.UUID, current_user: User) -> None:
+    store = _provider_store(db, current_user)
+    row = db.get(ServiceAvailabilityException, exception_id)
+    if row is None or row.store_id != store.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That day was not found.")
+    db.delete(row)
+    db.commit()
+
+
 # --------------------------------------------------------------------------
 # Reviews
 # --------------------------------------------------------------------------
+
+def recompute_service_review_metrics(db: Session, service_id: str) -> None:
+    # Recompute from the table rather than nudging a running average, which
+    # drifts as reviews are hidden by moderation.
+    aggregate = db.execute(
+        select(func.avg(ServiceReview.rating), func.count(ServiceReview.id)).where(
+            ServiceReview.service_id == service_id,
+            ServiceReview.status == "published",
+        )
+    ).one()
+    service = db.get(Service, service_id)
+    if service is not None:
+        service.rating = float(aggregate[0]) if aggregate[0] is not None else None
+        service.review_count = int(aggregate[1] or 0)
+
 
 def create_service_review(
     db: Session, booking_id: uuid.UUID, payload, current_user: User
@@ -1468,18 +1519,7 @@ def create_service_review(
     db.add(review)
     db.flush()
 
-    # Recompute from the table rather than nudging a running average, which
-    # drifts as reviews are hidden by moderation.
-    aggregate = db.execute(
-        select(func.avg(ServiceReview.rating), func.count(ServiceReview.id)).where(
-            ServiceReview.service_id == booking.service_id,
-            ServiceReview.status == "published",
-        )
-    ).one()
-    service = db.get(Service, booking.service_id)
-    if service is not None:
-        service.rating = float(aggregate[0]) if aggregate[0] is not None else None
-        service.review_count = int(aggregate[1] or 0)
+    recompute_service_review_metrics(db, booking.service_id)
 
     db.commit()
     db.refresh(review)
@@ -2314,6 +2354,7 @@ def list_service_reviews(
     *,
     limit: int = 10,
     offset: int = 0,
+    viewer: User | None = None,
 ) -> dict:
     """Published reviews for one listing, newest first.
 
@@ -2340,6 +2381,8 @@ def list_service_reviews(
         ServiceReview.service_id == service.id,
         ServiceReview.status == "published",
     )
+    if viewer is not None:
+        base = base.where(ServiceReview.customer_user_id.not_in(blocked_by(viewer.id)))
     total = int(
         db.scalar(select(func.count()).select_from(base.order_by(None).subquery())) or 0
     )

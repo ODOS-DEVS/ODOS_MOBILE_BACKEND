@@ -326,11 +326,25 @@ def resolve_effective_product_price(
     )
 
 
+#: One line of a cart: the product, its colour and its size. A price agreed for
+#: the red one says nothing about the blue one, so prices are never looked up by
+#: product alone.
+LineKey = tuple[str, str | None, str | None]
+
+
+def line_key(item) -> LineKey:
+    return (
+        item.product_id,
+        getattr(item, "selected_color", None) or None,
+        getattr(item, "selected_size", None) or None,
+    )
+
+
 def get_negotiated_price_map(
     db: Session,
     items: list[OrderItemCreate],
     user_id,
-) -> dict[str, dict[str, object]]:
+) -> dict[LineKey, dict[str, object]]:
     """This shopper's live agreements for the lines they are buying.
 
     Looked up from the authenticated user id and the product, never from
@@ -348,7 +362,7 @@ def get_negotiated_price_map(
 
     from app.services.negotiation_service import live_agreement_for
 
-    resolved: dict[str, dict[str, object]] = {}
+    resolved: dict[LineKey, dict[str, object]] = {}
     # Units already claimed against each agreement by earlier lines. The cap
     # is per agreement, not per line: splitting 4 units into two lines of 2
     # used to buy all four at a price agreed for 2 (BIZ-008).
@@ -369,7 +383,7 @@ def get_negotiated_price_map(
                 f"Your agreed price covers {agreement.quantity} of "
                 f"{item.title}. Reduce the quantity or negotiate again."
             )
-        resolved[item.product_id] = {
+        resolved[line_key(item)] = {
             "agreement_id": agreement.id,
             "reference": agreement.reference,
             "agreed_unit_price": float(agreement.agreed_unit_price),
@@ -384,7 +398,7 @@ def resolve_cart_line_prices(
     items: list[OrderItemCreate],
     *,
     user_id=None,
-) -> dict[str, EffectiveProductPrice]:
+) -> dict[LineKey, EffectiveProductPrice]:
     product_ids = [item.product_id for item in items]
     if not product_ids:
         return {}
@@ -399,16 +413,17 @@ def resolve_cart_line_prices(
     negotiated_map = get_negotiated_price_map(db, items, user_id)
     now = datetime.now(UTC)
 
-    resolved: dict[str, EffectiveProductPrice] = {}
-    for product_id in product_ids:
-        product = products.get(product_id)
+    resolved: dict[LineKey, EffectiveProductPrice] = {}
+    for item in items:
+        product = products.get(item.product_id)
         if not product:
             continue
-        resolved[product_id] = resolve_effective_product_price(
+        key = line_key(item)
+        resolved[key] = resolve_effective_product_price(
             product,
-            flash_context=flash_map.get(product_id),
-            campaign_context=campaign_map.get(product_id),
-            negotiated_context=negotiated_map.get(product_id),
+            flash_context=flash_map.get(product.id),
+            campaign_context=campaign_map.get(product.id),
+            negotiated_context=negotiated_map.get(key),
             now=now,
         )
     return resolved
@@ -419,11 +434,11 @@ def compute_server_subtotal(
     items: list[OrderItemCreate],
     *,
     user_id=None,
-) -> tuple[float, dict[str, EffectiveProductPrice]]:
+) -> tuple[float, dict[LineKey, EffectiveProductPrice]]:
     resolved = resolve_cart_line_prices(db, items, user_id=user_id)
     subtotal = 0.0
     for item in items:
-        pricing = resolved.get(item.product_id)
+        pricing = resolved.get(line_key(item))
         if not pricing:
             raise ValueError(
                 # Named, not identified: the internal id means nothing to a

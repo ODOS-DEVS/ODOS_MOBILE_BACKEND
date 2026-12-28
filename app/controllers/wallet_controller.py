@@ -9,7 +9,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select, union
 from sqlalchemy.orm import Session, selectinload
 
-from app.controllers.finance_controller import record_vendor_payout_paid
+from app.controllers.finance_controller import (
+    record_lost_package_compensation,
+    record_odos_delivery_income,
+    record_vendor_payout_paid,
+)
 from app.controllers.notification_controller import (
     create_notification_event,
     order_notification_image,
@@ -47,6 +51,7 @@ from app.services.finance_math import return_reversal_breakdown, vendor_allocati
 from app.services.finance_math import round_money as _round_money
 from app.services.money_text import cedis
 from app.services.paystack_service import (
+    TransferOutcomeUnknown,
     create_transfer_recipient,
     initiate_transfer,
     list_transfer_institutions,
@@ -497,6 +502,9 @@ def _delivery_fee_by_vendor(
     no delivery fee: the shop paid no rider, ODOS did, and ODOS keeps the fee
     (delivery stage 2). The shop's own riders on the ODOS app are still the
     shop's cost, so a vendor-fleet delivery leaves the fee with the shop.
+
+    Below zero when the shop offered free or cheaper delivery and an ODOS rider
+    made the trip: that part was the shop's offer, so the shop pays it.
     """
     from app.services.delivery_settlement_service import odos_carried
 
@@ -508,7 +516,7 @@ def _delivery_fee_by_vendor(
         if vendor_scope and vendor_user_id not in vendor_scope:
             continue
         if db is not None and odos_carried(db, order, package):
-            fees[vendor_user_id] = 0.0
+            fees[vendor_user_id] = -float(package.shop_delivery_share or 0.0)
             continue
         fees[vendor_user_id] = float(package.delivery_fee or 0.0)
     return fees
@@ -562,7 +570,11 @@ def settle_vendor_wallets_for_order(
         if existing_transaction:
             continue
 
-        delivery_fee = _round_money(delivery_fees.get(vendor_user_id, 0.0))
+        # A small sale can be worth less than its delivery; it never costs the
+        # shop more than it made.
+        delivery_fee = max(
+            _round_money(delivery_fees.get(vendor_user_id, 0.0)), -_round_money(allocation["net_amount"])
+        )
         credited_amount = _round_money(allocation["net_amount"] + delivery_fee)
 
         wallet.available_balance = _round_money(
@@ -591,6 +603,14 @@ def settle_vendor_wallets_for_order(
             )
         )
 
+        if delivery_fee <= 0:
+            charged = sum(
+                float(p.delivery_fee or 0) for p in order.packages if p.vendor_user_id == vendor_user_id
+            )
+            record_odos_delivery_income(
+                db, order, vendor_user_id=vendor_user_id, amount=_round_money(charged - delivery_fee)
+            )
+
         vendor_user = db.get(User, vendor_user_id)
         if vendor_user:
             preview = order_notification_image(order)
@@ -609,6 +629,13 @@ def settle_vendor_wallets_for_order(
                     if delivery_fee > 0
                     else (
                         f"Order #{order.order_number} added {wallet.currency} "
+                        f"{credited_amount:.2f} to your vendor wallet "
+                        f"({wallet.currency} {allocation['net_amount']:.2f} for the items "
+                        f"- {wallet.currency} {-delivery_fee:.2f} for the delivery you offered)."
+                    )
+                    if delivery_fee < 0
+                    else (
+                        f"Order #{order.order_number} added {wallet.currency} "
                         f"{credited_amount:.2f} to your vendor wallet."
                     )
                 ),
@@ -624,6 +651,38 @@ def settle_vendor_wallets_for_order(
         changed_vendor_ids.add(vendor_user_id)
 
     return changed_vendor_ids
+
+
+def compensate_lost_package(db: Session, order: Order, package, delivery_id: uuid.UUID) -> float:
+    """Pay the shop what this sale would have earned it, because ODOS was
+    carrying the package when it was lost. Once per delivery. Returns how much."""
+    allocation = _vendor_allocation_map(order, vendor_scope={package.vendor_user_id}, db=db).get(
+        package.vendor_user_id
+    )
+    amount = _round_money(allocation["net_amount"]) if allocation else 0.0
+    if amount <= 0:
+        return 0.0
+    wallet = _lock_vendor_wallet(db, package.vendor_user_id)
+    key = wallet_idempotency.lost_package(delivery_id)
+    if db.scalar(select(VendorWalletTransaction.id).where(VendorWalletTransaction.idempotency_key == key)):
+        return 0.0
+    wallet.available_balance = _round_money(wallet.available_balance + amount)
+    wallet.lifetime_earnings = _round_money(wallet.lifetime_earnings + amount)
+    db.add(
+        VendorWalletTransaction(
+            wallet_id=wallet.id,
+            vendor_user_id=package.vendor_user_id,
+            order_id=order.id,
+            kind="lost_package_compensation",
+            idempotency_key=key,
+            title=f"Order #{order.order_number} lost by the rider, repaid by ODOS",
+            amount=amount,
+            gross_amount=allocation["gross_amount"],
+            balance_after=wallet.available_balance,
+        )
+    )
+    record_lost_package_compensation(db, order, delivery_id=delivery_id, amount=amount)
+    return amount
 
 
 #: Withdrawal states whose money is still inside ODOS. `processing` is absent on
@@ -1237,21 +1296,8 @@ def payout_shortfall(wallet, amount: float) -> float:
     return overshoot if overshoot > 0 else 0.0
 
 
-def _mark_withdrawal_paid(
-    db: Session,
-    request: VendorWithdrawalRequest,
-    *,
-    payout_channel: str = "paystack",
-) -> None:
-    wallet = _lock_wallet_by_id(db, request.wallet_id)
-    if request.status == "paid":
-        return
-
-    # Checked here rather than on the admin route because three paths reach this function --
-    # the manual admin transition, the Paystack transfer result, and the non-Paystack branch --
-    # and a guard that only covers one of them is not a guard. Inside the wallet lock, before
-    # anything moves.
-    shortfall = payout_shortfall(wallet, request.amount)
+def _require_payout_is_earned(wallet: VendorWallet, amount: float) -> None:
+    shortfall = payout_shortfall(wallet, amount)
     if shortfall > 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1264,6 +1310,33 @@ def _mark_withdrawal_paid(
             ),
         )
 
+
+def _mark_withdrawal_paid(
+    db: Session,
+    request: VendorWithdrawalRequest,
+    *,
+    payout_channel: str = "paystack",
+    already_sent: bool = False,
+) -> None:
+    """Record a payout. `already_sent` is for money Paystack has moved: refusing
+    to record that would hide a real transfer, so a shortfall is logged instead."""
+    wallet = _lock_wallet_by_id(db, request.wallet_id)
+    if request.status == "paid":
+        return
+
+    # Checked here rather than on the admin route because three paths reach this function --
+    # the manual admin transition, the Paystack transfer result, and the non-Paystack branch --
+    # and a guard that only covers one of them is not a guard. Inside the wallet lock, before
+    # anything moves.
+    if already_sent:
+        shortfall = payout_shortfall(wallet, request.amount)
+        if shortfall > 0:
+            logger.error(
+                "vendor_payout_exceeds_earnings withdrawal=%s shortfall=%.2f", request.id, shortfall
+            )
+    else:
+        _require_payout_is_earned(wallet, request.amount)
+
     record_vendor_payout_paid(db, request, payout_channel=payout_channel)
     wallet.pending_withdrawal_balance = _round_money(
         wallet.pending_withdrawal_balance - request.amount
@@ -1275,8 +1348,15 @@ def _mark_withdrawal_paid(
 
 
 def _initiate_vendor_withdrawal_transfer(
+    db: Session,
     request: VendorWithdrawalRequest,
 ) -> str:
+    """Send the money once. Returns Paystack's status for the transfer.
+
+    The reference is saved before the call. If the answer never arrives, the
+    request stays `processing` under that reference: Paystack's event can still
+    settle it, and nobody can send the same payout again under a new one.
+    """
     if not request.paystack_recipient_code:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1286,16 +1366,44 @@ def _initiate_vendor_withdrawal_transfer(
             ),
         )
 
-    transfer_reference = request.paystack_transfer_reference or f"wd-{uuid.uuid4().hex}"
-    transfer_data = initiate_transfer(
-        amount_subunit=int(round(request.amount * 100)),
-        recipient_code=request.paystack_recipient_code,
-        reference=transfer_reference,
-        reason=request.note or f"ODOS vendor payout for withdrawal {request.id}",
-        currency=request.wallet.currency,
-    )
+    _require_payout_is_earned(_lock_wallet_by_id(db, request.wallet_id), request.amount)
+
+    status_before = request.status
+    reference_before = request.paystack_transfer_reference
+    transfer_reference = reference_before or f"wd-{uuid.uuid4().hex}"
+    request.paystack_transfer_reference = transfer_reference
+    request.status = "processing"
+    request.transfer_initiated_at = datetime.now(UTC)
+    db.commit()
+
+    try:
+        transfer_data = initiate_transfer(
+            amount_subunit=int(round(request.amount * 100)),
+            recipient_code=request.paystack_recipient_code,
+            reference=transfer_reference,
+            reason=request.note or f"ODOS vendor payout for withdrawal {request.id}",
+            currency=request.wallet.currency,
+        )
+    except TransferOutcomeUnknown as exc:
+        logger.error("vendor_payout_outcome_unknown withdrawal=%s", request.id)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=(
+                "Paystack didn't answer, so this payout may or may not have gone out. It "
+                f"stays in processing. Look up {transfer_reference} in Paystack before you "
+                "confirm it or mark it failed."
+            ),
+        ) from exc
+    except HTTPException:
+        request.status = status_before
+        request.paystack_transfer_reference = reference_before
+        request.transfer_initiated_at = None
+        db.commit()
+        raise
     provider_status = str(transfer_data.get("status") or "").strip().lower()
     if provider_status == "otp":
+        request.status = status_before
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -1305,23 +1413,39 @@ def _initiate_vendor_withdrawal_transfer(
             ),
         )
 
-    request.paystack_transfer_reference = transfer_reference
     request.paystack_transfer_code = (
         str(transfer_data.get("transfer_code") or "").strip() or None
     )
     request.paystack_transfer_id = (
         str(transfer_data.get("id")) if transfer_data.get("id") is not None else None
     )
-    request.transfer_initiated_at = datetime.now(UTC)
     request.transfer_failure_reason = None
     return provider_status or "pending"
 
 
 def _should_use_paystack_transfer(payload: AdminVendorWithdrawalUpdate) -> bool:
     return (
-        settings.paystack_is_configured
+        settings.paystack_is_live
         and settings.paystack_payouts_enabled
         and not payload.confirm_manual_payout
+    )
+
+
+def _require_money_was_sent(payload: AdminVendorWithdrawalUpdate) -> None:
+    """Refuse to record a payout nobody made.
+
+    With Paystack payouts off, "Send via Paystack" used to skip the transfer and
+    mark the request paid anyway, so the wallet was debited and the vendor was
+    told the money had gone when it had not.
+    """
+    if payload.confirm_manual_payout:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "Paystack payouts aren't live here, so no money was sent. Pay the "
+            "vendor yourself, then use Confirm manual to record it."
+        ),
     )
 
 
@@ -1355,6 +1479,7 @@ def reconcile_paystack_transfer_event(
             selectinload(VendorWithdrawalRequest.reviewed_by_user),
         )
         .where(VendorWithdrawalRequest.paystack_transfer_reference == reference)
+        .with_for_update()
     )
     if not request:
         return None
@@ -1371,7 +1496,7 @@ def reconcile_paystack_transfer_event(
     )
 
     if event_type == "transfer.success" or event_status == "success":
-        _mark_withdrawal_paid(db, request)
+        _mark_withdrawal_paid(db, request, already_sent=True)
         if vendor_wants_payout_notify(request.vendor_user):
             create_notification_event(
                 db,
@@ -1595,6 +1720,9 @@ def update_admin_vendor_withdrawal_request(
             selectinload(VendorWithdrawalRequest.reviewed_by_user),
         )
         .where(VendorWithdrawalRequest.id == request_id)
+        # Two people deciding at once: the second waits, then sees what the first did.
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not request:
         raise HTTPException(
@@ -1609,6 +1737,17 @@ def update_admin_vendor_withdrawal_request(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Resolved withdrawal requests cannot be changed again.",
+        )
+    if request.status == "processing" and not (
+        payload.status in {"processing", "failed"}
+        or (payload.status == "paid" and payload.confirm_manual_payout)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This payout is already on its way with Paystack. Check it there, then "
+                "confirm it by hand or mark it failed."
+            ),
         )
 
     wallet = request.wallet
@@ -1627,7 +1766,7 @@ def update_admin_vendor_withdrawal_request(
     elif previous_status != "paid" and next_status == "paid":
         if _should_use_paystack_transfer(payload):
             try:
-                provider_status = _initiate_vendor_withdrawal_transfer(request)
+                provider_status = _initiate_vendor_withdrawal_transfer(db, request)
             except HTTPException as exc:
                 _raise_paystack_payout_error(exc)
             request.status = "processing"
@@ -1635,14 +1774,11 @@ def update_admin_vendor_withdrawal_request(
             request.transfer_failure_reason = None
             next_status = "processing"
             if provider_status == "success":
-                _mark_withdrawal_paid(db, request, payout_channel="paystack")
+                _mark_withdrawal_paid(db, request, payout_channel="paystack", already_sent=True)
                 next_status = "paid"
         else:
-            _mark_withdrawal_paid(
-                db,
-                request,
-                payout_channel="manual" if payload.confirm_manual_payout else "offline",
-            )
+            _require_money_was_sent(payload)
+            _mark_withdrawal_paid(db, request, payout_channel="manual")
     elif next_status == "approved":
         request.paid_at = None
         request.transfer_failure_reason = None

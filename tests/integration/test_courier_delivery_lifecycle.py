@@ -282,11 +282,13 @@ def test_only_one_open_offer_per_delivery_can_exist(db):
 
 
 def test_location_is_rejected_without_an_active_delivery(db):
-    """§20: riders are not tracked when they are not delivering."""
+    """§20: riders are not tracked when they are neither delivering nor online for work."""
     from app.controllers.courier_controller import update_courier_location
     from app.schemas.courier import CourierLocationUpdate
 
     user, courier = _courier(db)
+    courier.is_online = False
+    db.flush()
 
     with pytest.raises(HTTPException) as exc:
         update_courier_location(
@@ -379,7 +381,8 @@ def test_expired_offers_leave_the_pool_and_free_the_delivery(db):
 
     assert list_delivery_pool(db, user) == []
 
-    assert expire_stale_offers(db) == 1
+    # Asked again and again for a while; then nobody is coming.
+    assert expire_stale_offers(db, now=datetime.now(UTC) + timedelta(minutes=16)) == 1
     db.refresh(offer)
     db.refresh(delivery)
     assert offer.status == "expired"
@@ -458,7 +461,9 @@ def test_a_vendor_with_a_fleet_gets_first_refusal_then_it_escalates(db):
     open_pool_user, _ = _courier(db)
 
     delivery = _delivery(db, _order(db), status="pending_assignment", vendor_id=store.id)
-    first = open_offer(db, delivery, sla_minutes=-1)
+    first = open_offer(db, delivery)
+    first.sla_deadline = datetime.now(UTC) - timedelta(minutes=1)
+    db.flush()
     db.flush()
 
     assert first.vendor_id == store.id
@@ -467,7 +472,7 @@ def test_a_vendor_with_a_fleet_gets_first_refusal_then_it_escalates(db):
     # scope is asserted on the row itself above.)
     assert list_delivery_pool(db, open_pool_user) == []
 
-    expire_stale_offers(db)
+    expire_stale_offers(db, now=datetime.now(UTC) + timedelta(minutes=16))
     db.refresh(first)
     assert first.status == "expired"
 

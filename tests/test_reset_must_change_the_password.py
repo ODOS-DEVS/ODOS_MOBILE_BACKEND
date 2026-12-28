@@ -146,3 +146,16 @@ def test_a_spent_token_is_refused_before_the_comparison(user, monkeypatch):
         auth_controller.reset_password(db, _payload(CURRENT))
 
     assert "already been used" in caught.value.detail.lower()
+
+
+def test_a_google_only_account_can_set_its_first_password(user, monkeypatch):
+    """There is no stored hash to compare with; that used to be a 500."""
+    monkeypatch.setattr(auth_controller, "decode_access_token", lambda _t: _token(user))
+    user.hashed_password = None
+    db = _Db(user)
+
+    auth_controller.reset_password(db, _payload(FRESH))
+
+    assert user.hashed_password
+    assert user.token_version == 4
+    assert db.committed is True

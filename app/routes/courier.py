@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -13,7 +14,9 @@ from app.controllers.courier_controller import (
     fetch_active_delivery,
     fetch_courier_profile,
     fetch_delivery,
+    fetch_delivery_route,
     fetch_home,
+    list_busy_areas,
     list_delivery_history,
     list_delivery_pool,
     record_dropoff_photo,
@@ -46,10 +49,16 @@ from app.schemas.courier import (
     DeliveryTimelineRead,
     DocumentKind,
     HandoverCodeRequest,
+    InviteAnswer,
     OfferDeclineRead,
     OfferDeclineRequest,
 )
-from app.services.courier_application_service import fetch_my_application, submit_application
+from app.schemas.tracking import BusyAreaRead, RouteRead
+from app.services.courier_application_service import (
+    answer_invite,
+    fetch_my_application,
+    submit_application,
+)
 from app.services.courier_wallet_service import (
     create_withdrawal,
     earnings,
@@ -69,8 +78,8 @@ def post_courier_application(
 ):
     """Apply to ride with ODOS. Any signed-in account may apply; re-submitting
     after a rejection updates the same application and sends it back to review.
-    A verified phone matching a shop's invite is approved straight away into
-    that shop's fleet."""
+    If a shop invited this phone, `invited_by` names it and the applicant answers
+    with POST /courier/application/invite."""
     return submit_application(db, current_user, payload)
 
 
@@ -80,6 +89,16 @@ def get_courier_application(
     db: Session = Depends(get_db),
 ):
     return fetch_my_application(db, current_user)
+
+
+@router.post("/application/invite", response_model=CourierApplicationRead)
+def post_answer_invite(
+    payload: InviteAnswer,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Say yes or no to riding for the shop that invited this phone number."""
+    return answer_invite(db, current_user, accept=payload.accept)
 
 
 @router.get("/me", response_model=CourierProfileRead)
@@ -147,8 +166,14 @@ def get_delivery_history(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
     limit: int = 50,
+    after: UUID | None = None,
+    outcome: Literal["delivered", "not_delivered"] | None = None,
+    since: datetime | None = None,
+    search: Annotated[str | None, Query(max_length=80)] = None,
 ):
-    return list_delivery_history(db, current_user, limit=limit)
+    return list_delivery_history(
+        db, current_user, limit=limit, after=after, outcome=outcome, since=since, search=search
+    )
 
 
 @router.get("/deliveries/{delivery_id}", response_model=DeliveryTimelineRead)
@@ -158,6 +183,26 @@ def get_delivery(
     db: Session = Depends(get_db),
 ):
     return fetch_delivery(db, current_user, delivery_id)
+
+
+@router.get("/deliveries/{delivery_id}/route", response_model=RouteRead)
+def get_delivery_route(
+    delivery_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    latitude: Annotated[float, Query(ge=-90, le=90)],
+    longitude: Annotated[float, Query(ge=-180, le=180)],
+    db: Session = Depends(get_db),
+):
+    """The way from here to this delivery's next stop, with turn-by-turn steps."""
+    return fetch_delivery_route(db, current_user, delivery_id, latitude, longitude)
+
+
+@router.get("/busy-areas", response_model=list[BusyAreaRead])
+def get_busy_areas(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return list_busy_areas(db, current_user)
 
 
 # One endpoint per intent rather than a single {intent} path parameter: the

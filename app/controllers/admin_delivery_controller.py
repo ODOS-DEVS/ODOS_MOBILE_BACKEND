@@ -17,7 +17,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.controllers.vendor_fleet_controller import apply_delivery_mode
+from app.controllers.vendor_fleet_controller import REMOVED_BY_VENDOR, apply_delivery_mode
 from app.models import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -38,6 +38,7 @@ from app.schemas.admin_delivery import (
     AdminDeliveryPage,
     ApplicationDetail,
     ApplicationListItem,
+    ApplicationMatch,
     CodeProof,
     DeliveryDetail,
     DeliveryEventItem,
@@ -50,6 +51,8 @@ from app.schemas.admin_delivery import (
     QuoteRead,
     QuoteRequest,
     Ref,
+    RiderCandidate,
+    RiderCandidates,
     RiderDetail,
     RiderListItem,
     RiderRef,
@@ -72,7 +75,11 @@ from app.services.courier_application_service import (
 from app.services.courier_wallet_service import pending_payout_count
 from app.services.delivery_dispatch_service import OFFER_SLA_MINUTES
 from app.services.delivery_notifications import notify_user
-from app.services.delivery_settlement_service import pay_missing_count, settlement_for_delivery
+from app.services.delivery_settlement_service import (
+    failed_trip_pay,
+    pay_missing_count,
+    settlement_for_delivery,
+)
 from app.services.event_log_service import record_admin_event
 
 S = DeliveryStatus
@@ -445,6 +452,8 @@ def delivery_detail(db: Session, admin: User, delivery_id: uuid.UUID) -> Deliver
         offers=[
             DeliveryOfferItem(
                 id=o.id,
+                asked=None if o.invited_courier_ids is None else len(o.invited_courier_ids),
+                requested_by=o.requested_by,
                 status=o.status,
                 vendor_id=o.vendor_id,
                 created_at=o.created_at,
@@ -506,6 +515,9 @@ def _settlement(db: Session, delivery: Delivery) -> DeliverySettlement:
             and delivery.status == S.DELIVERED.value
             and delivery.rider_pay_amount is None
         ),
+        failed_trip_review=delivery.failed_trip_review,
+        failed_trip_amount=failed_trip_pay(db, delivery) if delivery.failed_trip_review else None,
+        arrival_distance_m=delivery.arrival_distance_m,
     )
 
 
@@ -565,6 +577,82 @@ def cancel(db: Session, admin: User, delivery_id: uuid.UUID, reason: str) -> Del
         db, admin, "delivery.cancel", "delivery", delivery.id,
         before=before, after=_snapshot(delivery), reason=reason,
     )
+    db.commit()
+    return delivery_detail(db, admin, delivery.id)
+
+
+def rider_candidates(db: Session, delivery_id: uuid.UUID) -> RiderCandidates:
+    from app.services import rider_matching as matching
+
+    delivery = _get_delivery(db, delivery_id)
+    found = matching.candidates(db, delivery)
+    if delivery.vendor_id:
+        found += matching.candidates(db, delivery, vendor_scope=delivery.vendor_id)
+        found.sort(key=lambda c: (c.declined, not c.suited, c.score))
+    best = next((c for c in found if c.minutes is not None and c.suited and not c.declined), None)
+    return RiderCandidates(
+        items=[
+            RiderCandidate(
+                courier_id=c.courier.id,
+                full_name=c.user.full_name,
+                phone_number=c.user.phone_number,
+                fleet="vendor" if c.courier.vendor_id else "odos",
+                vehicle_type=_vehicle(c.courier.vehicle_type),
+                distance_km=c.distance_km,
+                minutes_away=c.minutes,
+                suited=c.suited,
+                declined=c.declined,
+                rating=c.courier.rating,
+                total_deliveries=c.courier.total_deliveries or 0,
+                recommended=c is best,
+            )
+            for c in found
+        ]
+    )
+
+
+def report_lost(
+    db: Session, admin: User, delivery_id: uuid.UUID, reason: str, *, suspend: bool, pay_shop: bool = True
+) -> DeliveryDetail:
+    from app.controllers.order_cancellation_controller import refund_wallet_payments_now
+    from app.services.delivery_loss_service import report_lost as _report
+
+    before = _snapshot(_get_delivery(db, delivery_id))
+    delivery = _report(db, admin, delivery_id, reason, suspend=suspend, pay_shop=pay_shop)
+    _audit(
+        db, admin, "delivery.report_lost", "delivery", delivery.id,
+        before=before, after=_snapshot(delivery), reason=reason, rider_suspended=suspend, shop_repaid=pay_shop,
+    )
+    db.commit()
+    refund_wallet_payments_now(db, delivery.order, admin, actor_role="admin")
+    return delivery_detail(db, admin, delivery_id)
+
+
+def decide_trip_pay(
+    db: Session, admin: User, delivery_id: uuid.UUID, *, pay: bool, note: str | None
+) -> DeliveryDetail:
+    from app.services.delivery_loss_service import decide_failed_trip_pay
+
+    delivery = decide_failed_trip_pay(db, admin, delivery_id, pay=pay)
+    _audit(
+        db, admin, "delivery.trip_pay", "delivery", delivery.id,
+        after={"failed_trip_review": delivery.failed_trip_review}, note=note,
+    )
+    db.commit()
+    return delivery_detail(db, admin, delivery.id)
+
+
+def confirm_return(db: Session, admin: User, delivery_id: uuid.UUID, note: str | None) -> DeliveryDetail:
+    from app.services.delivery_return_service import confirm_return as _confirm
+
+    before = _snapshot(_get_delivery(db, delivery_id))
+    delivery = _confirm(db, delivery_id, actor=admin, actor_type="admin", note=note)
+    after = _snapshot(delivery)
+    if after != before:
+        _audit(
+            db, admin, "delivery.confirm_return", "delivery", delivery.id,
+            before=before, after=after, note=note,
+        )
     db.commit()
     return delivery_detail(db, admin, delivery.id)
 
@@ -766,6 +854,9 @@ def reinstate_rider(db: Session, admin: User, courier_id: uuid.UUID) -> RiderDet
             status_code=status.HTTP_409_CONFLICT, detail="This rider isn't suspended."
         )
     before = {"status": courier.status, "suspended_reason": courier.suspended_reason}
+    if courier.suspended_reason == REMOVED_BY_VENDOR:
+        # The shop let them go, so there is no fleet to go back to: they ride for ODOS.
+        courier.vendor_id = None
     actions.reinstate_courier(db, courier)
     _audit(
         db, admin, "delivery.rider_reinstate", "courier", courier.id,
@@ -861,7 +952,51 @@ def application_detail(db: Session, admin: User, application_id: uuid.UUID) -> A
         reviewed_by_name=reviewer.full_name if reviewer else None,
         courier_id=courier_id,
         documents=documents_on_file(app_) if documents else [],
+        matches=_same_details(db, app_) if documents else [],
     )
+
+
+def _same_details(db: Session, app_: CourierApplication) -> list[ApplicationMatch]:
+    """Other applications sharing a detail only one person should have."""
+
+    def plain(value: str | None) -> str:
+        return "".join(ch for ch in (value or "").upper() if ch.isalnum())
+
+    details = {
+        "phone": CourierApplication.phone_number,
+        "ghana_card": CourierApplication.ghana_card_number,
+        "licence": CourierApplication.licence_number,
+        "plate": CourierApplication.plate_number,
+    }
+    mine = {name: plain(getattr(app_, column.key)) for name, column in details.items()}
+    known = {name: column for name, column in details.items() if len(mine[name]) >= 4}
+    if not known:
+        return []
+    others = db.scalars(
+        select(CourierApplication).where(
+            CourierApplication.id != app_.id,
+            or_(
+                *(
+                    func.regexp_replace(func.upper(column), "[^A-Z0-9]", "", "g") == mine[name]
+                    for name, column in known.items()
+                )
+            ),
+        ).limit(10)
+    ).all()
+    return [
+        ApplicationMatch(
+            application_id=other.id,
+            full_name=other.full_name,
+            status=_matched_status(db, other),
+            same=[name for name, column in known.items() if plain(getattr(other, column.key)) == mine[name]],
+        )
+        for other in others
+    ]
+
+
+def _matched_status(db: Session, app_: CourierApplication) -> str:
+    courier = db.scalar(select(Courier).where(Courier.user_id == app_.user_id))
+    return courier.status if courier is not None and courier.status == COURIER_SUSPENDED else _vehicle(app_.status)
 
 
 async def application_document(

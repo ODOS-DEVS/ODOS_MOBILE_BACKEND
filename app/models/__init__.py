@@ -102,6 +102,7 @@ from app.models.resource import (
     ResourceSuggestion,
     ResourceView,
 )
+from app.models.safety import ContentReport, UserBlock
 from app.models.service import (
     Booking,
     BookingAddon,
@@ -119,6 +120,7 @@ from app.models.service import (
     ServiceQuotation,
     ServiceReview,
 )
+from app.models.session import EndedSession
 from app.models.shopper_alerts import PriceAlert, SavedSearch
 from app.models.system_event_log import SystemEventLog
 from app.models.user import (
@@ -144,6 +146,9 @@ from app.models.wallet import (
 )
 
 __all__ = [
+    "ContentReport",
+    "UserBlock",
+    "EndedSession",
     "PriceAlert",
     "SavedSearch",
     "HomepageLayout",

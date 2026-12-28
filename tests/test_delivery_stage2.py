@@ -488,6 +488,7 @@ def test_pay_missing_is_flagged_not_credited(db, run, client_as, rbac_admin):
     assert settlement == {
         "paid_by": "odos", "rider_credited": False, "credited_amount": None,
         "credited_at": None, "pay_missing": True,
+        "failed_trip_review": None, "failed_trip_amount": None, "arrival_distance_m": None,
     }
 
 
@@ -651,7 +652,7 @@ def test_earnings_day_and_week(db, make_rider, make_order, client_as):
     now = datetime.now(UTC)
     week_start, _ = period_bounds("week")
     _delivered(db, make_order(), courier, pay=20.0, bonus=3.0, when=now)
-    _delivered(db, make_order(), courier, pay=12.5, when=now - timedelta(minutes=5))
+    _delivered(db, make_order(), courier, pay=12.5, when=now)
     earlier = datetime.combine(week_start, datetime.min.time(), tzinfo=UTC) + timedelta(hours=9)
     if earlier.date() != now.date():
         _delivered(db, make_order(), courier, pay=10.0, when=earlier)
@@ -663,7 +664,7 @@ def test_earnings_day_and_week(db, make_rider, make_order, client_as):
     assert day["total"] == 32.5 and day["bonus"] == 3 and day["delivery_pay"] == 29.5
     assert day["tips"] == 0 and day["deliveries"] == 2 and day["online_minutes"] is None
     assert day["series"] == [{"date": now.date().isoformat(), "amount": 32.5, "deliveries": 2}]
-    assert set(day["wallet"]) == {"balance", "withdrawable", "pending_withdrawals"}
+    assert set(day["wallet"]) == {"balance", "withdrawable", "pending_withdrawals", "minimum_withdrawal"}
 
     week = rider.get("/api/courier/earnings?period=week").json()
     assert len(week["series"]) == 7 and week["from"] == week_start.isoformat()
@@ -865,10 +866,14 @@ def test_offer_frame_is_the_redacted_pool_offer(db, make_vendor, make_paid_order
     assert event_type == "delivery.offered"
     assert str(online_user.id) in recipients
     assert str(offline_user.id) not in recipients and str(shop_rider_user.id) not in recipients
-    text = json.dumps(payload)
+    # Ids and times are random digits, which can spell a house number by chance.
+    text = json.dumps({k: v for k, v in payload.items() if not k.endswith(("id", "_at", "_deadline"))})
     for leaked in ("Oxford", "Ama", "0201234567", "120"):
         assert leaked not in text
     assert payload["dropoff_area"] == "Accra, Greater Accra"
+    assert payload["pickup_latitude"] == store.latitude
+    assert payload["pickup_longitude"] == store.longitude
+    assert "dropoff_latitude" not in payload and "dropoff_longitude" not in payload
 
 
 def test_status_change_reaches_rider_shop_shopper_and_staff(db, run, rbac_admin):

@@ -35,7 +35,13 @@ from app.models import (
     User,
 )
 from app.models.courier import COURIER_ACTIVE, COURIER_SUSPENDED
-from app.services.delivery_dispatch_service import FLEET_ODOS, FLEET_VENDOR, open_offer
+from app.services.delivery_dispatch_service import (
+    FLEET_ODOS,
+    FLEET_VENDOR,
+    open_offer,
+    refuse_while_cancellation_is_open,
+    widen_if_all_said_no,
+)
 from app.services.delivery_notifications import notify_user
 from app.services.delivery_state_machine import TRANSITIONS, apply_transition
 
@@ -67,11 +73,30 @@ def allowed_actions(delivery: Delivery) -> list[str]:
         actions.append("reset_pickup_code")
     if delivery.status in DROPOFF_CODE_VISIBLE:
         actions.append("reset_dropoff_code")
+    from app.services.delivery_return_service import CONFIRMABLE
+
+    if delivery.status in CONFIRMABLE:
+        actions.append("confirm_return")
+    if delivery.status in TRANSITIONS["report_lost"][0]:
+        actions.append("report_lost")
+    if delivery.failed_trip_review == "pending":
+        actions.append("review_trip_pay")
     return actions
 
 
 def _lock_delivery(db: Session, delivery_id: uuid.UUID) -> Delivery:
-    delivery = db.scalar(select(Delivery).where(Delivery.id == delivery_id).with_for_update())
+    """Order first, then delivery, as every rider and shop path does."""
+    from app.services.delivery_lifecycle_service import _lock_order_by_id
+
+    order_id = db.scalar(select(Delivery.order_id).where(Delivery.id == delivery_id))
+    if order_id is not None:
+        _lock_order_by_id(db, order_id)
+    delivery = db.scalar(
+        select(Delivery)
+        .where(Delivery.id == delivery_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if delivery is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found.")
     return delivery
@@ -101,6 +126,14 @@ def check_courier_can_take(db: Session, courier: Courier, delivery: Delivery) ->
             status_code=status.HTTP_409_CONFLICT,
             detail="This rider rides for another shop and can only carry that shop's deliveries.",
         )
+    if courier.vendor_id is None:
+        from app.services.rider_matching import own_interest
+
+        if courier.user_id in own_interest(db, delivery):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This is the rider's own order, or from their own shop. Choose someone else.",
+            )
     holding = db.scalar(
         select(func.count(Delivery.id)).where(
             Delivery.courier_id == courier.id,
@@ -116,14 +149,18 @@ def check_courier_can_take(db: Session, courier: Courier, delivery: Delivery) ->
 
 
 def assign_delivery(
-    db: Session, admin: User, delivery_id: uuid.UUID, courier_id: uuid.UUID, note: str | None
+    db: Session, actor: User, delivery_id: uuid.UUID, courier_id: uuid.UUID, note: str | None,
+    *, actor_type: str = "admin",
 ) -> Delivery:
+    """Give a delivery to a rider outright: ODOS dispatch any rider, a shop
+    (`actor_type="vendor"`) its own. The caller decides which."""
     delivery = _lock_delivery(db, delivery_id)
     if _closed_order(delivery):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This order is closed; it can't be given to a rider.",
         )
+    refuse_while_cancellation_is_open(delivery.order)
     if delivery.status not in ASSIGNABLE_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -141,10 +178,10 @@ def assign_delivery(
     _close_open_offers(
         db,
         delivery,
-        reason="admin_assigned",
+        reason=f"{actor_type}_assigned",
         now=now,
         claimed_by_courier_id=courier.id,
-        assigned_by_admin_user_id=admin.id,
+        **({"assigned_by_admin_user_id": actor.id} if actor_type == "admin" else {}),
     )
     delivery.courier_id = courier.id
     delivery.fleet = FLEET_VENDOR if courier.vendor_id else FLEET_ODOS
@@ -152,7 +189,7 @@ def assign_delivery(
     if note:
         context["note"] = note
     apply_transition(
-        db, delivery, "assign", actor_type="admin", actor_user_id=admin.id, context=context
+        db, delivery, "assign", actor_type=actor_type, actor_user_id=actor.id, context=context
     )
     order = delivery.order
     order.courier_id = courier.id
@@ -162,7 +199,7 @@ def assign_delivery(
     from app.services.delivery_realtime import queue_assigned
 
     issue_pickup_code(delivery)
-    queue_assigned(db, delivery, by="admin")
+    queue_assigned(db, delivery, by=actor_type)
     db.flush()
 
     notify_user(
@@ -171,18 +208,32 @@ def assign_delivery(
         kind="courier_delivery_assigned",
         title="New delivery assigned to you",
         body=(
-            f"ODOS dispatch gave you order #{order.order_number}"
-            + (f" — pick up at {delivery.pickup_name}." if delivery.pickup_name else ".")
+            f"{'ODOS dispatch' if actor_type == 'admin' else delivery.pickup_name or 'Your shop'} "
+            f"gave you order #{order.order_number}"
+            + (f". Pick it up at {delivery.pickup_name}." if delivery.pickup_name else ".")
         ),
         accent="success",
         action_label="Open delivery",
         route_type="courier_delivery",
         route_target_id=str(delivery.id),
     )
+    from app.services.delivery_notifications import tell_rider_found
+
+    tell_rider_found(db, delivery)
     return delivery
 
 
-def unassign_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: str) -> Delivery:
+#: Who took it off them, as the rider reads it.
+_MOVED_BY = {
+    "admin": "ODOS dispatch moved",
+    "vendor": "The shop moved",
+    "system": "You hadn't reached the shop in time, so we moved",
+}
+
+
+def unassign_delivery(
+    db: Session, actor: User | None, delivery_id: uuid.UUID, reason: str, *, actor_type: str = "admin"
+) -> Delivery:
     delivery = _lock_delivery(db, delivery_id)
     if delivery.courier_id is None or delivery.status not in UNASSIGNABLE_STATUSES:
         raise HTTPException(
@@ -194,8 +245,8 @@ def unassign_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: 
         db,
         delivery,
         "unassign",
-        actor_type="admin",
-        actor_user_id=admin.id,
+        actor_type=actor_type,
+        actor_user_id=actor.id if actor else None,
         context={"courier_id": str(delivery.courier_id), "reason": reason},
     )
     delivery.courier_id = None
@@ -205,7 +256,14 @@ def unassign_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: 
         order.courier_assigned_at = None
     db.flush()
     if not _closed_order(delivery):
-        open_offer(db, delivery, actor=admin, actor_type="admin")
+        offer = open_offer(db, delivery, actor=actor, actor_type=actor_type)
+        if courier is not None:
+            # To someone else, then: the one it was taken from isn't asked again.
+            from app.controllers.courier_controller import _record_decline
+
+            _record_decline(db, courier.user, courier, offer, "handed_back")
+            db.flush()
+            widen_if_all_said_no(db, offer)
 
     if courier is not None:
         notify_user(
@@ -214,8 +272,9 @@ def unassign_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: 
             kind="courier_delivery_unassigned",
             title="Delivery taken off you",
             body=(
-                f"ODOS dispatch moved order #{order.order_number if order else ''} to another "
-                f"rider. Reason: {reason}"
+                f"{_MOVED_BY.get(actor_type, _MOVED_BY['admin'])} order "
+                f"#{order.order_number if order else ''} to another rider."
+                + (f" Reason: {reason}" if actor_type != "system" else "")
             ),
             accent="warning",
             route_type="courier_delivery",

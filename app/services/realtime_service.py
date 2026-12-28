@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
@@ -10,16 +11,40 @@ from fastapi.encoders import jsonable_encoder
 class RealtimeConnectionManager:
     def __init__(self) -> None:
         self._connections: dict[str, set[WebSocket]] = defaultdict(set)
+        #: Which sign-in opened each connection, so signing out closes it.
+        self._sessions: dict[WebSocket, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    async def connect(self, user_id: str, websocket: WebSocket) -> None:
+    async def connect(self, user_id: str, websocket: WebSocket, session_key: str | None = None) -> None:
         await websocket.accept()
         self._connections[user_id].add(websocket)
+        if session_key:
+            self._sessions[websocket] = session_key
+
+    async def _close(self, user_id: str, session_key: str | None) -> None:
+        for websocket in list(self._connections.get(user_id, set())):
+            if session_key is not None and self._sessions.get(websocket) != session_key:
+                continue
+            # Off the list first: nothing more is sent, however slow the close is.
+            self.disconnect(user_id, websocket)
+            with contextlib.suppress(Exception):
+                await websocket.close(code=4401, reason="Signed out")
+
+    def close_session_sync(self, user_id: str, session_key: str) -> None:
+        """End the connections one sign-in holds open."""
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(self._close(user_id, session_key), self._loop)
+
+    def close_user_sync(self, user_id: str) -> None:
+        """End every connection this account holds open."""
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(self._close(user_id, None), self._loop)
 
     def disconnect(self, user_id: str, websocket: WebSocket) -> None:
+        self._sessions.pop(websocket, None)
         sockets = self._connections.get(user_id)
         if not sockets:
             return

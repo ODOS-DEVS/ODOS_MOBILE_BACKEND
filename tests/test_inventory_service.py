@@ -65,6 +65,31 @@ def test_mark_out_of_stock_skips_suspended():
     assert product.status == "suspended"
 
 
+def test_selling_out_does_not_unhide_a_hidden_product():
+    product = _product(stock=0, status="hidden", is_active=False)
+    assert mark_product_out_of_stock(product) is False
+    assert product.status == "hidden"
+
+
+@pytest.mark.parametrize(
+    ("status", "hidden_by", "stock", "expected"),
+    [
+        (OUT_OF_STOCK_STATUS, None, 4, "active"),
+        (OUT_OF_STOCK_STATUS, None, 0, OUT_OF_STOCK_STATUS),
+        (OUT_OF_STOCK_STATUS, "admin", 4, "hidden"),
+        (OUT_OF_STOCK_STATUS, "vendor", 4, "hidden"),
+        ("hidden", "vendor", 4, "hidden"),
+        ("pending", None, 4, "pending"),
+        ("suspended", None, 4, "suspended"),
+    ],
+)
+def test_restocking_only_undoes_selling_out(status, hidden_by, stock, expected):
+    product = _product(stock=stock, status=status, is_active=False, hidden_by=hidden_by)
+    apply_inventory_side_effects(MagicMock(), product, previous_stock=0)
+    assert product.status == expected
+    assert product.is_active is (expected == "active")
+
+
 @patch("app.services.inventory_service._notify_vendor_inventory")
 def test_crossing_to_low_stock_notifies(notify_mock):
     db = MagicMock()

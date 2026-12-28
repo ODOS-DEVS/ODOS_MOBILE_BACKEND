@@ -37,7 +37,8 @@ from app.models import (
     DeliveryStatus,
     User,
 )
-from app.services.delivery_settlement_service import lock_courier_wallet
+from app.models.courier import COURIER_SUSPENDED
+from app.services.delivery_settlement_service import KIND_FAILED_TRIP, lock_courier_wallet
 from app.services.finance_math import round_money
 from app.services.money_text import cedis
 
@@ -114,6 +115,20 @@ def earnings_between(
         day = delivery.delivered_at.astimezone(UTC).date()
         amount, count = per_day.get(day, (0.0, 0))
         per_day[day] = (amount + pay, count + 1)
+    # Trips the customer's side ended pay too, but they aren't deliveries.
+    trips = db.scalars(
+        select(CourierWalletTransaction).where(
+            CourierWalletTransaction.courier_id == courier.id,
+            CourierWalletTransaction.kind == KIND_FAILED_TRIP,
+            CourierWalletTransaction.created_at >= start,
+            CourierWalletTransaction.created_at < end,
+        )
+    ).all()
+    for trip in trips:
+        total += float(trip.amount)
+        day = trip.created_at.astimezone(UTC).date()
+        amount, count = per_day.get(day, (0.0, 0))
+        per_day[day] = (amount + float(trip.amount), count)
     return round_money(total), round_money(bonus), len(rows), per_day
 
 
@@ -127,6 +142,7 @@ def wallet_summary(db: Session, courier: Courier) -> dict:
         # be withdrawn.
         "withdrawable": max(balance, 0.0),
         "pending_withdrawals": pending,
+        "minimum_withdrawal": float(settings.courier_withdrawal_minimum),
     }
 
 
@@ -341,7 +357,12 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
         user,
         kind="withdrawal_requested",
         title="Withdrawal request submitted",
-        body=f"We've queued your {cedis(amount)} withdrawal for review.",
+        body=(
+            f"We've queued your {cedis(amount)} withdrawal for review."
+            if courier.status != COURIER_SUSPENDED
+            else f"We have your request for {cedis(amount)}. Your account is suspended, so ODOS checks it "
+            "before paying. The money is still yours."
+        ),
         icon="cash-outline",
         accent="neutral",
         action_label="View earnings",
@@ -375,6 +396,9 @@ def _admin_item(db: Session, request: CourierWithdrawalRequest, *, show_number: 
             courier_id=request.courier_id,
             full_name=rider.full_name if rider else None,
             phone_number=rider.phone_number if rider else None,
+        ),
+        rider_suspended_reason=(
+            (courier.suspended_reason or "Suspended") if courier and courier.status == "suspended" else None
         ),
         network=request.payout_provider_code,
         account_name=request.payout_account_name,
@@ -440,6 +464,15 @@ def _lock_request(db: Session, request_id: uuid.UUID) -> CourierWithdrawalReques
     return request
 
 
+def _not_your_own(db: Session, admin: User, request: CourierWithdrawalRequest) -> None:
+    courier = db.get(Courier, request.courier_id)
+    if courier is not None and courier.user_id == admin.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This is your own payout. Another administrator has to handle it.",
+        )
+
+
 def _tell_rider(db: Session, request: CourierWithdrawalRequest, title: str, body: str, accent: str) -> None:
     from app.services.delivery_notifications import notify_user
 
@@ -481,12 +514,25 @@ def _audit(db: Session, admin: User, action: str, request: CourierWithdrawalRequ
     )
 
 
+def _suspended(db: Session, request: CourierWithdrawalRequest) -> bool:
+    courier = db.get(Courier, request.courier_id)
+    return courier is not None and courier.status == COURIER_SUSPENDED
+
+
 def admin_approve(db: Session, admin: User, request_id: uuid.UUID, note: str | None = None):
     request = _lock_request(db, request_id)
+    _not_your_own(db, admin, request)
     if request.status != "pending":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Only a pending payout can be approved (this one is {request.status}).",
+        )
+    # What a rider earned stays theirs. While they're suspended it waits for
+    # someone to say, in writing, why it can go out.
+    if _suspended(db, request) and not (note or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This rider is suspended. Add a note saying why the payout can go out.",
         )
     before = request.status
     request.status = "approved"
@@ -558,6 +604,12 @@ def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: 
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Only a pending or approved payout can be marked paid (this one is {request.status}).",
+        )
+    _not_your_own(db, admin, request)
+    if request.status == "pending" and _suspended(db, request):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This rider is suspended. Approve the payout with a note before you send it.",
         )
     before = request.status
     wallet = db.scalar(

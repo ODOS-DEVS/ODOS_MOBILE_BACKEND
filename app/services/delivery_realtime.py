@@ -57,8 +57,12 @@ def queue_status_changed(db: Session, delivery, previous: str | None, current: s
         logger.exception("Could not queue delivery status event")
 
 
-def queue_offered(db: Session, offer) -> None:
-    _outbox(db).append(("offered", offer.id))
+def queue_offered(db: Session, offer, *, again: bool = False, already_rung: list[str] | None = None) -> None:
+    """`again` is another round of an offer riders have already been pushed: open
+    apps show it, but phones don't ring every minute. When the round also reaches
+    new riders, `already_rung` lists the couriers who had it, and only the new
+    ones ring."""
+    _outbox(db).append(("offered", offer.id, again, already_rung))
 
 
 def queue_offer_closed(db: Session, offer_id) -> None:
@@ -67,6 +71,19 @@ def queue_offer_closed(db: Session, offer_id) -> None:
 
 def queue_assigned(db: Session, delivery, *, by: str) -> None:
     _outbox(db).append(("assigned", delivery.id, by))
+
+
+def queue_push(db: Session, user, *, title: str, body: str, data: dict) -> None:
+    """Sent once this transaction commits, so a slow Expo never holds its locks
+    and nobody hears about something that was rolled back."""
+    _outbox(db).append(
+        ("push", {"user_id": user.id, "token": user.expo_push_token, "title": title, "body": body, "data": data})
+    )
+
+
+def queue_called_off(db: Session, delivery, user_id, *, title: str, body: str) -> None:
+    """The order closed while a rider was on the way: their phone has to ring, not just the inbox."""
+    _outbox(db).append(("called_off", delivery.id, user_id, title, body))
 
 
 def queue_code_locked(db: Session, delivery, which: str) -> None:
@@ -103,6 +120,21 @@ def offered_payload(db: Session, offer) -> dict:
     from app.controllers.courier_controller import _serialize_offer
 
     return _serialize_offer(db, offer).model_dump(mode="json")
+
+
+def _refused_by(db: Session, offer) -> set:
+    """Riders this offer is hidden from, such as the one who just handed the delivery back."""
+    from app.models import DeliveryEvent
+
+    return set(
+        db.scalars(
+            select(DeliveryEvent.actor_user_id).where(
+                DeliveryEvent.delivery_id == offer.delivery_id,
+                DeliveryEvent.event == "offer_declined",
+                DeliveryEvent.context["offer_id"].astext == str(offer.id),
+            )
+        )
+    )
 
 
 def offer_closed_payload(offer) -> dict:
@@ -170,18 +202,20 @@ def delivery_audience(db: Session, delivery, cache: dict) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-def eligible_riders(db: Session, vendor_scope: str | None):
+def eligible_riders(db: Session, vendor_scope: str | None, invited: list[str] | None = None):
     """Online, active riders who would see an offer with this scope in their
     pool: the shop's own riders for a vendor-scoped offer, ODOS riders for a
-    pool offer."""
+    pool offer, and of those only the ones `invited` so far."""
     from app.models import Courier, User
     from app.models.courier import COURIER_ACTIVE
 
     stmt = (
-        select(Courier.user_id, User.expo_push_token, User.allow_notifications)
+        select(Courier.id, Courier.user_id, User.expo_push_token, User.allow_notifications)
         .join(User, User.id == Courier.user_id)
-        .where(Courier.is_online.is_(True), Courier.status == COURIER_ACTIVE)
+        .where(Courier.is_online.is_(True), Courier.status == COURIER_ACTIVE, User.is_active.is_(True))
     )
+    if invited is not None:
+        stmt = stmt.where(Courier.id.in_(invited))
     stmt = (
         stmt.where(Courier.vendor_id == vendor_scope)
         if vendor_scope
@@ -222,18 +256,31 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
                 offer = db.get(DeliveryOffer, item[1])
                 if offer is None or offer.status != "open":
                     continue
-                riders = eligible_riders(db, offer.vendor_id)
+                refused = _refused_by(db, offer)
+                if offer.vendor_id is None and (delivery := db.get(Delivery, offer.delivery_id)):
+                    from app.services.rider_matching import own_interest
+
+                    refused |= own_interest(db, delivery)
+                riders = [
+                    r
+                    for r in eligible_riders(db, offer.vendor_id, offer.invited_courier_ids)
+                    if r.user_id not in refused
+                ]
                 if not riders:
                     continue
                 payload = offered_payload(db, offer)
                 messages.append(([str(r.user_id) for r in riders], DELIVERY_OFFERED, payload))
+                again, already_rung = (*item[2:], None, None)[:2]
+                if again and already_rung is None:
+                    continue
+                ringing = [r for r in riders if str(r.id) not in (already_rung or ())]
                 pay = payload.get("rider_pay_amount")
                 body = " → ".join(
                     part for part in (payload.get("pickup_name"), payload.get("dropoff_area")) if part
                 ) or "A delivery is waiting"
                 if pay is not None:
                     body = f"{body} · GH₵{float(pay):.2f}"
-                for rider in riders:
+                for rider in ringing:
                     if rider.expo_push_token and rider.allow_notifications:
                         pushes.append(
                             {
@@ -252,7 +299,7 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
                 offer = db.get(DeliveryOffer, item[1])
                 if offer is None:
                     continue
-                riders = eligible_riders(db, offer.vendor_id)
+                riders = eligible_riders(db, offer.vendor_id, offer.invited_courier_ids)
                 if riders:
                     messages.append(
                         (
@@ -275,6 +322,27 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
                             DELIVERY_ASSIGNED,
                             assigned_payload(delivery, by=item[2]),
                         )
+                    )
+            elif kind == "push":
+                pushes.append(item[1])
+            elif kind == "called_off":
+                from app.models import User
+
+                _, delivery_id, user_id, title, body = item
+                rider = db.get(User, user_id)
+                if rider is not None and rider.expo_push_token and rider.allow_notifications:
+                    pushes.append(
+                        {
+                            "user_id": rider.id,
+                            "token": rider.expo_push_token,
+                            "title": title,
+                            "body": body,
+                            "data": {
+                                "type": "delivery_cancelled",
+                                "routeType": "courier_delivery",
+                                "routeTargetId": str(delivery_id),
+                            },
+                        }
                     )
             elif kind == "code_locked":
                 delivery = db.get(Delivery, item[1])

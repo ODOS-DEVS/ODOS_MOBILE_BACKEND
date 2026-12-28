@@ -24,7 +24,7 @@ import secrets
 from datetime import UTC, datetime
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -96,6 +96,18 @@ def codes_match(expected: str | None, supplied: str | None) -> bool:
     # leaks that, never how many leading digits were right.
     return secrets.compare_digest(
         expected.encode("ascii", "ignore"), cleaned.encode("ascii", "ignore")
+    )
+
+
+def dropoff_failures(db: Session, delivery: Delivery) -> int:
+    """Wrong drop-off codes typed on this delivery since support last reset it."""
+    return int(
+        db.scalar(
+            select(func.coalesce(func.sum(DeliveryAttempt.code_failed_attempts), 0)).where(
+                DeliveryAttempt.delivery_id == delivery.id
+            )
+        )
+        or 0
     )
 
 
@@ -188,6 +200,11 @@ def dropoff_code_for_holder(db: Session, delivery: Delivery) -> str | None:
 
 
 def reset_dropoff_code(db: Session, delivery: Delivery) -> tuple[DeliveryAttempt, str] | None:
+    db.execute(
+        update(DeliveryAttempt)
+        .where(DeliveryAttempt.delivery_id == delivery.id)
+        .values(code_failed_attempts=0, code_locked_at=None)
+    )
     attempt = current_attempt(db, delivery)
     if attempt is None:
         return None
@@ -217,7 +234,7 @@ def code_state(db: Session, delivery: Delivery) -> dict:
         },
         DROPOFF: (
             {
-                "attempts_left": attempts_left(attempt.code_failed_attempts),
+                "attempts_left": attempts_left(dropoff_failures(db, delivery)),
                 "locked": attempt.code_locked_at is not None,
                 "locked_at": attempt.code_locked_at,
                 "attempt_number": attempt.attempt_number,

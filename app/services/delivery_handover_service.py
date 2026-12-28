@@ -144,6 +144,9 @@ def verify_pickup(db: Session, user: User, courier: Courier, delivery_id: uuid.U
             status_code=status.HTTP_409_CONFLICT,
             detail="The pickup code can only be checked while you're collecting this delivery.",
         )
+    from app.services.delivery_dispatch_service import refuse_while_cancellation_is_open
+
+    refuse_while_cancellation_is_open(order)
     if delivery.pickup_code_locked_at is not None:
         raise _locked(codes.PICKUP)
     expected = codes.unseal(delivery.pickup_code_cipher)
@@ -258,9 +261,12 @@ def verify_dropoff(
         )
     if not codes.codes_match(expected, code):
         attempt.code_failed_attempts = int(attempt.code_failed_attempts or 0) + 1
-        if attempt.code_failed_attempts >= codes.MAX_CODE_ATTEMPTS:
+        # Counted over every attempt: going away and coming back brings a new
+        # code, not five new guesses.
+        failed = codes.dropoff_failures(db, delivery)
+        if failed >= codes.MAX_CODE_ATTEMPTS:
             attempt.code_locked_at = datetime.now(UTC)
-        _refuse(db, delivery, codes.DROPOFF, attempt.code_failed_attempts, user=user)
+        _refuse(db, delivery, codes.DROPOFF, failed, user=user)
 
     now = datetime.now(UTC)
     _walk(db, delivery, ["arrive_at_customer", "begin_delivery_verification"], user)
@@ -309,6 +315,10 @@ def record_dropoff_photo(
             status_code=status.HTTP_409_CONFLICT,
             detail="A drop-off photo can only be taken once you've arrived at the customer.",
         )
+    if delivery.arrival_distance_m is None:
+        from app.services.delivery_settlement_service import note_arrival
+
+        note_arrival(delivery, courier)
     context = {"proof": "photo"}
     if note:
         context["note"] = note[:500]
@@ -320,7 +330,7 @@ def record_dropoff_photo(
     delivery.dropoff_photo_key = photo_key
     delivery.dropoff_photo_at = now
     delivery.failure_reason = "customer_unavailable"
-    delivery.failure_note = (note or "Left with photo proof")[:500]
+    delivery.failure_note = (note or "Photo taken at the address")[:500]
     delivery.attempt_count = (delivery.attempt_count or 0) + 1
     codes.end_dropoff_attempt(db, delivery, outcome="failed", reason="customer_unavailable")
 
@@ -331,8 +341,8 @@ def record_dropoff_photo(
         kind="delivery_customer_unavailable",
         title="Your rider couldn't reach you",
         body=(
-            f"The rider for order #{order.order_number} couldn't reach you and left a photo as "
-            "proof. If you have your order, confirm you received it from your order page."
+            f"The rider for order #{order.order_number} is at your address but couldn't reach you. "
+            "They still have your package. Please check your phone, or call them from your order page."
         ),
         icon="camera-outline",
         accent="warning",
@@ -348,6 +358,21 @@ def record_dropoff_photo(
 # --------------------------------------------------------------------------
 # Re-attempts and admin reset
 # --------------------------------------------------------------------------
+
+
+#: Visits to the customer before the package has to go back to the shop.
+MAX_VISITS = 3
+
+
+def refuse_another_attempt(db: Session, delivery: Delivery) -> None:
+    if codes.dropoff_failures(db, delivery) >= codes.MAX_CODE_ATTEMPTS:
+        raise _refusal("The delivery code is locked. Ask ODOS support to reset it before you try again.")
+    if int(delivery.attempt_count or 0) >= MAX_VISITS:
+        raise _refusal(f"You've tried {MAX_VISITS} times. Take the package back to the shop.")
+
+
+def _refusal(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
 def start_new_attempt(db: Session, delivery: Delivery, *, rider: User | None) -> None:

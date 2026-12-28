@@ -49,10 +49,9 @@ def _status_changed_to_closed(order) -> bool:
 def withdraw_deliveries(session: Session, orders) -> None:
     from datetime import UTC, datetime
 
-    from app.models import Delivery, DeliveryOffer, NotificationEvent
-    from app.models.courier import Courier
+    from app.models import Delivery, DeliveryOffer
     from app.models.delivery import TERMINAL_STATUSES
-    from app.services.delivery_state_machine import apply_transition, can_apply
+    from app.services.delivery_state_machine import can_apply
 
     by_id = {order.id: order for order in orders if order.id is not None}
     if not by_id:
@@ -79,32 +78,72 @@ def withdraw_deliveries(session: Session, orders) -> None:
                     order.order_number, order.status, delivery.id, delivery.status,
                 )
                 continue
-            courier_id = delivery.courier_id
-            apply_transition(
-                session,
-                delivery,
-                "cancel",
-                actor_type="system",
-                context={"reason": f"order {order.status}", "order_number": order.order_number},
-            )
-            if courier_id is not None:
-                courier = session.get(Courier, courier_id)
-                if courier is not None:
-                    session.add(
-                        NotificationEvent(
-                            user_id=courier.user_id,
-                            kind="delivery_cancelled",
-                            title="Delivery called off",
-                            body=(
-                                f"Order {order.order_number} was {order.status.replace('_', ' ')}. "
-                                "You don't need to collect it, and you're free to take other work."
-                            ),
-                            icon="truck",
-                            accent="warning",
-                            route_type="courier_delivery",
-                            route_target_id=str(delivery.id),
-                        )
-                    )
+            _call_off(session, delivery, order, order.status)
+
+
+def _call_off(session: Session, delivery, order, became: str) -> None:
+    """Cancel a delivery nobody has collected yet, and tell whoever was on the way."""
+    from app.models import NotificationEvent
+    from app.models.courier import Courier
+    from app.services.delivery_realtime import queue_called_off
+    from app.services.delivery_state_machine import apply_transition
+
+    courier = session.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    apply_transition(
+        session,
+        delivery,
+        "cancel",
+        actor_type="system",
+        context={"reason": f"order {became}", "order_number": order.order_number},
+    )
+    if courier is None:
+        return
+    title = "Delivery called off"
+    body = (
+        f"Order {order.order_number} was {became.replace('_', ' ')}. "
+        "You don't need to collect it, and you're free to take other work."
+    )
+    queue_called_off(session, delivery, courier.user_id, title=title, body=body)
+    session.add(
+        NotificationEvent(
+            user_id=courier.user_id,
+            kind="delivery_cancelled",
+            title=title,
+            body=body,
+            icon="truck",
+            accent="warning",
+            route_type="courier_delivery",
+            route_target_id=str(delivery.id),
+        )
+    )
+
+
+def call_off_package(session: Session, order, package) -> None:
+    """One shop's part was cancelled while others go on, so the order itself
+    never closes and the flush hook below never sees it."""
+    from datetime import UTC, datetime
+
+    from app.models import Delivery, DeliveryOffer
+    from app.models.delivery import TERMINAL_STATUSES
+    from app.services.delivery_state_machine import can_apply
+
+    if not package.store_id:
+        return
+    for delivery in session.scalars(
+        select(Delivery).where(
+            Delivery.order_id == order.id,
+            Delivery.vendor_id == package.store_id,
+            Delivery.status.not_in(TERMINAL_STATUSES),
+        )
+    ).all():
+        if not can_apply("cancel", delivery.status):
+            continue
+        for offer in session.scalars(
+            select(DeliveryOffer).where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+        ).all():
+            offer.status, offer.closed_reason = "closed", "order_closed"
+            offer.closed_at = datetime.now(UTC)
+        _call_off(session, delivery, order, "cancelled")
 
 
 def _before_flush(session: Session, _flush_context, _instances) -> None:

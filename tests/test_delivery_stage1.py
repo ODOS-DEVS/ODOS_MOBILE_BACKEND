@@ -512,7 +512,7 @@ def test_apply_reject_reapply_approve(db, client_as, make_user, rbac_admin):
     ).status_code == 409
 
 
-def test_invite_with_verified_phone_auto_approves_into_vendor_fleet(db, client_as, make_vendor, make_user):
+def test_accepting_an_invite_with_a_verified_phone_joins_the_shops_fleet(db, client_as, make_vendor, make_user):
     vendor_user, store = make_vendor()
     vendor_client = client_as(vendor_user)
     invite = vendor_client.post(
@@ -529,7 +529,11 @@ def test_invite_with_verified_phone_auto_approves_into_vendor_fleet(db, client_a
     result = client_as(applicant).post(
         "/api/courier/application", json=_application_body(phone="0245556677")
     ).json()
-    assert result["status"] == "approved"
+    # Asked first: a shop typing in a number decides nothing for its owner.
+    assert result["status"] == "pending" and result["vendor"] is None
+    assert result["invited_by"] == {"id": store.id, "name": store.title}
+    result = client_as(applicant).post("/api/courier/application/invite", json={"accept": True}).json()
+    assert result["status"] == "approved" and result["invited_by"] is None
     assert result["vendor"] == {"id": store.id, "name": store.title}
     courier = db.scalar(select(Courier).where(Courier.user_id == applicant.id))
     assert courier.vendor_id == store.id
@@ -554,6 +558,7 @@ def test_invite_match_with_unverified_phone_waits_for_review(db, client_as, make
     result = client_as(applicant).post(
         "/api/courier/application", json=_application_body(phone="0249990000")
     ).json()
+    result = client_as(applicant).post("/api/courier/application/invite", json={"accept": True}).json()
     assert result["status"] == "pending"
     assert result["vendor"]["id"] == store.id
     assert db.scalar(select(Courier).where(Courier.user_id == applicant.id)) is None
@@ -662,6 +667,9 @@ def test_pool_is_redacted_and_scoped(db, make_vendor, make_paid_order, make_ride
     for leaked in ("subtotal_amount", "total_amount", "dropoff_address", "customer_name",
                    "address_street", "dropoff_latitude"):
         assert leaked not in item  # H1, H2
+    # The shop's pin is public and drives the rider's Home map; the customer's never is.
+    assert (item["pickup_latitude"], item["pickup_longitude"]) == (store.latitude, store.longitude)
+    assert "dropoff_longitude" not in item
 
     vendor_seen = {o.id for o in list_delivery_pool(db, hybrid_rider_user)}
     assert scoped_offer.id in vendor_seen and pool_offer.id not in vendor_seen

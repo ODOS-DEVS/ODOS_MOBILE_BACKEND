@@ -136,8 +136,12 @@ def quote_refund(
     fee_rate = float(getattr(settings, "refund_gateway_fee_rate", 0.0) or 0.0)
     gateway_fee_withheld = round_money(gross_refund * fee_rate)
 
-    already = refunded_total(db, order)
-    payable = max(0.0, float(order.total_amount or 0) - already)
+    # Money on its way out counts as spent too, or cancelling one shop's part
+    # and then the rest pays the first part twice while it waits to be sent.
+    payable = max(0.0, float(order.total_amount or 0) - committed_total(db, order))
+    if vendor_user_id is not None:
+        # One shop's part never returns more than that part cost.
+        payable = min(payable, max(0.0, gross_refund - committed_total(db, order, vendor_user_id)))
     amount = round_money(min(gross_refund - gateway_fee_withheld, payable))
 
     return RefundQuote(
@@ -163,6 +167,17 @@ def refunded_total(db: Session, order: Order) -> float:
         )
     ).all()
     return round_money(sum(float(row.amount or 0) for row in rows))
+
+
+def committed_total(db: Session, order: Order, vendor_user_id=None) -> float:
+    """Refunds paid or being paid on this order, or on one shop's part of it."""
+    stmt = select(OrderRefund.amount).where(
+        OrderRefund.order_id == order.id,
+        OrderRefund.status.in_(["pending", "approved", "processing", "successful"]),
+    )
+    if vendor_user_id is not None:
+        stmt = stmt.where(OrderRefund.vendor_user_id == vendor_user_id)
+    return round_money(sum(float(amount or 0) for amount in db.scalars(stmt).all()))
 
 
 def open_refund_for(db: Session, order: Order, vendor_user_id=None) -> OrderRefund | None:

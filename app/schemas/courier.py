@@ -53,6 +53,26 @@ class CourierStatusUpdate(BaseModel):
 class CourierLocationUpdate(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
+    #: Degrees from north, 0 to 360.
+    heading: float | None = None
+    #: Metres a second.
+    speed: float | None = None
+    #: Metres.
+    accuracy: float | None = None
+    #: When the phone took the reading; now, if it doesn't say.
+    recorded_at: datetime | None = None
+
+    @field_validator("heading", "speed", "accuracy")
+    @classmethod
+    def _unknown_is_none(cls, value: float | None) -> float | None:
+        # Phones send -1 (or NaN) when standing still or unsure. That must
+        # not cost the rider the position itself.
+        return value if value is not None and 0 <= value < 100_000 else None
+
+    @field_validator("heading")
+    @classmethod
+    def _full_turn(cls, value: float | None) -> float | None:
+        return None if value is None else value % 360
 
 
 class DeliveryOfferRead(BaseModel):
@@ -64,11 +84,19 @@ class DeliveryOfferRead(BaseModel):
     vendor_id: str | None
     pickup_name: str | None
     pickup_area: str | None
+    #: The shop's map pin. Shops are public; the customer's pin is never here.
+    pickup_latitude: float | None = None
+    pickup_longitude: float | None = None
     dropoff_area: str | None
     item_count: int
     #: What this run pays the rider, frozen when the delivery was created.
     rider_pay_amount: OptionalPriceOut = None
     distance_km: float | None = None
+    #: Set on a very long trip: the pay counts only this many of its kilometres.
+    #: Said before they accept, so a rider can turn it down.
+    paid_km: float | None = None
+    #: The shop picked this rider; nobody else is being asked.
+    asked_for_you: bool = False
     status: str
     sla_deadline: datetime
     created_at: datetime
@@ -140,8 +168,19 @@ class DeliveryRead(BaseModel):
     attempt_count: int
     failure_reason: str | None
     rider_pay_amount: OptionalPriceOut = None
+    #: What the rider gets for bringing it back when the customer wasn't there.
+    #: Null when nothing is due: a shop's own rider, no pay set, or the rider's side.
+    failed_trip_pay: OptionalPriceOut = None
+    #: ODOS looks at this trip before paying it: the phone wasn't seen at the address.
+    failed_trip_pay_checked: bool = False
     distance_km: float | None = None
     fleet: str = "odos"
+    #: How the rider came to have it: "offer" (went out to riders and they took
+    #: it), "asked" (the shop picked them and they said yes), "shop" or "odos"
+    #: (given to them outright by either).
+    came_by: str | None = None
+    #: When it ended, however it ended. Null while it is still running.
+    finished_at: datetime | None = None
     offered_at: datetime | None
     accepted_at: datetime | None
     arrived_at_pickup_at: datetime | None
@@ -241,7 +280,7 @@ class CourierApplicationCreate(BaseModel):
     def _https_only(cls, value: str | None) -> str | None:
         # Stored and later opened by an admin: only links the upload service
         # issues, never javascript: or data: URLs.
-        if value is not None and not value.startswith(("https://", "http://")):
+        if value is not None and not value.startswith("https://"):
             raise ValueError("Upload the document first and send its link.")
         return value
 
@@ -265,6 +304,8 @@ class CourierApplicationRead(BaseModel):
     submitted_at: datetime
     reviewed_at: datetime | None
     vendor: NamedRef | None
+    #: The shop that invited this phone number, until the applicant answers.
+    invited_by: NamedRef | None = None
     #: Document kinds on file (id_front, id_back, licence, vehicle, selfie).
     documents: list[str] = []
 
@@ -275,6 +316,10 @@ class CourierApplicationRead(BaseModel):
 
 DocumentKind = Literal["id_front", "id_back", "licence", "vehicle", "selfie"]
 DOCUMENT_KINDS: tuple[str, ...] = ("id_front", "id_back", "licence", "vehicle", "selfie")
+
+
+class InviteAnswer(BaseModel):
+    accept: bool
 
 
 class CourierDocumentRead(BaseModel):
@@ -305,6 +350,8 @@ class WalletSummary(BaseModel):
     balance: PriceOut
     withdrawable: PriceOut
     pending_withdrawals: PriceOut
+    #: Smallest amount a withdrawal can be, so the app can say so up front.
+    minimum_withdrawal: PriceOut
 
 
 class CourierEarningsRead(BaseModel):

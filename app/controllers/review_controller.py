@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models import Order, Product, Review, User
 from app.schemas.review import ProductReviewRead, ReviewUpsert, UserReviewRead
+from app.services.safety_service import blocked_by
 
 
 def _build_user_display_name(user: User) -> str:
@@ -120,12 +121,14 @@ def list_product_reviews(
     product_id: str,
     *,
     limit: int = 20,
+    viewer: User | None = None,
 ) -> list[ProductReviewRead]:
+    statement = select(Review).where(Review.product_id == product_id, Review.is_hidden.is_(False))
+    if viewer is not None:
+        statement = statement.where(Review.user_id.not_in(blocked_by(viewer.id)))
     reviews = list(
         db.scalars(
-            select(Review)
-            .options(selectinload(Review.user))
-            .where(Review.product_id == product_id, Review.is_hidden.is_(False))
+            statement.options(selectinload(Review.user))
             .order_by(Review.updated_at.desc(), Review.created_at.desc())
             .limit(limit)
         ).all()

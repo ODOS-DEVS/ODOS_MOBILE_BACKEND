@@ -38,6 +38,7 @@ from app.services.delivery_dispatch_service import DELIVERY_MODES, MODE_OWN
 from app.services.delivery_zone_service import odos_delivery_available
 
 REMOVED_BY_VENDOR = "Removed by vendor"
+MAX_PENDING_INVITES = 30
 
 
 def active_rider_count(db: Session, store_id: str) -> int:
@@ -207,6 +208,17 @@ def create_vendor_rider_invite(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This number already belongs to one of your riders.",
             )
+
+    waiting = db.scalar(
+        select(func.count(VendorRiderInvite.id)).where(
+            VendorRiderInvite.vendor_id == store.id, VendorRiderInvite.status == INVITE_PENDING
+        )
+    )
+    if waiting >= MAX_PENDING_INVITES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You have {waiting} invites waiting for an answer. Revoke some before sending more.",
+        )
 
     invite = VendorRiderInvite(
         vendor_id=store.id,

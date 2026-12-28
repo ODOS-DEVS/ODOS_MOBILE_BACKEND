@@ -594,6 +594,18 @@ def confirm_delivery_by_customer(
             "This hasn't been dispatched yet — there's nothing to confirm.",
         )
 
+    from app.services.delivery_settlement_service import is_coming_back
+
+    # Confirming pays the shop, and this package is on its way back to it.
+    coming_back = [p for p in outstanding if is_coming_back(db, order, p)]
+    if len(not_dispatched) + len(coming_back) == len(outstanding):
+        raise _err(
+            "DELIVERY_COMING_BACK",
+            "The rider couldn't deliver this and is taking it back to the shop, so there's nothing to confirm. "
+            "If you do have it, contact ODOS support.",
+        )
+    outstanding = [p for p in outstanding if p not in coming_back]
+
     changed_wallet_vendor_ids: set[uuid.UUID] = set()
     for package in outstanding:
         # A package still being packed is skipped rather than rejected: on a
@@ -753,6 +765,10 @@ def send_auto_release_reminder(db: Session, order: Order, package: OrderPackage)
     """Idempotency guard is `delivery_reminder_sent_at IS NULL` in the
     caller's candidate query — this just performs the send + marks it sent
     in the same transaction so a crash between the two can't double-send."""
+    from app.services.delivery_settlement_service import odos_still_has_it
+
+    if odos_still_has_it(db, order, package):
+        return  # It isn't going to mark itself delivered.
     label = (
         package.store_name or f"Package {package.package_number}"
         if len(order.packages) > 1
@@ -826,6 +842,11 @@ def auto_release_package(db: Session, order_id, package_id) -> tuple[Order | Non
 
     now = datetime.now(UTC)
     if not is_eligible_for_auto_release(order, package, now):
+        return order, set()
+
+    from app.services.delivery_settlement_service import handover_is_failing, odos_still_has_it
+
+    if handover_is_failing(db, order, package) or odos_still_has_it(db, order, package):
         return order, set()
 
     label = (

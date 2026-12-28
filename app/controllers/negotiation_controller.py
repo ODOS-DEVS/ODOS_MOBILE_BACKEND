@@ -45,6 +45,7 @@ from app.services.negotiation_service import (
     validate_offer,
 )
 from app.services.push_service import build_push_data, send_expo_push_notification
+from app.services.safety_service import block_state, require_can_message
 
 logger = logging.getLogger(__name__)
 
@@ -244,8 +245,9 @@ def _notify(
             logger.exception("Failed to push negotiation update to %s", recipient_id)
 
 
-def _money(value: int, currency: str = "GHS") -> str:
-    return f"{currency} {value:,}"
+def _money(value: float, currency: str = "GHS") -> str:
+    symbol = "GH₵" if currency == "GHS" else f"{currency} "
+    return f"{symbol}{value:,.2f}".removesuffix(".00")
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +346,9 @@ def start_negotiation(db: Session, user: User, payload) -> NegotiationRead:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You cannot negotiate on your own product.",
         )
+
+    # Offers travel through the chat, so a block stops them too.
+    require_can_message(db, user.id, product.vendor_user_id)
 
     validate_offer(product, unit_price=payload.unit_price, quantity=payload.quantity)
 
@@ -447,6 +452,7 @@ def counter_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) -
     negotiation = _load(db, negotiation_id)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
+    require_can_message(db, user.id, _counterparty_id(negotiation, role))
     product = _require_product(db, negotiation)
 
     pending = latest_pending_offer(negotiation)
@@ -523,6 +529,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
     negotiation = _load(db, negotiation_id)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
+    require_can_message(db, user.id, _counterparty_id(negotiation, role))
     product = _require_product(db, negotiation)
 
     pending = latest_pending_offer(negotiation)
@@ -625,6 +632,9 @@ def reject_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) ->
     db.commit()
 
     negotiation = _load(db, negotiation_id)
+    # Closing an offer is always allowed; telling somebody blocked about it isn't.
+    if not block_state(db, user.id, _counterparty_id(negotiation, role)).can_message:
+        return serialize_negotiation(db, negotiation)
     product = db.get(Product, negotiation.product_id)
     note = (payload.message or "").strip() if payload else ""
     _notify(

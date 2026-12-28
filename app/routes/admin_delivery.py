@@ -34,6 +34,7 @@ from app.schemas.admin_delivery import (
     ApplicationDetail,
     ApplicationListItem,
     AssignRequest,
+    ConfirmReturnRequest,
     DeliveryDetail,
     DeliveryListItem,
     DeliveryOverview,
@@ -42,10 +43,13 @@ from app.schemas.admin_delivery import (
     QuoteRead,
     QuoteRequest,
     ReasonRequest,
+    ReportLostRequest,
     ResetCodeRequest,
+    RiderCandidates,
     RiderDetail,
     RiderListItem,
     RiderPayoutItem,
+    TripPayDecision,
     VendorFleetItem,
     VendorFleetUpdate,
     ZoneCreate,
@@ -133,6 +137,24 @@ def post_assign(delivery_id: uuid.UUID, payload: AssignRequest, admin: CanAssign
     return desk.assign(db, admin, delivery_id, payload.courier_id, payload.note)
 
 
+@router.get("/deliveries/{delivery_id}/candidates", response_model=RiderCandidates)
+def get_candidates(delivery_id: uuid.UUID, _: CanAssign, db: DB):
+    """Free riders for this delivery, the one who would reach the shop soonest first."""
+    return desk.rider_candidates(db, delivery_id)
+
+
+@router.post("/deliveries/{delivery_id}/report-lost", response_model=DeliveryDetail)
+def post_report_lost(delivery_id: uuid.UUID, payload: ReportLostRequest, admin: CanManageRiders, db: DB):
+    """The package isn't coming back: refund the shopper, pay the rider nothing."""
+    return desk.report_lost(db, admin, delivery_id, payload.reason, suspend=payload.suspend_rider, pay_shop=payload.pay_shop)
+
+
+@router.post("/deliveries/{delivery_id}/trip-pay", response_model=DeliveryDetail)
+def post_trip_pay(delivery_id: uuid.UUID, payload: TripPayDecision, admin: CanManageRiders, db: DB):
+    """Decide a failed trip's pay when the rider's phone wasn't seen at the address."""
+    return desk.decide_trip_pay(db, admin, delivery_id, pay=payload.pay, note=payload.note)
+
+
 @router.post("/deliveries/{delivery_id}/unassign", response_model=DeliveryDetail)
 def post_unassign(delivery_id: uuid.UUID, payload: ReasonRequest, admin: CanAssign, db: DB):
     return desk.unassign(db, admin, delivery_id, payload.reason)
@@ -141,6 +163,17 @@ def post_unassign(delivery_id: uuid.UUID, payload: ReasonRequest, admin: CanAssi
 @router.post("/deliveries/{delivery_id}/cancel", response_model=DeliveryDetail)
 def post_cancel(delivery_id: uuid.UUID, payload: ReasonRequest, admin: CanAssign, db: DB):
     return desk.cancel(db, admin, delivery_id, payload.reason)
+
+
+@router.post("/deliveries/{delivery_id}/confirm-return", response_model=DeliveryDetail)
+def post_confirm_return(
+    delivery_id: uuid.UUID,
+    admin: CanAssign,
+    db: DB,
+    payload: ConfirmReturnRequest,
+):
+    """The package is back at the shop, for a shop that can't confirm it."""
+    return desk.confirm_return(db, admin, delivery_id, payload.note)
 
 
 @router.post("/deliveries/{delivery_id}/reset-code", response_model=DeliveryDetail)

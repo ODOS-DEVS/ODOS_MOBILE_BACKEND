@@ -199,14 +199,15 @@ def vendor_allocation_map(
         if vendor_scope and vendor_user_id not in vendor_scope:
             continue
         discount_share = discount_shares.get(vendor_user_id, 0.0)
-        gross_amount = max(subtotal - discount_share, 0.0)
-        commission_amount = gross_amount * effective_commission_rate
+        # Rounded in turn, so what the shop is shown adds up to the pesewa.
+        gross_amount = round_money(max(subtotal - discount_share, 0.0))
+        commission_amount = round_money(gross_amount * effective_commission_rate)
         net_amount = max(gross_amount - commission_amount, 0.0)
         allocations[vendor_user_id] = {
             "subtotal": round_money(subtotal),
             "discount_share": round_money(discount_share),
-            "gross_amount": round_money(gross_amount),
-            "commission_amount": round_money(commission_amount),
+            "gross_amount": gross_amount,
+            "commission_amount": commission_amount,
             "net_amount": round_money(net_amount),
         }
 

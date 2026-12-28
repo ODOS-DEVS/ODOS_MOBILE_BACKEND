@@ -64,7 +64,7 @@ from app.services.package_pricing_service import (
     packages_shipping_total,
     quote_packages,
 )
-from app.services.pricing_service import compute_server_subtotal
+from app.services.pricing_service import compute_server_subtotal, line_key
 from app.services.promotion_engine import calculate_best_discount
 from app.services.push_service import (
     build_push_data,
@@ -304,15 +304,18 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
     #
     # Read from the same set the catalogue filters on, so "sellable" means one
     # thing across the system rather than two that drift.
-    sellable_store_ids = set(
-        db.scalars(
-            select(Store.id).where(
+    #
+    # A shop on vacation is still shown, but takes no new orders.
+    sellable = {
+        store.id: store.is_on_vacation
+        for store in db.execute(
+            select(Store.id, Store.is_on_vacation).where(
                 Store.id.in_({p.store_id for p in products.values() if p.store_id}),
                 Store.status.in_(SELLABLE_STORE_STATUSES),
                 Store.deleted_at.is_(None),
             )
         ).all()
-    )
+    }
 
     for item in items:
         product = products.get(item.product_id)
@@ -329,10 +332,18 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         # Deliberately the same wording as an unavailable product. Whose shop
         # was suspended, and why, is not a shopper's business -- and it is the
         # same outcome for them either way.
-        if product.store_id not in sellable_store_ids:
+        if product.store_id not in sellable:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{product.title or item.title} is no longer available.",
+            )
+        if sellable[product.store_id]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"The shop selling {product.title or item.title} is on vacation and isn't "
+                    "taking orders right now. Remove it to check out."
+                ),
             )
         if product.stock < item.quantity:
             remaining = max(product.stock, 0)
@@ -471,7 +482,7 @@ def prepare_order_for_checkout(
         ) from exc
 
     for item in payload.items:
-        pricing = resolved_prices.get(item.product_id)
+        pricing = resolved_prices.get(line_key(item))
         if pricing and abs(pricing.sale_price - item.unit_price) > 0.01:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -592,6 +603,9 @@ def prepare_order_for_checkout(
             else None
         ),
     )
+    from app.services.delivery_zone_service import dropoff_pin_for_order
+
+    order.address_latitude, order.address_longitude = dropoff_pin_for_order(db, order)
 
     for item in payload.items:
         line_total = round(item.unit_price * item.quantity, 2)
@@ -599,7 +613,7 @@ def prepare_order_for_checkout(
         product_snapshot = product_snapshot_map.get(item.product_id, {})
         image_url = item.image_url or product_snapshot.get("image_url")
         image_key = item.image_key or product_snapshot.get("image_key")
-        item_pricing = resolved_prices.get(item.product_id)
+        item_pricing = resolved_prices.get(line_key(item))
         order.items.append(
             OrderItem(
                 product_id=item.product_id,
@@ -969,6 +983,15 @@ def _why_the_price_differs(db: Session, user: User, item, pricing) -> str:
     latest = mine[0]
     if latest.status == AgreementStatus.USED.value:
         return f"The agreed price for {title} has already been used on another order."
+    agreed_for = (latest.selected_color or None, latest.selected_size or None)
+    if (
+        latest.status == AgreementStatus.ACCEPTED.value
+        and latest.expires_at > datetime.now(UTC)
+        and agreed_for != line_key(item)[1:]
+    ):
+        words = ", ".join(part for part in agreed_for if part)
+        return (f"The agreed price for {title} is only for {words or 'the option you agreed on'}. "
+                "Remove this one from your cart and add it again at the current price.")
     if latest.status in (AgreementStatus.EXPIRED.value, AgreementStatus.ACCEPTED.value):
         return f"The agreed price for {title} has expired. Remove it from your cart and add it again."
     return f"The agreed price for {title} is no longer available."
@@ -1024,7 +1047,7 @@ def list_orders(db: Session, user: User) -> list[Order]:
                 selectinload(Order.timeline),
                 selectinload(Order.packages),
             )
-            .where(Order.user_id == user.id)
+            .where(Order.user_id == user.id, Order.hidden_at.is_(None))
             .order_by(Order.placed_at.desc(), Order.created_at.desc())
         ).all()
     )
@@ -1126,7 +1149,7 @@ def create_return_request(
             detail=(
                 "You've already returned or exchanged the maximum quantity for this item."
                 if remaining_returnable_quantity <= 0
-                else f"You can request at most {remaining_returnable_quantity} more unit(s) of this item."
+                else f"You can return at most {remaining_returnable_quantity} more of this item."
             ),
         )
 
@@ -1457,6 +1480,9 @@ def submit_order_delivery_rating(
 
     order.delivery_rating = rating
     order.delivery_rated_at = datetime.now(UTC)
+    from app.services.courier_rating_service import refresh_ratings_for_order
+
+    refresh_ratings_for_order(db, order)
     db.commit()
     db.refresh(order)
     return order
@@ -1470,6 +1496,10 @@ def request_order_reschedule(
     package_id=None,
 ) -> Order:
     order = get_order(db, user, order_id)
+    from app.services.delivery_lifecycle_service import _lock_order_by_id
+    from app.services.delivery_settlement_service import odos_still_has_it
+
+    order = _lock_order_by_id(db, order.id)
 
     # Checked against the packages rather than the order roll-up: on a
     # multi-shop order, one bag being out for delivery is reason enough to let
@@ -1490,6 +1520,14 @@ def request_order_reschedule(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Reschedule requests are only available while an order is out for delivery.",
+        )
+
+    if any(odos_still_has_it(db, order, target) for target in targets):
+        # The rider is holding it. Putting it back "at the shop" here would stop
+        # every clock while it is still out.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your rider already has this package. Call them from your order page to agree a time.",
         )
 
     # Throttled per package, so asking Kofi to come back later doesn't lock
@@ -1568,5 +1606,7 @@ def delete_order(db: Session, user: User, order_id: str) -> None:
             detail="Only cancelled orders can be removed.",
         )
 
-    db.delete(order)
+    # Out of the shopper's list, not out of the records: refunds, the timeline and
+    # the proof of what a rider did hang off this row.
+    order.hidden_at = order.hidden_at or datetime.now(UTC)
     db.commit()

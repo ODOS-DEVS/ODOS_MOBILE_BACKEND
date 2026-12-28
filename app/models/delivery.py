@@ -233,6 +233,20 @@ class Delivery(Base):
     dropoff_photo_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: When the shopper was told the rider is close. Once per delivery.
+    nearby_notified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    #: How far the phone was from the customer's pin when the rider said they had
+    #: arrived. Null without a pin or a recent position.
+    arrival_distance_m: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Pay for a failed trip that needs a person to look at it:
+    #: null | 'pending' | 'paid' | 'refused'.
+    failed_trip_review: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    late_pickup_warned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

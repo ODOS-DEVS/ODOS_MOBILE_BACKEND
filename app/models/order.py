@@ -163,6 +163,11 @@ class Order(Base):
     address_street: Mapped[str] = mapped_column(String(255), nullable=False)
     address_city: Mapped[str] = mapped_column(String(120), nullable=False)
     address_region: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: The address's map pin as it was at checkout, if it had one.
+    address_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    address_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: The shopper removed this cancelled order from their list.
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     payment_type: Mapped[str] = mapped_column(String(30), nullable=False)
     payment_label: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -693,6 +698,11 @@ class OrderPackage(Base):
     #: "Free delivery (over GH₵299)" rather than a bare 0.00.
     delivery_fee_waived: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+    #: What the shop pays towards an ODOS delivery it chose to give away or
+    #: discount, fixed at checkout. See package_pricing_service.
+    shop_delivery_share: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0, server_default="0"
     )
     # not_eligible | eligible | settled | held
     settlement_status: Mapped[str] = mapped_column(

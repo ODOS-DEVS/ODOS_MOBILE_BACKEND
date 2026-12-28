@@ -224,15 +224,9 @@ def _give_back(db: Session, order: Order, *, note: str) -> None:
             reference_id=str(order.id),
             note=note,
         )
-        # Taking the last unit auto-hides a product as out_of_stock (only the
-        # inventory service sets that status). With stock reserved at checkout
-        # an abandoned checkout would otherwise leave a live listing hidden
-        # until the vendor noticed and republished it. Suspended, pending and
-        # vendor-hidden products are left exactly as they are.
-        if product.status == "out_of_stock" and int(product.stock or 0) > 0:
-            product.status = "active"
-            product.is_active = True
-            changed = True
+        # A listing the abandoned checkout sold out is back on sale by now:
+        # record_stock_change relists it. Suspended, pending and hidden
+        # products are left exactly as they are.
         if changed:
             broadcast_catalog_product_change(product)
 
@@ -294,7 +288,7 @@ def order_holds_inventory(order: Order) -> bool:
     return False
 
 
-def release_order_inventory(db: Session, order: Order, *, note: str) -> bool:
+def release_order_inventory(db: Session, order: Order, *, note: str, back_at_shop: bool = False) -> bool:
     """Give back what this order holds, exactly once. Returns whether anything moved.
 
     Callers hold the order row lock (cancellation `_load`, the expiry sweep's
@@ -307,7 +301,7 @@ def release_order_inventory(db: Session, order: Order, *, note: str) -> bool:
         if order.inventory_state is None:
             order.inventory_state = RELEASED
         return False
-    if st.vendor_stage(order) in st.AFTER_DISPATCH:
+    if st.vendor_stage(order) in st.AFTER_DISPATCH and not back_at_shop:
         # Goods have left the shelf; they come back through a return, not here.
         return False
     _give_back(db, order, note=note)

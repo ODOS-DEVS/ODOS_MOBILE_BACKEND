@@ -10,15 +10,18 @@ from app.controllers.voucher_controller import (
     list_store_vouchers,
     list_user_vouchers,
     preview_voucher,
+    redeem_voucher_code,
     suggest_vouchers,
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import limit_voucher_code
 from app.models import User
 from app.schemas.voucher import (
     PromotionCalculateRead,
     PromotionCalculateRequest,
     StoreVoucherRead,
+    VoucherCodeRequest,
     VoucherPreviewRead,
     VoucherPreviewRequest,
     VoucherSuggestionsRequest,
@@ -49,6 +52,16 @@ def get_my_vouchers(
     db: Session = Depends(get_db),
 ):
     return list_user_vouchers(db, current_user)
+
+
+@router.post("/redeem", response_model=VoucherWalletRead)
+def post_redeem_code(
+    payload: VoucherCodeRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    limit_voucher_code(current_user)
+    return redeem_voucher_code(db, current_user, payload.code)
 
 
 @router.post("/{voucher_id}/claim", response_model=VoucherWalletRead, status_code=status.HTTP_201_CREATED)

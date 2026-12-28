@@ -139,6 +139,11 @@ def compute_rider_pay(zone: DeliveryZone | None, distance_km: Decimal | None) ->
     per_km = money(zone.rider_per_km)
     minimum = money(zone.rider_min_pay)
     km = distance_km if distance_km is not None else Decimal("0")
+    # The customer's pin is whatever the customer says it is, so a wrong one, or
+    # one put in the next region on purpose, must not set the pay on its own.
+    furthest = Decimal(str(settings.rider_pay_max_km))
+    capped = km > furthest
+    km = min(km, furthest)
     distance_part = (per_km * km).quantize(_CENT, rounding=ROUND_HALF_UP)
     subtotal = base + distance_part
     top_up = max(Decimal("0.00"), minimum - subtotal)
@@ -150,6 +155,7 @@ def compute_rider_pay(zone: DeliveryZone | None, distance_km: Decimal | None) ->
         "zone_id": str(zone.id),
         "distance_km": float(distance_km) if distance_km is not None else None,
         "distance_known": distance_km is not None,
+        "distance_capped": capped,
         "base": float(base),
         "per_km": float(per_km),
         "distance": float(distance_part),
@@ -177,11 +183,13 @@ def quote(
 def dropoff_pin_for_order(db: Session, order) -> tuple[float | None, float | None]:
     """Best available map pin for an order's drop-off.
 
-    Orders snapshot the typed address but not coordinates, so this looks for the
-    shopper's saved address with the same street and city that carries a pin.
-    A guess is never invented: no match means no pin, and pay falls back to the
-    zone minimum.
+    The pin taken at checkout when there is one. Older orders have only the typed
+    address, so for those this looks for the shopper's saved address with the
+    same street and city. A guess is never invented: no match means no pin, and
+    pay falls back to the zone minimum.
     """
+    if order.address_latitude is not None and order.address_longitude is not None:
+        return order.address_latitude, order.address_longitude
     if order.user_id is None:
         return None, None
     row = db.execute(

@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 from fastapi import status as http_status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -38,8 +38,9 @@ from app.models import (
     User,
 )
 from app.models.courier import COURIER_ACTIVE
-from app.services.delivery_state_machine import apply_transition
+from app.services.delivery_state_machine import apply_transition, can_apply
 from app.services.delivery_zone_service import dropoff_pin_for_order, freeze_rider_pay
+from app.services.rider_matching import candidates, next_round
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +53,11 @@ DELIVERY_MODES = (MODE_OWN, MODE_ODOS, MODE_HYBRID)
 FLEET_ODOS = "odos"
 FLEET_VENDOR = "vendor"
 
-#: How long a rider has to claim an offer before the sweep retires it and the
-#: delivery goes back to pending_assignment for admin attention. The value the
-#: courier controller previously carried as OFFER_SLA_MINUTES, now applied
-#: rather than merely declared.
+#: How long a rider has to answer an offer. Unanswered, the same offer is put
+#: up again (so whoever declined it isn't asked twice) for as long as we search.
+OFFER_SECONDS = 60
+#: How long that goes on before the offer is retired: the shop's own riders give
+#: way to the ODOS pool, and a pool search ends with the shop and dispatch told.
 OFFER_SLA_MINUTES = 15
 
 
@@ -78,12 +80,57 @@ def _order_store(db: Session, order: Order) -> Store | None:
     return db.get(Store, store_id)
 
 
-def active_delivery_for_order(db: Session, order_id: uuid.UUID) -> Delivery | None:
-    return db.scalar(
-        select(Delivery)
-        .where(Delivery.order_id == order_id, Delivery.status.not_in(TERMINAL_STATUSES))
-        .limit(1)
-    )
+def active_delivery_for_order(
+    db: Session, order_id: uuid.UUID, *, store_id: str | None = None
+) -> Delivery | None:
+    """`store_id` narrows it to the run collecting from that shop."""
+    query = select(Delivery).where(Delivery.order_id == order_id, Delivery.status.not_in(TERMINAL_STATUSES))
+    if store_id is not None:
+        query = query.where(or_(Delivery.vendor_id == store_id, Delivery.vendor_id.is_(None)))
+    return db.scalar(query.limit(1))
+
+
+def refuse_while_cancellation_is_open(order: Order) -> None:
+    """The shopper asked to cancel and nobody has answered. Sending it out now
+    would leave a refund to approve for goods already at their door."""
+    if (order.cancellation_status or "") == "requested":
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=(
+                "The customer asked to cancel this order. The shop has to accept or decline that "
+                "before it goes out."
+            ),
+        )
+
+
+def withdraw_unclaimed_delivery(db: Session, delivery: Delivery) -> None:
+    """The shop is sending this order out itself, so stop offering it: a rider
+    who took it later would ride to a shop with nothing to collect.
+
+    Raises 409 if a rider has it, also one who claimed it a moment ago. The
+    caller commits.
+    """
+    # The caller holds the order, which a claim takes first too: whoever locks it first wins.
+    offers = db.scalars(
+        select(DeliveryOffer)
+        .where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+        .with_for_update()
+    ).all()
+    db.refresh(delivery, with_for_update=True)
+    if delivery.courier_id is not None:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
+        )
+    now = datetime.now(UTC)
+    for offer in offers:
+        offer.status = "closed"
+        offer.closed_reason = "shop_dispatched"
+        offer.closed_at = now
+    if can_apply("cancel", delivery.status):
+        apply_transition(
+            db, delivery, "cancel", actor_type="system", context={"reason": "the shop dispatched it"}
+        )
 
 
 def create_delivery_for_order(
@@ -103,6 +150,7 @@ def create_delivery_for_order(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="This order can no longer be delivered.",
         )
+    refuse_while_cancellation_is_open(order)
     if order.payment_status != "paid":
         # An unpaid order's delivery survived its expiry (BIZ-039).
         raise HTTPException(
@@ -192,8 +240,8 @@ def open_offer(
     *,
     actor: User | None = None,
     actor_type: str = "system",
-    sla_minutes: int = OFFER_SLA_MINUTES,
     force_open_pool: bool = False,
+    ask: Courier | None = None,
 ) -> DeliveryOffer:
     """Put a delivery in front of riders.
 
@@ -218,6 +266,10 @@ def open_offer(
     index on (delivery_id) WHERE status='open' stops two open offers for the
     same delivery existing at once, so this doesn't police that itself -- but
     it does close any offer still open, so a retry never trips the index.
+
+    An offer to the ODOS pool goes out in rounds, nearest riders first
+    (rider_matching). `ask` puts it to one ODOS rider the shop picked; if they
+    don't take it, the rounds follow.
     """
     now = datetime.now(UTC)
 
@@ -249,34 +301,64 @@ def open_offer(
     #           vendor-scoped offer escalates at SLA expiry.
     store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
     mode = store_delivery_mode(store)
-    if force_open_pool or mode == MODE_ODOS:
+    if force_open_pool or ask is not None or mode == MODE_ODOS:
         scope_to_vendor = None
     else:
         scope_to_vendor = (
             delivery.vendor_id if _has_dedicated_fleet(db, delivery.vendor_id) else None
         )
 
-    if scope_to_vendor is not None and mode == MODE_HYBRID and store is not None:
-        # The widening job, not SLA expiry, is what should move a hybrid offer
-        # on -- so its deadline must not fall before the fallback does.
-        sla_minutes = max(sla_minutes, int(store.hybrid_fallback_minutes or 0) + 1)
-
     offer = DeliveryOffer(
         order_id=delivery.order_id,
         delivery_id=delivery.id,
         vendor_id=scope_to_vendor,
         status="open",
-        sla_deadline=now + timedelta(minutes=sla_minutes),
+        sla_deadline=now + timedelta(seconds=OFFER_SECONDS),
     )
+    if ask is not None:
+        offer.invited_courier_ids, offer.requested_by = [str(ask.id)], "shop"
+    elif scope_to_vendor is None:
+        # Nearest first (rider_matching). A shop's own few riders are all asked at once.
+        offer.round, offer.invited_courier_ids = next_round(db, delivery, now=now)
     db.add(offer)
     if delivery.courier_id is None:
         delivery.fleet = FLEET_VENDOR if scope_to_vendor else FLEET_ODOS
     db.flush()
+    if force_open_pool:
+        _keep_hidden_from_who_handed_back(db, delivery, offer)
     # Riders who would see it in their pool hear about it (after commit).
     from app.services.delivery_realtime import queue_offered
 
     queue_offered(db, offer)
     return offer
+
+
+def _keep_hidden_from_who_handed_back(db: Session, delivery: Delivery, offer: DeliveryOffer) -> None:
+    """The same round going on to more riders isn't a new question for the one
+    who just gave the delivery up."""
+    gave_up = db.scalars(
+        select(DeliveryEvent)
+        .where(
+            DeliveryEvent.delivery_id == delivery.id,
+            DeliveryEvent.event == "offer_declined",
+            DeliveryEvent.context["reason"].astext == "handed_back",
+        )
+        .order_by(DeliveryEvent.occurred_at.desc())
+    ).first()
+    if gave_up is None:
+        return
+    db.add(
+        _event(
+            delivery,
+            event="offer_declined",
+            from_status=delivery.status,
+            to_status=delivery.status,
+            actor_type="courier",
+            actor_user_id=gave_up.actor_user_id,
+            context={**gave_up.context, "offer_id": str(offer.id)},
+        )
+    )
+    db.flush()
 
 
 def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Delivery:
@@ -286,6 +368,7 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
     packed. If it isn't yet, the offer is created the moment the vendor marks
     it ready -- see offer_ready_order.
     """
+    refuse_if_it_spans_shops(db, order)
     delivery = create_delivery_for_order(db, order, actor=actor)
 
     if (
@@ -295,6 +378,23 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
         open_offer(db, delivery, actor=actor, actor_type="vendor")
 
     return delivery
+
+
+def refuse_if_it_spans_shops(db: Session, order: Order) -> None:
+    stores = db.scalars(
+        select(OrderItem.store_id).where(OrderItem.order_id == order.id, OrderItem.store_id.is_not(None)).distinct()
+    ).all()
+    owners = {item.vendor_user_id for item in order.items if item.vendor_user_id}
+    if len(stores) > 1 or len(owners) > 1:
+        # One delivery collects from one place. The first shop asking used to send
+        # the rider to whichever shop's item was added first.
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=(
+                "This order has items from more than one shop, and a rider on the ODOS app can only "
+                "collect from one. Please send your part out yourself."
+            ),
+        )
 
 
 def _single_store_for_order(db: Session, order: Order) -> Store | None:
@@ -413,21 +513,73 @@ def widen_hybrid_offers(db: Session, *, now: datetime | None = None) -> int:
     return widened
 
 
+def ask_more_riders(db: Session, offer: DeliveryOffer, *, now: datetime | None = None) -> bool:
+    """Widen an offer nobody has taken to the next round of riders. False when
+    everyone has been asked already."""
+    from app.services.delivery_realtime import queue_offered
+
+    if offer.invited_courier_ids is None or offer.vendor_id is not None:
+        return False
+    delivery = db.get(Delivery, offer.delivery_id)
+    now = now or datetime.now(UTC)
+    asked = list(offer.invited_courier_ids)
+    offer.round, offer.invited_courier_ids = next_round(
+        db, delivery, after=offer.round, invited=asked, now=now
+    )
+    offer.sla_deadline = now + timedelta(seconds=OFFER_SECONDS)
+    db.flush()
+    queue_offered(db, offer, again=True, already_rung=asked)
+    return True
+
+
+def widen_if_all_said_no(db: Session, offer: DeliveryOffer) -> None:
+    """Nobody left who might say yes: don't make the shop wait out the minute."""
+    if offer.status != "open" or offer.invited_courier_ids is None:
+        return
+    delivery = db.get(Delivery, offer.delivery_id)
+    if delivery is None:
+        return
+    invited = set(offer.invited_courier_ids)
+    if not any(str(c.courier.id) in invited and not c.declined for c in candidates(db, delivery)):
+        ask_more_riders(db, offer)
+
+
+def _search_ends(db: Session, offer: DeliveryOffer) -> datetime:
+    minutes = OFFER_SLA_MINUTES
+    if offer.vendor_id is not None:
+        store = db.get(Store, offer.vendor_id)
+        if store_delivery_mode(store) == MODE_HYBRID:
+            # widen_hybrid_offers moves these on, so never before its fallback.
+            minutes = max(minutes, int(store.hybrid_fallback_minutes or 0) + 1)
+    return offer.created_at + timedelta(minutes=minutes)
+
+
 def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
-    """Retire offers nobody claimed in time.
+    """Put unanswered offers up again, and retire the ones we've searched long
+    enough for.
 
     An expired offer sends its delivery back to pending_assignment rather than
     killing it: 'an order cannot sit unclaimed' means it needs to become
     visible to admin assignment, not disappear. Returns how many were retired.
     """
+    from app.services.delivery_realtime import queue_offered
+
     now = now or datetime.now(UTC)
     stale = db.scalars(
-        select(DeliveryOffer).where(
-            DeliveryOffer.status == "open", DeliveryOffer.sla_deadline < now
-        )
+        select(DeliveryOffer)
+        .where(DeliveryOffer.status == "open", DeliveryOffer.sla_deadline < now)
+        .with_for_update(skip_locked=True)
     ).all()
 
+    retired = 0
     for offer in stale:
+        if now < _search_ends(db, offer):
+            if ask_more_riders(db, offer, now=now):
+                continue
+            offer.sla_deadline = now + timedelta(seconds=OFFER_SECONDS)
+            queue_offered(db, offer, again=True)
+            continue
+        retired += 1
         offer.status = "expired"
         offer.closed_reason = "expired"
         offer.closed_at = now
@@ -445,12 +597,17 @@ def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
                 # Escalate to the open pool instead of leaving it to stall --
                 # an order must not sit unclaimed.
                 open_offer(db, delivery, actor_type="system", force_open_pool=True)
+            else:
+                # Nothing offers it again on its own, so someone has to know.
+                from app.services.delivery_notifications import tell_no_rider
+
+                tell_no_rider(db, delivery)
 
     if stale:
         # Flush, don't commit: the caller owns the transaction, but a caller
         # that re-reads these rows in the same session must see the change.
         db.flush()
-    return len(stale)
+    return retired
 
 
 def process_stale_offer_expiry() -> None:

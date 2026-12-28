@@ -49,6 +49,16 @@ requires_db = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def no_routing_server(monkeypatch):
+    """Tests never call the public routing server."""
+    from app.core.config import settings
+    from app.services import routing_service
+
+    monkeypatch.setattr(settings, "routing_base_url", "")
+    routing_service.reset()
+
+
 @pytest.fixture(scope="session")
 def engine():
     if not TEST_DATABASE_URL:

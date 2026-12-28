@@ -203,14 +203,15 @@ def list_catalog_products(
     if section:
         statement = statement.where(Product.section == section)
 
-    if placement:
-        if flash_event:
-            event_product_ids = _get_flash_event_product_ids(db, flash_event)
-            if event_product_ids:
-                statement = statement.where(Product.id.in_(event_product_ids))
-            else:
-                statement = statement.where(false())
-        elif placement == "flash-sale":
+    if flash_event:
+        # Naming a sale is enough. This used to count only beside a placement, so
+        # a link to one sale opened the whole catalogue.
+        event_product_ids = _get_flash_event_product_ids(db, flash_event)
+        statement = statement.where(
+            Product.id.in_(event_product_ids) if event_product_ids else false()
+        )
+    elif placement:
+        if placement == "flash-sale":
             live_product_ids = _get_live_flash_event_product_ids(db)
             if live_product_ids:
                 statement = statement.where(Product.id.in_(live_product_ids))
@@ -457,13 +458,15 @@ def get_store(db: Session, store_id: str) -> Store | None:
     it -- a list that drops stores with nothing to sell, so a services-only
     provider was not in it and their profile page had nothing to render. The
     page a service listing links to is exactly the page that was missing.
+
+    A shop on vacation still opens, with its message: its products stay listed,
+    and saved links and past orders lead here. Orders are refused at checkout.
     """
     store = db.scalar(
         select(Store).where(
             or_(Store.id == store_id, Store.slug == store_id),
             Store.is_active.is_(True),
             Store.status == "active",
-            Store.is_on_vacation.is_(False),
         )
     )
     annotate_store_delivery(store, get_delivery_config(db))

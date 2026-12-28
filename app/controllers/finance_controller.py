@@ -623,6 +623,35 @@ def record_refund_adjustments(
     return account
 
 
+def record_lost_package_compensation(db: Session, order: Order, *, delivery_id: uuid.UUID, amount: float) -> None:
+    """ODOS lost a package it was carrying and now owes the shop for it. The
+    shopper's refund already released what was held for this sale, so this is
+    new money owed, out of ODOS's own side."""
+    account = get_or_create_platform_treasury_account(db)
+    account.vendor_liability_balance = round_money(account.vendor_liability_balance + amount)
+    _create_ledger_entry(
+        db, account, kind="lost_package_compensation", direction="credit",
+        title=f"Shop repaid for a lost package on order #{order.order_number}",
+        description="An ODOS rider lost the package after collecting it.",
+        amount=amount, order_id=order.id, metadata={"delivery_id": str(delivery_id)},
+    )
+
+
+def record_odos_delivery_income(db: Session, order: Order, *, vendor_user_id: uuid.UUID, amount: float) -> None:
+    """An ODOS rider made this trip, so what was held for the shop's delivery is
+    ODOS's now, along with any part of the trip the shop pays for."""
+    if amount <= 0:
+        return
+    account = get_or_create_platform_treasury_account(db)
+    account.vendor_liability_balance = round_money(account.vendor_liability_balance - amount)
+    _create_ledger_entry(
+        db, account, kind="odos_delivery_income", direction="debit",
+        title=f"Delivery on order #{order.order_number} made by an ODOS rider",
+        description="No longer owed to the shop: ODOS pays the rider.",
+        amount=amount, order_id=order.id, metadata={"vendor_user_id": str(vendor_user_id)},
+    )
+
+
 def record_vendor_payout_paid(
     db: Session,
     withdrawal_request: VendorWithdrawalRequest,

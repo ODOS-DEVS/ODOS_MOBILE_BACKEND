@@ -1,4 +1,5 @@
 import json
+import math
 import uuid
 from typing import Annotated, Literal
 from uuid import UUID
@@ -38,6 +39,7 @@ from app.controllers.vendor_controller import (
     acknowledge_vendor_order,
     archive_vendor_voucher,
     bulk_update_vendor_products,
+    confirm_vendor_order_return,
     create_vendor_product,
     create_vendor_voucher,
     delete_vendor_product,
@@ -45,6 +47,7 @@ from app.controllers.vendor_controller import (
     fetch_vendor_analytics,
     fetch_vendor_dashboard,
     fetch_vendor_delivery_settings,
+    fetch_vendor_order_tracking,
     fetch_vendor_profile,
     fetch_vendor_store,
     get_vendor_order,
@@ -99,8 +102,13 @@ from app.schemas.catalog import (
     VendorCampaignWorkspaceRead,
 )
 from app.schemas.order import OrderCancellationRequest, VendorRefundRead
+from app.schemas.tracking import TrackRead
 from app.schemas.user import MessageResponse
 from app.schemas.vendor import (
+    ChangeRiderRequest,
+    ChooseRiderRequest,
+    RiderChoiceRead,
+    RiderOptionsRead,
     VendorAnalyticsRead,
     VendorApplicationCategoryRead,
     VendorApplicationRead,
@@ -149,6 +157,7 @@ from app.schemas.vendor import (
 )
 from app.schemas.vendor_insights import VendorInsightsRead, VendorOrderSummaryRead
 from app.services.finance_math import MAX_AMOUNT
+from app.services.shop_rider_service import change_rider, choose_rider, rider_options
 from app.services.vendor_category_service import list_application_categories
 
 #: Whole-cedi ceiling on a price. Prices are integers and the payment row stores subunits in
@@ -196,7 +205,17 @@ def _parse_optional_float(value: str | None) -> float | None:
     cleaned = value.strip()
     if not cleaned:
         return None
-    return float(cleaned)
+    try:
+        number = float(cleaned)
+    except ValueError:
+        number = float("nan")
+    # float() also reads "nan" and "1e999", and one such shop pin broke every
+    # sum over shops near it.
+    if not math.isfinite(number):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="That map position isn't a number."
+        )
+    return number
 
 
 @router.post(
@@ -985,6 +1004,27 @@ def post_vendor_order_notify_departure(
     return notify_vendor_order_departure(db, current_user, order_id)
 
 
+@router.get("/orders/{order_id}/tracking", response_model=TrackRead | None)
+def get_vendor_order_tracking(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Where this shop's package is, live while a rider has it; null when no
+    ODOS delivery exists for it."""
+    return fetch_vendor_order_tracking(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/confirm-return", response_model=VendorOrderRead)
+def post_vendor_confirm_return(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The rider brought this order's package back and the shop has it."""
+    return confirm_vendor_order_return(db, current_user, order_id)
+
+
 @router.post("/orders/{order_id}/request-courier")
 def post_vendor_request_courier(
     order_id: str,
@@ -997,6 +1037,38 @@ def post_vendor_request_courier(
     behaviour exactly: they dispatch it to their own rider themselves.
     """
     return request_odos_courier(db, current_user, order_id)
+
+
+@router.get("/orders/{order_id}/riders", response_model=RiderOptionsRead)
+def get_vendor_order_riders(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Riders who could carry this order: the shop's own, and ODOS riders nearby."""
+    return rider_options(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/rider", response_model=RiderChoiceRead)
+def post_vendor_order_rider(
+    order_id: UUID,
+    payload: ChooseRiderRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Give the order to one of the shop's own riders, or ask one ODOS rider first."""
+    return choose_rider(db, current_user, order_id, payload.courier_id)
+
+
+@router.post("/orders/{order_id}/change-rider", response_model=RiderChoiceRead)
+def post_vendor_order_change_rider(
+    order_id: UUID,
+    payload: ChangeRiderRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Take the order off a rider who hasn't collected it, and find another."""
+    return change_rider(db, current_user, order_id, payload.reason)
 
 
 @router.get("/delivery-settings", response_model=VendorDeliverySettingsRead)

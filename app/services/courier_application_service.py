@@ -8,12 +8,13 @@ only on approval, and `users.courier_status` is the flag the rest of the app
 The invite shortcut
 -------------------
 A shop can invite a rider by phone number. When someone applies with that
-number, the shop has already vouched for them, so the application is approved
-on the spot and the courier is placed in that shop's fleet. That shortcut is
-only taken when the number is *verified on the applicant's account* -- typing
-someone else's number into a form must not be enough to join a shop's fleet.
-An unverified match still links the invite (so the admin sees which shop
-vouched) but waits for normal review.
+number, they are asked whether they want to ride for that shop (answer_invite).
+Joining a fleet means carrying only that shop's orders and being paid by it, so
+a shop typing in numbers must never decide it for anyone. Once they accept, the
+shop has already vouched for them, so the application is approved on the spot --
+but only when the number is *verified on the applicant's account*: typing
+someone else's number into a form must not be enough to join a shop's fleet. An
+unverified match waits for normal review, with the shop on file for the admin.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from app.models import (
     VendorRiderInvite,
 )
 from app.models.courier import COURIER_ACTIVE
-from app.models.delivery_zone import INVITE_ACCEPTED, INVITE_PENDING
+from app.models.delivery_zone import INVITE_ACCEPTED, INVITE_DECLINED, INVITE_PENDING
 from app.models.user_verified_phone import UserVerifiedPhone
 from app.schemas.courier import CourierApplicationCreate, CourierApplicationRead, NamedRef
 from app.services.delivery_notifications import notify_user
@@ -62,8 +63,45 @@ def serialize_application(db: Session, application: CourierApplication) -> Couri
         submitted_at=application.submitted_at,
         reviewed_at=application.reviewed_at,
         vendor=NamedRef(id=store.id, name=store.title) if store else None,
+        invited_by=_unanswered_invite_from(db, application),
         documents=documents_on_file(application),
     )
+
+
+def _unanswered_invite_from(db: Session, application: CourierApplication) -> NamedRef | None:
+    if application.invite_id is None or application.vendor_id is not None:
+        return None
+    if _status_value(application.status) not in (CourierStatus.PENDING.value, CourierStatus.UNDER_REVIEW.value):
+        return None
+    invite = db.get(VendorRiderInvite, application.invite_id)
+    store = db.get(Store, invite.vendor_id) if invite and invite.status == INVITE_PENDING else None
+    return NamedRef(id=store.id, name=store.title) if store else None
+
+
+def answer_invite(db: Session, user: User, *, accept: bool) -> CourierApplicationRead:
+    """The applicant's own word on riding for the shop that invited them."""
+    application = db.scalar(
+        select(CourierApplication).where(CourierApplication.user_id == user.id).with_for_update()
+    )
+    if application is None or _unanswered_invite_from(db, application) is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="That invitation is no longer open."
+        )
+    invite = db.scalar(
+        select(VendorRiderInvite).where(VendorRiderInvite.id == application.invite_id).with_for_update()
+    )
+    if accept:
+        application.vendor_id = invite.vendor_id
+        if _phone_is_verified_for(db, user, application.phone_number):
+            _approve(db, application, reviewer=None, invite=invite)
+    else:
+        invite.status = INVITE_DECLINED
+        db.flush()
+        another = _pending_invite_for(db, application.phone_number)
+        application.invite_id = another.id if another else None
+    db.commit()
+    db.refresh(application)
+    return serialize_application(db, application)
 
 
 def documents_on_file(application: CourierApplication) -> list[str]:
@@ -190,9 +228,6 @@ def submit_application(
     invite = _pending_invite_for(db, phone)
     if invite is not None:
         application.invite_id = invite.id
-        application.vendor_id = invite.vendor_id
-        if _phone_is_verified_for(db, user, phone):
-            _approve(db, application, reviewer=None, invite=invite)
 
     db.commit()
     db.refresh(application)
@@ -285,7 +320,9 @@ def approve_application(db: Session, admin: User, application_id: uuid.UUID) -> 
     invite = None
     if application.invite_id:
         candidate = db.get(VendorRiderInvite, application.invite_id)
-        if candidate is not None and candidate.status == INVITE_PENDING:
+        if application.vendor_id is None:
+            pass  # They never said yes to the shop, so they ride for ODOS.
+        elif candidate is not None and candidate.status == INVITE_PENDING:
             invite = candidate
         elif candidate is not None and candidate.status != INVITE_PENDING:
             # The shop withdrew the invite while the application waited: the

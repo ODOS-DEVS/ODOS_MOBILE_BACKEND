@@ -5,7 +5,7 @@ and admin staff, including status changes and permission grants.
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -29,6 +29,7 @@ from app.helpers.admin_audit import (
     log_admin_vendor_status_change,
 )
 from app.models import (
+    Courier,
     CustomerWallet,
     Order,
     PaymentTransaction,
@@ -64,6 +65,7 @@ from app.schemas.pagination import AdminPageRead
 from app.schemas.user import AuthToken, UserLogin
 from app.services.event_log_service import record_admin_event
 from app.services.finance_math import round_money
+from app.services.realtime_service import realtime_manager
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -459,8 +461,13 @@ def update_admin_user_status(
     user.is_active = payload.account_status == "active"
     if not user.is_active:
         user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+        # Nothing more reaches their phone, and no delivery is offered to them.
+        user.expo_push_token = user.push_session_key = None
+        db.execute(update(Courier).where(Courier.user_id == user.id).values(is_online=False))
     db.commit()
     db.refresh(user)
+    if not user.is_active:
+        realtime_manager.close_user_sync(str(user.id))
     log_admin_user_status_change(
         db,
         admin_user=current_user,
