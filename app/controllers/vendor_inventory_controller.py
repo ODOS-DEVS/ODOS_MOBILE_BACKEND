@@ -104,6 +104,9 @@ def update_product_price(
     )
 
     if success:
+        from app.services.shopper_alerts_service import notify_price_drop
+
+        notify_price_drop(db, product_id)
         return {
             "success": True,
             "message": f"Updated price to {new_price}",

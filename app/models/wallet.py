@@ -137,6 +137,8 @@ class VendorWalletTransaction(Base):
         index=True,
     )
     kind: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    #: One money event, one row (D22): unique when set. See wallet_idempotency.
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True, unique=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     gross_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -357,6 +359,8 @@ class CustomerWalletTransaction(Base):
         index=True,
     )
     kind: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    #: One money event, one row (D22): unique when set. See wallet_idempotency.
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True, unique=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     balance_after: Mapped[float] = mapped_column(Float, nullable=False)
@@ -388,7 +392,9 @@ class CustomerWalletTransaction(Base):
             "order_id",
             "kind",
             unique=True,
-            postgresql_where=text("kind != 'credit_return'"),
+            # credit_order_refund is deduped per refund by idempotency_key:
+            # two sellers cancelling on one order are two refunds.
+            postgresql_where=text("kind NOT IN ('credit_return', 'credit_order_refund')"),
         ),
         UniqueConstraint(
             "user_id",

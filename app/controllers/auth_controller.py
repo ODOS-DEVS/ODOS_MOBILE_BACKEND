@@ -4,10 +4,11 @@ import secrets
 import time
 from datetime import UTC, datetime, timedelta
 
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.notification_controller import create_notification_event
 from app.core.apple_auth import apple_email_is_verified, verify_apple_identity_token
@@ -63,12 +64,15 @@ from app.services.media_service import (
     is_google_avatar_url,
     is_managed_avatar_url,
     normalize_remote_avatar_url,
+    save_image_upload,
 )
 from app.services.phone_verification_service import (
     is_phone_verified_for_user,
     list_verified_phones,
     record_verified_phone,
 )
+from app.services.profile_photo_service import PROFILE_PHOTO_FOLDER, remove_profile_photo
+from app.services.realtime_service import realtime_manager
 from app.services.sms_service import send_phone_verification_code
 
 logger = logging.getLogger(__name__)
@@ -346,11 +350,12 @@ def _check_login_lockout(email: str) -> None:
     now = time.time()
     if locked_until and now < locked_until:
         retry_after = int(locked_until - now) + 1
+        minutes = max(1, retry_after // 60)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
                 "Too many failed sign-in attempts. Try again in "
-                f"{max(1, retry_after // 60)} minute(s)."
+                f"{minutes} minute{'' if minutes == 1 else 's'}."
             ),
             headers={"Retry-After": str(retry_after)},
         )
@@ -1067,7 +1072,9 @@ def reset_password(
     #
     # Checked after the token, so an invalid session is still reported as an
     # invalid session rather than leaking whether a guessed password was right.
-    if verify_password(payload.new_password, user.hashed_password):
+    #
+    # A Google-only account has no password yet, so there is nothing to compare.
+    if user.hashed_password and verify_password(payload.new_password, user.hashed_password):
         # 422, not 400. Every 400 from this endpoint means the reset session is
         # dead, and clients act on that by throwing the person back to the code
         # step -- which for this error would be a lie, and would cost them a
@@ -1092,8 +1099,10 @@ def reset_password(
         route_type="profile",
         route_target_id=str(user.id),
     )
+    user.expo_push_token = user.push_session_key = None
     db.commit()
     db.refresh(user)
+    realtime_manager.close_user_sync(str(user.id))
     _dispatch_password_changed_success(user)
 
     return MessageResponse(message="Your password has been updated successfully.")
@@ -1257,6 +1266,22 @@ def update_user_profile(db: Session, user: User, payload: UserUpdate) -> User:
                 detail="Verify your phone number before saving it to your profile.",
             )
 
+    # A photo is uploaded, never named: an address set here could point anywhere,
+    # and be fetched by everyone who sees this person's name. Null takes it off.
+    replaced_photo = None
+    picked_on_phone = str(updates.get("avatar_url") or "https:")
+    if not picked_on_phone.startswith(("http:", "https:")):
+        # Shopping app builds already in the stores send the photo's place on the phone
+        # along with the profile. Nobody else can open it, and the rest must still save.
+        updates.pop("avatar_url")
+    if "avatar_url" in updates and updates["avatar_url"] != user.avatar_url:
+        if updates["avatar_url"] is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Upload the photo itself to change your profile picture.",
+            )
+        replaced_photo = user.avatar_url
+
     for field, value in updates.items():
         setattr(user, field, value)
 
@@ -1279,4 +1304,14 @@ def update_user_profile(db: Session, user: User, payload: UserUpdate) -> User:
             detail="We couldn't save those profile changes.",
         ) from None
 
+    remove_profile_photo(db, replaced_photo)
+    return user
+
+
+async def set_profile_photo(db: Session, user: User, photo: UploadFile) -> User:
+    previous = user.avatar_url
+    user.avatar_url = await save_image_upload(photo, folder=PROFILE_PHOTO_FOLDER)
+    db.commit()
+    db.refresh(user)
+    await run_in_threadpool(remove_profile_photo, db, previous)
     return user

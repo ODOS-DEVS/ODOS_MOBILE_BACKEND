@@ -39,6 +39,22 @@ class FakeSession:
     def add(self, obj):
         self.added.append(obj)
 
+    # D22: the release claims the booking with a compare-and-set UPDATE and
+    # looks for an existing earning under the wallet lock. A unit-test session
+    # has one caller, so the claim always wins and nothing exists yet.
+    def execute(self, *_args, **_kwargs):
+        return _Claimed()
+
+    def scalar(self, *_args, **_kwargs):
+        return None
+
+    def refresh(self, *_args, **_kwargs):
+        return None
+
+
+class _Claimed:
+    rowcount = 1
+
 
 @pytest.fixture
 def wallet(monkeypatch):

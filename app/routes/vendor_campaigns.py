@@ -36,7 +36,7 @@ class CreateCampaignRequest(BaseModel):
 
 
 @router.get("")
-async def list_my_campaigns(
+def list_my_campaigns(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -44,11 +44,11 @@ async def list_my_campaigns(
 
     **Security:** Only shows your campaigns.
     """
-    return await list_vendor_campaigns(db, current_user)
+    return list_vendor_campaigns(db, current_user)
 
 
 @router.post("")
-async def create_my_campaign(
+def create_my_campaign(
     payload: CreateCampaignRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -85,7 +85,7 @@ async def create_my_campaign(
         for key, value in payload_dict.items():
             setattr(campaign_create, key, value)
 
-        return await create_vendor_campaign(db, current_user, campaign_create)
+        return create_vendor_campaign(db, current_user, campaign_create)
     except ValueError as exc:
         # `from exc` keeps the original traceback attached, so a validation
         # failure is distinguishable from a fault inside this handler.
@@ -96,7 +96,7 @@ async def create_my_campaign(
 
 
 @router.get("/{campaign_id}")
-async def get_my_campaign(
+def get_my_campaign(
     campaign_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -105,11 +105,11 @@ async def get_my_campaign(
 
     **Security:** You can only access campaigns from your store.
     """
-    return await get_vendor_campaign(db, current_user, campaign_id)
+    return get_vendor_campaign(db, current_user, campaign_id)
 
 
 @router.put("/{campaign_id}")
-async def update_my_campaign(
+def update_my_campaign(
     campaign_id: str,
     payload: CreateCampaignRequest,
     db: Session = Depends(get_db),
@@ -139,7 +139,7 @@ async def update_my_campaign(
         for key, value in payload_dict.items():
             setattr(campaign_create, key, value)
 
-        return await update_vendor_campaign(db, current_user, campaign_id, campaign_create)
+        return update_vendor_campaign(db, current_user, campaign_id, campaign_create)
     except ValueError as exc:
         # `from exc` keeps the original traceback attached, so a validation
         # failure is distinguishable from a fault inside this handler.

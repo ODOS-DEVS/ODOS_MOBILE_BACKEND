@@ -184,6 +184,22 @@ class PackageQuote:
     #: How much more this customer would have to spend with *this shop* to
     #: stop paying for its delivery. None once there is nothing to gain.
     amount_to_free_delivery: float | None
+    #: What the shop pays towards the trip if an ODOS rider carries it.
+    shop_delivery_share: float = 0.0
+
+
+def shop_delivery_share(fee: float, subtotal: float, method: DeliveryMethodId, config: DeliveryConfig) -> float:
+    """Whoever gives the delivery away pays for it.
+
+    ODOS's own terms say what this delivery would have cost the shopper. When the
+    shop chose to charge less than that, the difference is the shop's offer and
+    comes off its payout, but only if an ODOS rider carries the package: a shop
+    using its own rider is already paying for the trip. Free delivery that comes
+    from ODOS's own threshold is ODOS's cost.
+    """
+    odos = vendor_delivery_pricing(None, config)
+    usual = 0.0 if odos.free_threshold <= 0 or subtotal >= odos.free_threshold else odos.fee_for(method)
+    return round(max(usual - fee, 0.0), 2)
 
 
 def quote_package(
@@ -215,6 +231,7 @@ def quote_package(
         fee_waived=waived,
         free_threshold=threshold,
         amount_to_free_delivery=remaining,
+        shop_delivery_share=shop_delivery_share(fee, subtotal, method, config),
     )
 
 

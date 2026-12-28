@@ -11,7 +11,7 @@ Features:
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -69,7 +69,7 @@ def normalize_text(text: str) -> str:
     return text.lower().strip()
 
 
-async def search_products(
+def search_products(
     db: Session,
     query: str,
     limit: int = 30,
@@ -82,8 +82,17 @@ async def search_products(
     2. Product popularity (views, rating)
     3. Recency (new products)
     4. Store reputation
-    5. What similar users clicked on
+    5. What other shoppers clicked on
+
+    INT-009: this used to load every live product, score them in Python and
+    then run up to three queries per match (store, views, clicks), so a
+    multi-word query that matched many titles took over a second. It now asks
+    the database for the candidates only and fetches each signal in one
+    grouped query. The scoring is unchanged. Candidates are limited to what a
+    shopper may see (`customer_visible_product_filters`), the same rule as
+    every other catalogue surface, so a suspended shop no longer shows up here.
     """
+    from app.services.inventory_service import customer_visible_product_filters
 
     if not query or not query.strip():
         return []
@@ -92,72 +101,87 @@ async def search_products(
     query_tokens = tokenize_query(query)
     query_lower = normalize_text(query)
 
-    # Get all active products
-    all_products = db.scalars(
-        select(Product).where(
-            Product.status == "active",
-            Product.stock > 0,
-        )
+    # Everything the scoring below can award a text match to: a title holding
+    # any token (the whole query in a title holds its first token too), or the
+    # whole query in the description or category.
+    text_match = or_(
+        *(Product.title.icontains(token, autoescape=True) for token in query_tokens),
+        Product.description.icontains(query_lower, autoescape=True),
+        Product.category.icontains(query_lower, autoescape=True),
+    )
+    candidates = db.scalars(
+        select(Product).where(customer_visible_product_filters(), text_match)
     ).all()
 
     scores = {}
 
-    for product in all_products:
+    for product in candidates:
         product_score = 0.0
         matched_fields = []
 
         # 1. TITLE MATCH (highest priority)
         title_lower = normalize_text(product.title)
         if title_lower == query_lower:
-            # Exact match
             product_score += weights.title_exact
             matched_fields.append("exact title match")
+        elif query_lower in title_lower:
+            product_score += weights.title_contains
+            matched_fields.append("title")
         else:
-            # Contains match
-            if query_lower in title_lower:
-                product_score += weights.title_contains
-                matched_fields.append("title")
-            else:
-                # Token match
-                for token in query_tokens:
-                    if token in title_lower:
-                        product_score += weights.title_contains * 0.7
-                        matched_fields.append("title token")
-                        break
+            for token in query_tokens:
+                if token in title_lower:
+                    product_score += weights.title_contains * 0.7
+                    matched_fields.append("title token")
+                    break
 
         # 2. DESCRIPTION MATCH
-        if product.description:
-            description_lower = normalize_text(product.description)
-            if query_lower in description_lower:
-                product_score += weights.description
-                matched_fields.append("description")
+        if product.description and query_lower in normalize_text(product.description):
+            product_score += weights.description
+            matched_fields.append("description")
 
         # 3. CATEGORY MATCH
-        if product.category:
-            category_lower = normalize_text(product.category)
-            if query_lower in category_lower:
-                product_score += weights.category
-                matched_fields.append("category")
+        if product.category and query_lower in normalize_text(product.category):
+            product_score += weights.category
+            matched_fields.append("category")
 
-        # Skip if no match found
+        # The database match is case-insensitive in a way Python's lower()
+        # may not be for every script; score only what Python agrees with.
         if product_score == 0:
             continue
 
+        scores[product.id] = {"score": product_score, "product": product, "fields": matched_fields}
+
+    if not scores:
+        return []
+
+    matched = [data["product"] for data in scores.values()]
+    product_ids = [product.id for product in matched]
+    store_ratings = dict(
+        db.execute(
+            select(Store.id, Store.rating).where(
+                Store.id.in_({p.store_id for p in matched if p.store_id})
+            )
+        ).all()
+    )
+    view_counts = _event_counts(db, product_ids, ("product_view", "product_click"))
+    click_counts = (
+        _event_counts(db, product_ids, ("search_result_click",)) if user_id else {}
+    )
+    now = datetime.now(UTC)
+
+    for product_id, data in scores.items():
+        product = data["product"]
+        matched_fields = data["fields"]
+        product_score = data["score"]
+
         # 4. STORE REPUTATION
-        if product.store_id:
-            store = db.scalar(select(Store).where(Store.id == product.store_id))
-            if store and store.rating:
-                product_score += store.rating * 0.1
-                matched_fields.append("trusted store")
+        store_rating = store_ratings.get(product.store_id)
+        if store_rating:
+            product_score += store_rating * 0.1
+            matched_fields.append("trusted store")
 
         # 5. PRODUCT POPULARITY
-        view_count = db.scalar(
-            select(func.count(UserBehaviorEvent.id)).where(
-                UserBehaviorEvent.product_id == product.id,
-                UserBehaviorEvent.event_type.in_(["product_view", "product_click"]),
-            )
-        ) or 0
-        product_score += min(view_count * weights.popularity_boost, 5.0)  # Cap boost
+        product_score += min(view_counts.get(product_id, 0) * weights.popularity_boost, 5.0)
 
         # 6. PRODUCT RATING
         if product.rating:
@@ -166,52 +190,47 @@ async def search_products(
 
         # 7. RECENCY (products added in last 30 days)
         if product.created_at:
-            days_old = (datetime.now(UTC) - product.created_at).days
+            days_old = (now - product.created_at).days
             if days_old < 30:
                 product_score += weights.recency_boost * (30 - days_old)
                 matched_fields.append("new")
 
-        # 8. CLICK LEARNING (what similar users clicked)
+        # 8. CLICK LEARNING (what shoppers who searched clicked)
         if user_id:
-            # Check if users who searched this also clicked this product
-            click_count = db.scalar(
-                select(func.count(UserBehaviorEvent.id)).where(
-                    UserBehaviorEvent.product_id == product.id,
-                    UserBehaviorEvent.event_type == "search_result_click",
-                )
-            ) or 0
-            product_score += min(click_count * weights.click_boost, 3.0)
+            product_score += min(click_counts.get(product_id, 0) * weights.click_boost, 3.0)
 
-        scores[product.id] = {
-            "score": product_score,
-            "product": product,
-            "reason": ", ".join(matched_fields[:3]),  # Show top 3 factors
-        }
+        data["score"] = product_score
+        data["reason"] = ", ".join(matched_fields[:3])
 
-    # Sort by score
-    if not scores:
-        return []
+    sorted_results = sorted(scores.items(), key=lambda x: x[1]["score"], reverse=True)
 
-    sorted_results = sorted(
-        scores.items(),
-        key=lambda x: x[1]["score"],
-        reverse=True,
+    return [
+        SearchResult(
+            product_id=product_id,
+            relevance_score=data["score"],
+            reason=data["reason"] or "Matches your search",
+        )
+        for product_id, data in sorted_results[:limit]
+    ]
+
+
+def _event_counts(db: Session, product_ids: list[str], event_types: tuple[str, ...]) -> dict[str, int]:
+    """How many of these events each product has, in one grouped query."""
+    if not product_ids:
+        return {}
+    return dict(
+        db.execute(
+            select(UserBehaviorEvent.product_id, func.count(UserBehaviorEvent.id))
+            .where(
+                UserBehaviorEvent.product_id.in_(product_ids),
+                UserBehaviorEvent.event_type.in_(event_types),
+            )
+            .group_by(UserBehaviorEvent.product_id)
+        ).all()
     )
 
-    results = []
-    for product_id, data in sorted_results[:limit]:
-        results.append(
-            SearchResult(
-                product_id=product_id,
-                relevance_score=data["score"],
-                reason=data["reason"] or "Matches your search",
-            )
-        )
 
-    return results
-
-
-async def get_trending_search_terms(db: Session, hours: int = 24) -> list[str]:
+def get_trending_search_terms(db: Session, hours: int = 24) -> list[str]:
     """Get trending search terms (what people are searching for NOW).
 
     Helps admin understand customer interest.
@@ -236,7 +255,7 @@ async def get_trending_search_terms(db: Session, hours: int = 24) -> list[str]:
     return [query for query, _ in trending]
 
 
-async def get_search_performance(db: Session, search_query: str) -> dict:
+def get_search_performance(db: Session, search_query: str) -> dict:
     """Get performance metrics for a search query.
 
     Admin can use this to understand:

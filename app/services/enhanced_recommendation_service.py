@@ -21,6 +21,7 @@ from app.models import (
     User,
     UserBehaviorEvent,
 )
+from app.services.inventory_service import customer_visible_product_filters
 
 
 @dataclass(slots=True)
@@ -227,7 +228,7 @@ def get_cold_start_recommendations(db: Session, user_id: uuid.UUID) -> dict:
     return {"scores": scores, "reason": "Popular with new shoppers"}
 
 
-async def get_recommendations(
+def get_recommendations(
     db: Session,
     user: User,
     limit: int = 20,
@@ -305,11 +306,10 @@ async def get_recommendations(
     if not final_scores:
         return []
 
-    products = db.execute(
+    products = db.scalars(
         select(Product).where(
             Product.id.in_(final_scores.keys()),
-            Product.status == "active",
-            Product.stock > 0,
+            customer_visible_product_filters(),
         )
     ).all()
 

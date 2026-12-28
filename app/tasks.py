@@ -54,6 +54,22 @@ def delivery_sla_monitor() -> str:
     return _run("delivery_sla_monitor", process_delivery_sla_alerts)
 
 
+@celery_app.task(name="app.tasks.delivery_offer_expiry")
+def delivery_offer_expiry() -> str:
+    """Retire courier offers nobody claimed in time, escalating vendor-only ones to the pool."""
+    from app.services.delivery_dispatch_service import process_stale_offer_expiry
+
+    return _run("delivery_offer_expiry", process_stale_offer_expiry)
+
+
+@celery_app.task(name="app.tasks.delivery_watch")
+def delivery_watch() -> str:
+    """Chase deliveries that stopped moving, and forget where offline riders were."""
+    from app.services.delivery_watch_service import process_delivery_watch
+
+    return _run("delivery_watch", process_delivery_watch)
+
+
 @celery_app.task(name="app.tasks.promo_expiry_reminders")
 def promo_expiry_reminders() -> str:
     """Remind shoppers and vendors before a saved voucher expires."""
@@ -150,3 +166,12 @@ def financial_integrity_check() -> str:
     from app.services.financial_integrity_service import run_financial_integrity_check
 
     return _run("financial_integrity_check", run_financial_integrity_check)
+
+
+@celery_app.task(name="app.tasks.shopper_alerts")
+def shopper_alerts() -> str:
+    """Price-drop notices and the daily saved-search digest. Idempotent: each
+    alert records what it last announced, and each saved search when."""
+    from app.services.shopper_alerts_service import run_shopper_alerts
+
+    return _run("shopper_alerts", run_shopper_alerts)

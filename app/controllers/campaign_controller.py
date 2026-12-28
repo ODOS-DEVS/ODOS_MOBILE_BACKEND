@@ -20,6 +20,7 @@ from app.models.catalog import (
     MerchandisingCampaign,
     MerchandisingCampaignOptIn,
     MerchandisingCampaignProduct,
+    Store,
 )
 from app.models.user import VendorStatus
 from app.schemas.admin import (
@@ -973,9 +974,24 @@ def eligible_vendor_ids(db: Session) -> list[uuid.UUID]:
     `vendor_status == approved` test `require_vendor_access` enforces on the way in, so
     nobody is ever invited to a workflow the API would then refuse them.
     """
+    # ...and only those who can actually take part (UX-012). Joining a campaign
+    # needs a verified product shop (`require_verified_for_merchandising`), so
+    # inviting an unverified or services-only store told it "pick the products
+    # you want featured" for a submission the API then refused.
+    can_take_part = (
+        select(Store.id)
+        .where(
+            Store.vendor_user_id == User.id,
+            Store.verification_status == "verified",
+            Store.status == "active",
+            Store.deleted_at.is_(None),
+            or_(Store.offerings.is_(None), Store.offerings.contains(["products"])),
+        )
+        .exists()
+    )
     return list(
         db.scalars(
-            select(User.id).where(User.vendor_status == VendorStatus.APPROVED)
+            select(User.id).where(User.vendor_status == VendorStatus.APPROVED, can_take_part)
         ).all()
     )
 

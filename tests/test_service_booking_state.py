@@ -78,7 +78,7 @@ class TestActorPermissions:
         """Confirmation out of pending_payment belongs to payment verification."""
         check = can_transition("pending_payment", "confirmed", actor_role="provider")
         assert not check.allowed
-        assert "Only Odos" in (check.reason or "")
+        assert "Only ODOS" in (check.reason or "")
 
     def test_customer_cannot_confirm_their_own_payment(self):
         assert not can_transition("pending_payment", "confirmed", actor_role="customer").allowed

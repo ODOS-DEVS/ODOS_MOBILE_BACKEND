@@ -66,7 +66,7 @@ class TestIdempotency:
     def test_settlement_short_circuits_an_already_paid_booking(self):
         """KutanaPay retries deliveries; the second must not double-book."""
         src = inspect.getsource(bpc.apply_verified_booking_payment)
-        assert 'payment_status == "paid"' in src
+        assert 'payment_status in ("paid", "refunded")' in src
 
     def test_settlement_locks_the_booking_row(self):
         """A webhook racing the customer's return must serialise."""
@@ -183,8 +183,19 @@ class TestNotifications:
         assert src.count("except Exception") >= 2
 
     def test_notifications_fire_after_the_commit(self):
-        """Announced only once the state change is durable."""
+        """Announced only once the state change is durable.
+
+        Matches whichever commit the controller uses rather than the literal
+        `db.commit()`: the transition commits through `commit_or_slot_taken`,
+        which translates a slot collision into a 409 instead of letting it
+        surface as a 500. The property under test is the ordering, not the
+        spelling of the call.
+        """
+        import re
+
         from app.controllers import service_controller as sc
 
         src = inspect.getsource(sc.transition_booking)
-        assert src.index("db.commit()") < src.index("_announce_transition")
+        commit = re.search(r"\b(?:db\.commit\(\)|commit_or_slot_taken\(db\))", src)
+        assert commit, "the transition must commit before announcing"
+        assert commit.start() < src.index("_announce_transition")

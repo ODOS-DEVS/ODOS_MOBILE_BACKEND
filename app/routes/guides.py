@@ -13,7 +13,7 @@ from app.controllers.guide_controller import (
     list_published_guide_videos,
     update_guide_video,
 )
-from app.core.admin_permissions import require_admin_feature
+from app.core.admin_permissions import require_admin_feature, require_permission
 from app.core.database import get_db
 from app.models import User
 from app.schemas.guide import (
@@ -26,6 +26,9 @@ from app.schemas.guide import (
 )
 
 RequireGuidesAdmin = Annotated[User, Depends(require_admin_feature("guides"))]
+# Writes need `guides.manage`, not merely any guides permission (SEC-001
+# follow-up): `guides.view` alone must not publish or delete videos.
+RequireGuidesManage = Annotated[User, Depends(require_permission("guides.manage"))]
 
 # Public: read-only, unauthenticated on purpose. The resource center works for
 # signed-out shoppers, and help content is not privileged.
@@ -68,7 +71,7 @@ def admin_guide_videos(
 )
 def admin_create_guide_video(
     payload: GuideVideoCreate,
-    current_user: RequireGuidesAdmin,
+    current_user: RequireGuidesManage,
     db: Session = Depends(get_db),
 ):
     return create_guide_video(payload, db)
@@ -78,7 +81,7 @@ def admin_create_guide_video(
 def admin_update_guide_video(
     video_id: uuid.UUID,
     payload: GuideVideoUpdate,
-    current_user: RequireGuidesAdmin,
+    current_user: RequireGuidesManage,
     db: Session = Depends(get_db),
 ):
     return update_guide_video(video_id, payload, db)
@@ -87,7 +90,7 @@ def admin_update_guide_video(
 @admin_router.delete("/videos/{video_id}")
 def admin_delete_guide_video(
     video_id: uuid.UUID,
-    current_user: RequireGuidesAdmin,
+    current_user: RequireGuidesManage,
     db: Session = Depends(get_db),
 ):
     # Returns a body rather than 204 to match every other admin delete in this
@@ -97,7 +100,7 @@ def admin_delete_guide_video(
 
 
 @admin_router.post("/videos/upload-signature", response_model=CloudinaryVideoSignature)
-def admin_guide_video_upload_signature(current_user: RequireGuidesAdmin):
+def admin_guide_video_upload_signature(current_user: RequireGuidesManage):
     """Hand the admin browser a short-lived, folder-scoped Cloudinary
     signature so the file itself never travels through this API."""
     return create_video_upload_signature()

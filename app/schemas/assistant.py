@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.money import OptionalPriceOut, PriceOut
+
 
 class AssistantMessageInput(BaseModel):
     role: str = Field(pattern="^(user|assistant)$")
@@ -41,8 +43,8 @@ class AssistantActionRead(BaseModel):
 class AssistantProductRead(BaseModel):
     id: str
     title: str
-    price: int
-    old_price: int | None = None
+    price: PriceOut
+    old_price: OptionalPriceOut = None
     discount: str | None = None
     image_url: str | None = None
     image_key: str | None = None

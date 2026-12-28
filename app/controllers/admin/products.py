@@ -2,10 +2,11 @@
 taxonomy resolution that decides where a product sits in the catalogue.
 """
 
+import logging
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import case, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.controllers.admin._shared import (
@@ -54,6 +55,8 @@ SUPPORTED_ORDER_STATUSES = {
     "cancelled",
 }
 
+
+logger = logging.getLogger(__name__)
 
 def _generate_product_id() -> str:
     return f"admin-product-{uuid.uuid4().hex[:12]}"
@@ -192,6 +195,23 @@ def list_admin_products(
         items=_serialize_admin_products(db, products),
         has_more=has_more,
     )
+
+
+def summarize_admin_products(db: Session, current_user: User) -> dict:
+    """Catalogue-wide counts for the admin products page.
+
+    The page used to count only the rows it had loaded, so with 15 loaded it
+    said "All 15, Active 1" over a catalogue of hundreds.
+    """
+    require_admin(current_user)
+    by_status = {
+        str(status_value): int(count)
+        for status_value, count in db.execute(
+            select(Product.status, func.count()).group_by(Product.status)
+        ).all()
+    }
+    out_of_stock = int(db.scalar(select(func.count()).select_from(Product).where(Product.stock <= 0)) or 0)
+    return {"total": sum(by_status.values()), "by_status": by_status, "out_of_stock": out_of_stock}
 
 
 def get_admin_product(db: Session, current_user: User, product_id: str) -> AdminProductRead:
@@ -386,6 +406,10 @@ async def update_admin_product(
     product.is_active = payload.status == "active"
 
     db.commit()
+    # Shoppers watching this price hear about a drop now. Never raises.
+    from app.services.shopper_alerts_service import notify_price_drop
+
+    notify_price_drop(db, product.id)
     db.refresh(product)
     log_admin_product_mutation(
         db,
@@ -423,6 +447,47 @@ async def update_admin_product(
     )
 
 
+def _tell_vendor_about_moderation(db: Session, product: Product, previous_status: str | None, payload) -> None:
+    """Tell the vendor when a product waiting for review is approved or rejected (A5-R5, UX-014).
+
+    Moderation sent nothing, so the only way a vendor learned a product went
+    live was to reopen their list.
+    """
+    if previous_status != "pending" or payload.status == "pending" or not product.vendor_user_id:
+        return
+    vendor = db.get(User, product.vendor_user_id)
+    if vendor is None:
+        return
+    from app.controllers.notification_controller import create_notification_event
+
+    title = product.title or "Your product"
+    if payload.status == "active":
+        kind, heading, body, accent = (
+            "vendor_product_approved", "Product approved",
+            f"{title} is live. Shoppers can find and buy it now.", "success",
+        )
+    else:
+        reason = (payload.reason or "").strip()
+        kind, heading, accent = "vendor_product_rejected", "Product not approved", "warning"
+        body = f"{title} wasn't approved." + (f" Reason: {reason}" if reason else " Check it and submit it again.")
+    try:
+        create_notification_event(
+            db,
+            vendor,
+            kind=kind,
+            title=heading,
+            body=body,
+            icon="pricetag-outline",
+            accent=accent,
+            action_label="View product",
+            route_type="vendor_product",
+            route_target_id=str(product.id),
+            image_key=product.image_key,
+        )
+    except Exception:
+        logger.exception("Could not tell the vendor about moderation of %s", product.id)
+
+
 def update_admin_product_status(
     db: Session,
     current_user: User,
@@ -437,8 +502,13 @@ def update_admin_product_status(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
 
+    previous_status = product.status
     product.status = payload.status
     product.is_active = payload.status == "active"
+    # An admin hide is a moderation decision the vendor can't undo by
+    # re-showing; any other status clears the marker.
+    product.hidden_by = "admin" if payload.status == "hidden" else None
+    _tell_vendor_about_moderation(db, product, previous_status, payload)
     db.commit()
     db.refresh(product)
     broadcast_catalog_product_change(product)

@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models import Order, Product, Review, User
 from app.schemas.review import ProductReviewRead, ReviewUpsert, UserReviewRead
+from app.services.safety_service import blocked_by
 
 
 def _build_user_display_name(user: User) -> str:
@@ -15,6 +16,24 @@ def _build_user_display_name(user: User) -> str:
         return parts[0]
 
     return f"{parts[0]} {parts[-1][0]}."
+
+
+def invalidate_product_after_review(product_id: str) -> None:
+    """Drop the cached product so its rating and review count are current.
+
+    `recompute_product_review_metrics` updates the row, but GET
+    /catalog/products/{id} served the cached copy for its TTL, so a reviewer
+    went back to the product and saw "no reviews" beside their own (INT-007).
+    Call after the commit. Never raises: a cache outage must not fail a review.
+    """
+    from app.core.cache import invalidate_catalog_product
+
+    try:
+        invalidate_catalog_product(product_id)
+    except Exception:  # pragma: no cover - cache is best-effort
+        import logging
+
+        logging.getLogger(__name__).exception("Could not invalidate product cache for %s", product_id)
 
 
 def recompute_product_review_metrics(db: Session, product_id: str) -> None:
@@ -102,12 +121,14 @@ def list_product_reviews(
     product_id: str,
     *,
     limit: int = 20,
+    viewer: User | None = None,
 ) -> list[ProductReviewRead]:
+    statement = select(Review).where(Review.product_id == product_id, Review.is_hidden.is_(False))
+    if viewer is not None:
+        statement = statement.where(Review.user_id.not_in(blocked_by(viewer.id)))
     reviews = list(
         db.scalars(
-            select(Review)
-            .options(selectinload(Review.user))
-            .where(Review.product_id == product_id, Review.is_hidden.is_(False))
+            statement.options(selectinload(Review.user))
             .order_by(Review.updated_at.desc(), Review.created_at.desc())
             .limit(limit)
         ).all()
@@ -171,6 +192,16 @@ def upsert_review(db: Session, user: User, payload: ReviewUpsert) -> UserReviewR
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That product was not part of the selected order.",
         )
+    # A vendor reviewing their own product is not a customer's opinion,
+    # whatever order sits behind it (BIZ-013). Orders placed before checkout
+    # refused own-shop purchases still exist, so this is checked here too.
+    if (matching_item.vendor_user_id is not None and matching_item.vendor_user_id == user.id) or (
+        db.scalar(select(Product.vendor_user_id).where(Product.id == payload.product_id)) == user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can't review a product from your own shop.",
+        )
 
     review = db.scalar(
         select(Review).where(
@@ -196,6 +227,7 @@ def upsert_review(db: Session, user: User, payload: ReviewUpsert) -> UserReviewR
     db.flush()
     recompute_product_review_metrics(db, payload.product_id)
     db.commit()
+    invalidate_product_after_review(payload.product_id)
 
     created_review = db.scalar(
         select(Review)

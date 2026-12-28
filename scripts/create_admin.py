@@ -34,11 +34,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.admin_permissions import AdminPermissionLevel
 from app.core.security import hash_password
 from app.models import User, UserRole, VendorStatus
+
+#: The SAME validator `UserLogin.email` uses, deliberately, so this script cannot
+#: mint an account the login endpoint will then refuse.
+#:
+#: It could: this script wrote `admin@odos.test` happily, and the login call came
+#: back "value is not a valid email address: The part after the @-sign is a
+#: special-use or reserved name that cannot be used with email". An account that
+#: exists and cannot be used is worse than a refusal, because the failure shows up
+#: later and somewhere else -- and this is the script you reach for when locked out.
+#:
+#: Reusing EmailStr rather than a regex means the two can never drift apart.
+_EMAIL = TypeAdapter(EmailStr)
 
 
 def main() -> int:
@@ -48,6 +61,20 @@ def main() -> int:
 
     if not email or not password:
         print("ADMIN_EMAIL and ADMIN_PASSWORD are required.", file=sys.stderr)
+        return 2
+
+    try:
+        _EMAIL.validate_python(email)
+    except ValidationError as exc:
+        reason = exc.errors()[0].get("msg", "invalid address")
+        print(f"ADMIN_EMAIL is not an address this API will accept: {reason}", file=sys.stderr)
+        # Named explicitly because the rule is not guessable and .test/.local are
+        # exactly what someone reaches for when inventing a local address.
+        print(
+            "\nReserved domains are refused: .test, .local, localhost and similar.\n"
+            "For local development use something like admin@local.odos.market.",
+            file=sys.stderr,
+        )
         return 2
     if len(password) < 10:
         print("Use a password of at least 10 characters.", file=sys.stderr)

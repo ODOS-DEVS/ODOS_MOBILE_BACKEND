@@ -10,7 +10,7 @@ from app.controllers.notification_controller import (
     register_expo_push_token,
     unregister_expo_push_token,
 )
-from app.core.auth import get_current_user
+from app.core.auth import current_session_key, get_current_user
 from app.core.database import get_db
 from app.models import User
 from app.schemas.notification import (
@@ -61,9 +61,10 @@ def mark_notification_read_state(
 def save_push_token(
     payload: PushTokenUpdate,
     current_user: Annotated[User, Depends(get_current_user)],
+    session_key: Annotated[str | None, Depends(current_session_key)],
     db: Session = Depends(get_db),
 ):
-    return register_expo_push_token(db, current_user, payload.expo_push_token)
+    return register_expo_push_token(db, current_user, payload.expo_push_token, session_key=session_key)
 
 
 @router.delete("/push-token", response_model=UserRead)

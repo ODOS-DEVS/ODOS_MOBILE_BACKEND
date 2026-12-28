@@ -25,9 +25,18 @@ jobs:
     # Alembic runs against a real Postgres rather than SQLite: the migrations
     # use JSONB, ARRAY and GIN indexes, none of which SQLite has, so a SQLite
     # run would pass while the real deploy failed.
+    #
+    # The MAJOR VERSION has to match production, for the same reason. It was 16
+    # while production ran 18 (confirmed from the Coolify dashboard, 2026-12-21),
+    # so the one check that exists to prove the migration chain applies cleanly
+    # was proving it against a version nothing deploys. Behaviour genuinely
+    # differs across majors — 18 alone changed enough that the official image
+    # refuses to start on the data directory layout 16 accepted.
+    #
+    # Keep this, the local docker-compose.yml and production on the same major.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: odos
           POSTGRES_PASSWORD: odos

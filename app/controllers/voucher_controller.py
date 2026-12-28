@@ -419,13 +419,13 @@ def claim_voucher(db: Session, user: User, voucher_id: str) -> VoucherWalletRead
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That promotion is not currently available.",
         )
-    if voucher.availability == "assigned":
+    assignment = _assignment_for_user(db, voucher.id, user.id)
+    if voucher.availability == "assigned" and not assignment:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This promotion is sent directly to selected shoppers and cannot be claimed publicly.",
         )
 
-    assignment = _assignment_for_user(db, voucher.id, user.id)
     if not assignment:
         assignment = VoucherAssignment(
             voucher_id=voucher.id,
@@ -450,6 +450,27 @@ def claim_voucher(db: Session, user: User, voucher_id: str) -> VoucherWalletRead
         status_value=status_value,
         store_name=store_name,
         source=assignment.source,
+    )
+
+
+def redeem_voucher_code(db: Session, user: User, code: str) -> VoucherWalletRead:
+    """Save the voucher a shopper typed the code of, a shop's own included.
+
+    One answer for every code that can't be saved, so guessing tells nobody
+    which codes exist or are waiting for review.
+    """
+    from app.services.promotion_service import normalize_voucher_code
+
+    voucher = db.scalar(select(Voucher).where(Voucher.code == normalize_voucher_code(code)))
+    if voucher is not None:
+        overall_count, _ = _counts_for_voucher(db, voucher.id, user.id)
+        sent_to_them = _assignment_for_user(db, voucher.id, user.id) is not None
+        active = voucher_status(voucher, now=datetime.now(UTC), overall_count=overall_count) == "active"
+        if active and (voucher.availability != "assigned" or sent_to_them):
+            return claim_voucher(db, user, str(voucher.id))
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="That code isn't available. Check the spelling, or ask whoever gave it to you.",
     )
 
 

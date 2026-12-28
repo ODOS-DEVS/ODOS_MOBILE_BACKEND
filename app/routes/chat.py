@@ -14,6 +14,7 @@ from app.controllers.chat_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import limit_chat_message
 from app.models import User
 from app.schemas.chat import (
     ChatMessageRead,
@@ -84,6 +85,7 @@ async def create_thread_message(
     attachment_duration_seconds: Annotated[int | None, Form(ge=0, le=3600)] = None,
     attachment: UploadFile | None = None,
 ):
+    limit_chat_message(current_user)
     return await post_chat_message(
         db,
         current_user,

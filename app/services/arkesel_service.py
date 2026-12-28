@@ -26,6 +26,11 @@ def _arkesel_headers() -> dict[str, str]:
 
 
 def send_sms(*, phone_number: str, message: str) -> None:
+    from app.services.email_outbox import outbox_is_active, store_text
+
+    if outbox_is_active():
+        store_text(phone_number=phone_number, message=message)
+        return
     international_number = to_international_ghana_phone(phone_number)
     payload = {
         "sender": settings.arkesel_sender_id.strip(),

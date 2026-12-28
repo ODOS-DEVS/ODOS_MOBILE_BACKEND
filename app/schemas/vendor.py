@@ -1,9 +1,11 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import VendorStatus
+from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
 
 
@@ -204,6 +206,13 @@ class VendorStoreRead(BaseModel):
     market_slug: str | None
     location: str | None
     phone: str | None = None
+    #: The stored store email, shown so the vendor can see, edit or clear it (D19).
+    email: str | None = None
+    #: Whether phone/email show on the public storefront (D10).
+    contact_public: bool = False
+    #: When the vendor last saved the contact details. Until then they stay
+    #: private even with contact_public on (D19).
+    contact_confirmed_at: datetime | None = None
     latitude: float | None = None
     longitude: float | None = None
     instagram_url: str | None = None
@@ -269,6 +278,17 @@ class VendorDeliverySettingsRead(BaseModel):
     #: True once the shop has set any of its own numbers.
     is_custom: bool = False
 
+    # --- Who delivers (stage 1) ---------------------------------------------
+    #: own | odos | hybrid
+    delivery_mode: str = "own"
+    hybrid_fallback_minutes: int = 10
+    #: Whether ODOS riders can serve this shop at all (courier product on, and
+    #: a zone covers the shop's pin or a default zone exists). When False the
+    #: odos/hybrid options are refused with 422.
+    odos_delivery_available: bool = False
+    #: The shop's own riders on the ODOS app who may currently work.
+    active_rider_count: int = 0
+
 
 class VendorDeliverySettingsUpdate(BaseModel):
     """Null clears an override and returns that field to the platform default.
@@ -284,6 +304,75 @@ class VendorDeliverySettingsUpdate(BaseModel):
     free_delivery_threshold: float | None = Field(default=None, ge=0)
     express_enabled: bool | None = None
     same_day_enabled: bool | None = None
+    delivery_mode: Literal["own", "odos", "hybrid"] | None = None
+    hybrid_fallback_minutes: int | None = Field(default=None, ge=2, le=120)
+
+
+class VendorRider(BaseModel):
+    courier_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+    vehicle_type: str
+    plate_number: str | None
+    #: active | suspended
+    status: str
+    is_online: bool
+    total_deliveries: int
+    rating: float | None
+    last_active_at: datetime | None
+
+
+class RiderOption(BaseModel):
+    courier_id: uuid.UUID
+    name: str
+    vehicle_type: str
+    #: To reach the shop. Null when the rider's position isn't known.
+    minutes_away: int | None
+    rating: float | None
+    total_deliveries: int
+    #: online | busy | offline
+    state: str
+
+
+class RiderOptionsRead(BaseModel):
+    #: The order is packed and no rider has it.
+    can_choose: bool
+    own: list[RiderOption]
+    odos: list[RiderOption]
+
+
+class ChooseRiderRequest(BaseModel):
+    courier_id: uuid.UUID
+
+
+class ChangeRiderRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=160)
+
+
+class RiderChoiceRead(BaseModel):
+    delivery_id: uuid.UUID
+    status: str
+    #: assigned: the shop's own rider has it. asked: ODOS riders are being asked.
+    result: str
+
+
+class VendorRiderInviteRead(BaseModel):
+    id: uuid.UUID
+    full_name: str
+    phone_number: str
+    #: pending | accepted | revoked
+    status: str
+    created_at: datetime
+
+
+class VendorRidersRead(BaseModel):
+    riders: list[VendorRider]
+    invites: list[VendorRiderInviteRead]
+
+
+class VendorRiderInviteCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
+    phone_number: str = Field(min_length=9, max_length=30)
 
 
 class VendorVoucherRead(BaseModel):
@@ -373,8 +462,8 @@ class VendorVoucherRedemptionRead(BaseModel):
 class VendorFlashSaleNominationCreate(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
     event_id: uuid.UUID | None = None
-    proposed_price: int | None = Field(default=None, ge=1)
-    proposed_old_price: int | None = Field(default=None, ge=1)
+    proposed_price: OptionalPriceIn = None
+    proposed_old_price: OptionalPriceIn = None
     stock_limit: int | None = Field(default=None, ge=1)
     max_per_user: int | None = Field(default=None, ge=1)
     vendor_note: str | None = Field(default=None, max_length=255)
@@ -387,8 +476,8 @@ class VendorFlashSaleNominationRead(BaseModel):
     product_id: str
     product_title: str | None = None
     product_image_url: str | None = None
-    proposed_price: int | None = None
-    proposed_old_price: int | None = None
+    proposed_price: OptionalPriceOut = None
+    proposed_old_price: OptionalPriceOut = None
     stock_limit: int | None = None
     units_sold: int | None = None
     units_remaining: int | None = None
@@ -457,6 +546,12 @@ class VendorWalletRead(BaseModel):
     vendor_user_id: uuid.UUID
     currency: str
     available_balance: float
+    #: Part of available_balance still inside the return window or under an
+    #: open return; not withdrawable yet (BIZ-007).
+    held_balance: float = 0.0
+    #: What a withdrawal may take now: available_balance - held_balance.
+    withdrawable_balance: float = 0.0
+    earnings_hold_days: int = 0
     pending_withdrawal_balance: float
     lifetime_earnings: float
     total_withdrawn: float
@@ -522,8 +617,8 @@ class VendorProductCreate(BaseModel):
     category: str = Field(min_length=1, max_length=120)
     category_slug: str | None = Field(default=None, max_length=120)
     subcategory: str | None = Field(default=None, max_length=120)
-    price: int = Field(ge=0)
-    old_price: int | None = Field(default=None, ge=0)
+    price: PriceIn
+    old_price: OptionalPriceIn = None
     stock: int = Field(ge=0)
     image_key: str = Field(default="bag", min_length=1, max_length=100)
     image_url: str | None = Field(default=None, max_length=500)
@@ -536,7 +631,7 @@ class VendorProductCreate(BaseModel):
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     is_negotiable: bool = False
-    min_acceptable_price: int | None = Field(default=None, ge=1)
+    min_acceptable_price: OptionalPriceIn = None
     negotiation_max_quantity: int | None = Field(default=None, ge=1, le=99)
     negotiation_note: str | None = Field(default=None, max_length=255)
 
@@ -584,8 +679,8 @@ class VendorProductUpdate(BaseModel):
     category: str | None = Field(default=None, min_length=1, max_length=120)
     category_slug: str | None = Field(default=None, max_length=120)
     subcategory: str | None = Field(default=None, max_length=120)
-    price: int | None = Field(default=None, ge=0)
-    old_price: int | None = Field(default=None, ge=0)
+    price: OptionalPriceIn = None
+    old_price: OptionalPriceIn = None
     stock: int | None = Field(default=None, ge=0)
     image_key: str | None = Field(default=None, min_length=1, max_length=100)
     image_url: str | None = Field(default=None, max_length=500)
@@ -609,7 +704,7 @@ class VendorProductUpdate(BaseModel):
     #: means "leave alone", matching every other field here; the column is
     #: NOT NULL, so the controller's non-nullable sweep drops it.
     is_negotiable: bool | None = None
-    min_acceptable_price: int | None = Field(default=None, ge=1)
+    min_acceptable_price: OptionalPriceIn = None
     negotiation_max_quantity: int | None = Field(default=None, ge=1, le=99)
     negotiation_note: str | None = Field(default=None, max_length=255)
     status: str | None = Field(default=None, min_length=1, max_length=30)
@@ -722,8 +817,8 @@ class VendorProductRead(BaseModel):
     category: str
     category_slug: str | None = None
     subcategory: str | None = None
-    price: int
-    old_price: int | None = None
+    price: PriceOut
+    old_price: OptionalPriceOut = None
     discount: str | None = None
     stock: int
     reserved_stock: int = 0
@@ -739,7 +834,7 @@ class VendorProductRead(BaseModel):
     #: Price negotiation. The floor appears here because this schema is only
     #: ever returned to the vendor who owns the product.
     is_negotiable: bool = False
-    min_acceptable_price: int | None = None
+    min_acceptable_price: OptionalPriceOut = None
     negotiation_max_quantity: int | None = None
     negotiation_note: str | None = None
     status: str
@@ -756,6 +851,34 @@ class VendorOrderItemRead(BaseModel):
     image_url: str | None = None
     selected_color: str | None = None
     selected_size: str | None = None
+
+
+class VendorOrderDeliveryRead(BaseModel):
+    """Who is carrying this shop's package, when ODOS delivery is involved.
+
+    The rider is named as "First L." and their phone is shared only while they
+    hold the delivery (accepted, not yet finished) -- enough for the shop to
+    hand over the parcel, without keeping a rider's number on file forever.
+    """
+
+    id: uuid.UUID
+    status: str
+    #: odos | vendor
+    fleet: str
+    rider_name: str | None = None
+    rider_phone: str | None = None
+    vehicle_type: str | None = None
+    accepted_at: datetime | None = None
+    picked_up_at: datetime | None = None
+    delivered_at: datetime | None = None
+    #: The code the shop gives the rider at handover. Only while a rider is
+    #: collecting (accepted .. pickup_verification); never sent to the rider.
+    pickup_code: str | None = None
+    #: Wrong pickup-code tries the rider has left (5 locks the code); null
+    #: outside the pickup window.
+    code_attempts_left: int | None = None
+    #: Plain-words step for the seller order page.
+    step_label: str | None = None
 
 
 class VendorOrderRead(BaseModel):
@@ -775,6 +898,8 @@ class VendorOrderRead(BaseModel):
     #: What this vendor is paid for delivering their own package — on top of
     #: the goods, and never commissioned.
     delivery_fee: float = 0.0
+    #: What this shop pays towards the trip if an ODOS rider carries it.
+    shop_delivery_share: float = 0.0
     customer_name: str | None
     customer_phone: str | None = None
     delivery_method: str | None = None
@@ -811,6 +936,8 @@ class VendorOrderRead(BaseModel):
     #: The shopper's own words, where they gave any.
     cancellation_reason: str | None = None
     refund_status: str = "not_applicable"
+    #: The ODOS delivery for this shop's package, if one exists.
+    delivery: VendorOrderDeliveryRead | None = None
     items: list[VendorOrderItemRead]
     timeline: list[OrderStatusEventRead] = []
 

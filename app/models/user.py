@@ -96,6 +96,8 @@ class User(Base):
     city: Mapped[str | None] = mapped_column(String(120), nullable=True)
     region: Mapped[str | None] = mapped_column(String(120), nullable=True)
     expo_push_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: The sign-in that registered it. Ending that one stops the pushes.
+    push_session_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     allow_notifications: Mapped[bool] = mapped_column(
         Boolean,
         default=True,

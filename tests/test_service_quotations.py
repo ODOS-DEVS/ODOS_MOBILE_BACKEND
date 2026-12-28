@@ -8,17 +8,20 @@ honoured, a quote being accepted twice.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.models.service import Service, ServiceQuotation
+from app.models.service import ServiceQuotation
 from app.schemas.service import QuotationRequestWrite, QuotationSendWrite
 from app.services.service_quotation_service import (
     DEFAULT_QUOTE_VALIDITY_DAYS,
     QuotationError,
     _assert_acceptable,
+    can_accept,
     decline_quotation,
+    live_offer,
+    place_offer,
     send_quotation,
 )
 
@@ -60,7 +63,7 @@ class TestCustomerCannotSetThePrice:
 class TestSendingAQuote:
     def test_sets_amount_and_an_expiry(self):
         q = make_quotation()
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
 
         send_quotation(None, q, amount=2500.0, now=now)
 
@@ -70,7 +73,7 @@ class TestSendingAQuote:
 
     def test_provider_can_set_a_shorter_validity(self):
         q = make_quotation()
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         send_quotation(None, q, amount=100.0, validity_days=2, now=now)
         assert q.expires_at == now + timedelta(days=2)
 
@@ -98,7 +101,7 @@ class TestSendingAQuote:
 
 class TestAcceptance:
     def test_a_sent_quote_is_acceptable(self):
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         q = make_quotation(
             status="sent", quoted_amount=500.0, expires_at=now + timedelta(days=1)
         )
@@ -106,7 +109,7 @@ class TestAcceptance:
 
     def test_an_expired_quote_is_refused(self):
         """The provider priced this weeks ago and may not still mean it."""
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         q = make_quotation(
             status="sent", quoted_amount=500.0, expires_at=now - timedelta(seconds=1)
         )
@@ -114,18 +117,18 @@ class TestAcceptance:
             _assert_acceptable(q, now)
 
     def test_cannot_accept_before_a_price_exists(self):
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         with pytest.raises(QuotationError, match="no quotation to accept"):
             _assert_acceptable(make_quotation(status="requested"), now)
 
     def test_cannot_accept_twice(self):
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         q = make_quotation(status="accepted", quoted_amount=500.0)
         with pytest.raises(QuotationError, match="already accepted"):
             _assert_acceptable(q, now)
 
     def test_cannot_accept_a_declined_quote(self):
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        now = datetime(2026, 6, 1, tzinfo=UTC)
         q = make_quotation(status="declined", quoted_amount=500.0)
         with pytest.raises(QuotationError, match="no quotation to accept"):
             _assert_acceptable(q, now)
@@ -147,3 +150,93 @@ class TestClosing:
         q = make_quotation(status="accepted")
         with pytest.raises(QuotationError, match="already closed"):
             decline_quotation(q)
+
+
+class TestNegotiation:
+    """Counters from both sides.
+
+    A provider who says "GH₵1,400, two coats, I supply the paint" expects
+    "I'll buy the paint myself" back. Take-it-or-leave-it turns that into a
+    dead request, which is not how work is bought here.
+    """
+
+    def _offer(self, quotation, role, amount, **kw):
+        return place_offer(quotation, actor_role=role, user_id=None, amount=amount, **kw)
+
+    def test_a_customer_can_counter_the_provider(self):
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1400.0, message="Two coats, I supply the paint.")
+        self._offer(q, "customer", 1000.0, message="I'll buy the paint myself.")
+
+        assert [o.actor_role for o in q.offers] == ["provider", "customer"]
+        assert q.quoted_amount == 1000.0
+
+    def test_only_one_offer_is_ever_live(self):
+        """Two acceptable prices would make "accept" ambiguous about which."""
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1400.0)
+        self._offer(q, "customer", 1000.0)
+        self._offer(q, "provider", 1150.0)
+
+        assert [o.status for o in q.offers] == ["superseded", "superseded", "pending"]
+        assert live_offer(q).amount == 1150.0
+
+    def test_losing_numbers_are_kept(self):
+        """The movement between numbers is what makes the last one feel
+        settled rather than imposed."""
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1400.0)
+        self._offer(q, "customer", 1000.0)
+
+        assert len(q.offers) == 2
+        assert q.offers[0].amount == 1400.0
+
+    def test_you_cannot_accept_your_own_offer(self):
+        """Otherwise "I'll do it for GH₵1,150" becomes a sale the other side
+        never agreed to."""
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1150.0)
+
+        assert can_accept(q, actor_role="customer") is True
+        assert can_accept(q, actor_role="provider") is False
+
+    def test_either_side_can_accept_what_the_other_put_up(self):
+        q = make_quotation(status="sent")
+        self._offer(q, "customer", 900.0)
+        assert can_accept(q, actor_role="provider") is True
+
+    def test_a_customer_counter_is_not_published_as_the_provider_message(self):
+        """`provider_message` is shown as the provider's terms; a customer's
+        words appearing there would misattribute the offer."""
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1400.0, message="Two coats.")
+        self._offer(q, "customer", 1000.0, message="Too much.")
+
+        assert q.provider_message == "Two coats."
+
+    def test_a_closed_request_takes_no_more_offers(self):
+        for closed in ("accepted", "declined", "withdrawn", "expired"):
+            q = make_quotation(status=closed)
+            with pytest.raises(QuotationError, match="closed"):
+                self._offer(q, "customer", 500.0)
+
+    def test_an_offer_needs_a_real_side_and_a_real_amount(self):
+        q = make_quotation(status="sent")
+        with pytest.raises(QuotationError):
+            self._offer(q, "nobody", 500.0)
+        with pytest.raises(QuotationError):
+            self._offer(q, "customer", -1.0)
+
+    def test_declining_closes_the_live_offer_too(self):
+        """A rejected price must not stay acceptable on a dead request."""
+        q = make_quotation(status="sent")
+        self._offer(q, "provider", 1400.0)
+        decline_quotation(q)
+
+        assert live_offer(q) is None
+        assert q.offers[-1].status == "rejected"
+
+    def test_nothing_is_live_before_anyone_has_offered(self):
+        q = make_quotation(status="requested")
+        assert live_offer(q) is None
+        assert can_accept(q, actor_role="customer") is False

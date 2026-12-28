@@ -7,16 +7,20 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
 from app.core.error_reporting import init_error_reporting
+from app.core.log_redaction import hide_tokens_in_logs
 from app.core.redis_client import close_redis, get_redis
 from app.middleware.event_logging import EventLoggingMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
 from app.routes import (
     account,
     admin,
+    admin_delivery,
+    admin_homepage,
     admin_invitations_public,
     admin_rbac,
     admin_services,
@@ -42,12 +46,16 @@ from app.routes import (
     payment_methods,
     payments,
     promo_analytics,
+    provider_projects,
     public_pages,
     realtime,
     recommendations,
+    resources,
     reviews,
+    safety,
     saved_stores,
     services,
+    shopper_alerts,
     vendor,
     vendor_analytics,
     vendor_campaigns,
@@ -65,9 +73,21 @@ from app.services.refund_escalation_service import process_refund_escalations
 from app.services.return_auto_approval_service import process_return_auto_approvals
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
+from app.services.shopper_alerts_service import run_shopper_alerts
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
 
+# Before anything that might log. Defaults to WARNING, which reproduces the previous
+# behaviour exactly -- the root logger was at WARNING with no handlers, so application
+# INFO records went nowhere. `force=True` because uvicorn installs its own configuration
+# first and basicConfig is otherwise a no-op once any handler exists.
+logging.basicConfig(
+    level=settings.log_level.strip().upper() or "WARNING",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    force=True,
+)
+
 init_error_reporting("api")
+hide_tokens_in_logs()
 
 app = FastAPI(title="ODOS Mobile Backend")
 
@@ -88,7 +108,33 @@ DELIVERY_AUTO_RELEASE_INTERVAL_SECONDS = 1800
 RETURN_AUTO_APPROVAL_INTERVAL_SECONDS = 3600
 REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
+# Price drops and saved-search digests. Hourly: price drops caused by a sale window
+# opening are caught within the hour; edits are caught immediately by the hook.
+SHOPPER_ALERTS_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
+
+
+def _field_errors(detail: object) -> list[dict[str, object]] | None:
+    """Field-located errors, kept alongside the flattened `detail` message.
+
+    `detail` stays one sentence for every client that shows it as-is (the
+    mobile app among them); `errors` is additive, for forms that want to put
+    each message next to its field. Only `loc`, `msg` and `type` are passed
+    on -- never the rejected input, which may be a password.
+    """
+    if not isinstance(detail, list):
+        return None
+    errors = []
+    for item in detail:
+        if isinstance(item, dict) and isinstance(item.get("msg"), str):
+            errors.append(
+                {
+                    "loc": [str(part) for part in item.get("loc") or []],
+                    "msg": item["msg"],
+                    "type": str(item.get("type") or "value_error"),
+                }
+            )
+    return errors or None
 
 
 def _detail_to_message(detail: object) -> str:
@@ -111,6 +157,9 @@ def _detail_to_message(detail: object) -> str:
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(_: Request, exc: StarletteHTTPException):
     content: dict[str, object] = {"detail": _detail_to_message(exc.detail)}
+    errors = _field_errors(exc.detail)
+    if errors:
+        content["errors"] = errors
     # DeliveryError (and any future business-error subclass) carries a stable
     # machine-readable `code` alongside the human-readable detail, so clients
     # can branch on business-rule violations instead of string-matching.
@@ -126,10 +175,36 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError):
-    return JSONResponse(
-        status_code=422,
-        content={"detail": _detail_to_message(exc.errors())},
-    )
+    content: dict[str, object] = {"detail": _detail_to_message(exc.errors())}
+    errors = _field_errors(exc.errors())
+    if errors:
+        content["errors"] = errors
+    return JSONResponse(status_code=422, content=content)
+
+
+@app.exception_handler(DataError)
+async def data_error_handler(_: Request, exc: DataError):
+    """A value Postgres will not store is a bad request, not a server fault.
+
+    The one that actually happens is a NUL byte. Postgres text columns reject
+    0x00 outright, so any field carrying one raised `DataError` from inside the
+    commit and surfaced as "Something went wrong on our end" with a full
+    traceback in the logs. Reproduced by sending a chat message containing
+    `\x00`, and again on a profile name -- so it was never about chat, and
+    fixing it per-endpoint would have meant finding every endpoint.
+
+    Answered as 400 with the reason, because the caller can fix it: the byte is
+    invisible, usually pasted in, and never meant. Anything else DataError
+    covers -- a numeric overflow, a bad date -- is equally the caller's input
+    and equally not a 500.
+    """
+    message = str(getattr(exc, "orig", exc))
+    if "NUL (0x00)" in message:
+        detail = "That text contains a character we can't store. Remove it and try again."
+    else:
+        detail = "We couldn't accept one of those values. Check the form and try again."
+    logger.info("Rejected unstorable value: %s", message[:200])
+    return JSONResponse(status_code=400, content={"detail": detail})
 
 
 async def _vendor_order_reminder_loop() -> None:
@@ -150,6 +225,34 @@ async def _delivery_sla_monitor_loop() -> None:
         except Exception:
             logger.exception("Delivery SLA monitor loop failed")
         await asyncio.sleep(DELIVERY_SLA_MONITOR_INTERVAL_SECONDS)
+
+
+async def _delivery_offer_expiry_loop() -> None:
+    """Widen hybrid offers past their fallback and retire offers past SLA.
+
+    Offers last a minute, so this looks every few seconds.
+
+    Celery beat ran this, but the in-process scheduler never did, so
+    a deployment without Celery left unclaimed offers sitting forever."""
+    from app.services.delivery_dispatch_service import process_stale_offer_expiry
+
+    while True:
+        try:
+            await asyncio.to_thread(process_stale_offer_expiry)
+        except Exception:
+            logger.exception("Delivery offer expiry loop failed")
+        await asyncio.sleep(10)
+
+
+async def _delivery_watch_loop() -> None:
+    from app.services.delivery_watch_service import process_delivery_watch
+
+    while True:
+        try:
+            await asyncio.to_thread(process_delivery_watch)
+        except Exception:
+            logger.exception("Delivery watch loop failed")
+        await asyncio.sleep(120)
 
 
 async def _promo_reminder_loop() -> None:
@@ -250,6 +353,15 @@ async def _services_maintenance_loop() -> None:
         await asyncio.sleep(SERVICES_MAINTENANCE_INTERVAL_SECONDS)
 
 
+async def _shopper_alerts_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_shopper_alerts)
+        except Exception:
+            logger.exception("Shopper alerts loop failed")
+        await asyncio.sleep(SHOPPER_ALERTS_INTERVAL_SECONDS)
+
+
 def _bootstrap_admin_rbac() -> None:
     """Sync the permission catalogue and seed default roles.
 
@@ -302,6 +414,8 @@ async def on_startup() -> None:
 
     asyncio.create_task(_vendor_order_reminder_loop())
     asyncio.create_task(_delivery_sla_monitor_loop())
+    asyncio.create_task(_delivery_offer_expiry_loop())
+    asyncio.create_task(_delivery_watch_loop())
     asyncio.create_task(_promo_reminder_loop())
     asyncio.create_task(_negotiation_reminder_loop())
     asyncio.create_task(_order_lifecycle_loop())
@@ -312,6 +426,7 @@ async def on_startup() -> None:
     asyncio.create_task(_financial_integrity_loop())
     asyncio.create_task(_booking_escrow_loop())
     asyncio.create_task(_services_maintenance_loop())
+    asyncio.create_task(_shopper_alerts_loop())
 
 
 @app.on_event("shutdown")
@@ -355,18 +470,25 @@ app.include_router(payment_methods.router, prefix="/api")
 app.include_router(loyalty.router, prefix="/api")
 app.include_router(guides.router, prefix="/api")
 app.include_router(guides.admin_router, prefix="/api")
+app.include_router(resources.router, prefix="/api")
+app.include_router(resources.admin_router, prefix="/api")
 app.include_router(home_feed.router, prefix="/api")
 app.include_router(services.router, prefix="/api")
 app.include_router(services.bookings_router, prefix="/api")
 app.include_router(services.vendor_router, prefix="/api")
 app.include_router(services.quotations_router, prefix="/api")
+app.include_router(provider_projects.router, prefix="/api")
 app.include_router(admin_services.router, prefix="/api")
+app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")
+app.include_router(admin_delivery.router, prefix="/api")
 # Unauthenticated, token-gated: the account does not exist yet.
 app.include_router(admin_invitations_public.router, prefix="/api")
 app.include_router(customer_wallet.router, prefix="/api")
 app.include_router(realtime.router, prefix="/api")
 app.include_router(reviews.router, prefix="/api")
+app.include_router(safety.router, prefix="/api")
+app.include_router(safety.admin_router, prefix="/api")
 app.include_router(vouchers.router, prefix="/api")
 app.include_router(vendor.router, prefix="/api")
 app.include_router(courier.router, prefix="/api")
@@ -381,5 +503,7 @@ app.include_router(promo_analytics.router, prefix="/api")
 app.include_router(negotiations.router, prefix="/api")
 app.include_router(saved_stores.router, prefix="/api")
 app.include_router(wishlist.router, prefix="/api")
+app.include_router(shopper_alerts.search_router, prefix="/api")
+app.include_router(shopper_alerts.me_router, prefix="/api")
 
 app.mount("/uploads", StaticFiles(directory=uploads_directory), name="uploads")

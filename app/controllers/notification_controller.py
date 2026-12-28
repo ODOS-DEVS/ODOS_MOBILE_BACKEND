@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import NotificationEvent, NotificationRead, Order, User
@@ -81,18 +82,33 @@ def _notification_events_query(user: User):
     for every event already in the table without a backfill, and stays correct
     the moment a vendor is approved or suspended.
     """
-    query = (
+    return (
         select(NotificationEvent)
-        .where(NotificationEvent.user_id == user.id)
+        .where(NotificationEvent.user_id == user.id, *_audience_filter(user))
         .order_by(NotificationEvent.created_at.desc())
     )
 
-    if not _is_approved_vendor(user):
-        query = query.where(
-            NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
-            NotificationEvent.kind.not_like("vendor_%"),
-        )
-    return query
+
+def _audience_filter(user: User) -> tuple:
+    """The feed's audience rule, shared by the list and both counts.
+
+    The counts used to be unfiltered, so a shopper's badge and `total_count`
+    included vendor rows the list then hid (INT-001).
+
+    A rider's withdrawals share their kinds with a shop's, so anything that
+    opens in the rider app stays, whatever its kind.
+    """
+    if _is_approved_vendor(user):
+        return ()
+    return (
+        or_(
+            NotificationEvent.route_type.like("courier!_%", escape="!"),
+            and_(
+                NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
+                NotificationEvent.kind.not_like("vendor_%"),
+            ),
+        ),
+    )
 
 
 def _is_approved_vendor(user: User) -> bool:
@@ -100,12 +116,18 @@ def _is_approved_vendor(user: User) -> bool:
     return getattr(user, "vendor_status", None) == VendorStatus.APPROVED
 
 
-def _count_notification_events(db: Session, user: User) -> int:
+def _count_notification_events(db: Session, user: User, *, visible_only: bool = False) -> int:
+    """Rows for this user. `visible_only` applies the feed's audience rule.
+
+    Bootstrap asks for *all* rows (a shopper holding only vendor rows must not
+    be re-seeded on every visit); `total_count` asks for the visible ones.
+    """
+    filters = _audience_filter(user) if visible_only else ()
     return int(
         db.scalar(
             select(func.count())
             .select_from(NotificationEvent)
-            .where(NotificationEvent.user_id == user.id)
+            .where(NotificationEvent.user_id == user.id, *filters)
         )
         or 0
     )
@@ -119,7 +141,9 @@ def _count_unread_notifications(db: Session, user: User) -> int:
     notification_ids = {
         _normalize_notification_key(notification_id)
         for notification_id in db.scalars(
-            select(NotificationEvent.id).where(NotificationEvent.user_id == user.id)
+            select(NotificationEvent.id).where(
+                NotificationEvent.user_id == user.id, *_audience_filter(user)
+            )
         ).all()
     }
     if not notification_ids:
@@ -176,7 +200,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             user,
             kind="order_placed",
             title="Order placed successfully",
-            body=f"Order #{order.order_number} is now being prepared for delivery.",
+            body=f"Order #{order.order_number} was placed.",
             icon="bag-handle-outline",
             accent="neutral",
             action_label="Track order",
@@ -242,7 +266,7 @@ def list_notification_events_page(
     return NotificationPageRead(
         items=[NotificationEventRead.model_validate(item) for item in items],
         has_more=has_more,
-        total_count=_count_notification_events(db, user),
+        total_count=_count_notification_events(db, user, visible_only=True),
         unread_count=_count_unread_notifications(db, user),
     )
 
@@ -329,15 +353,28 @@ def mark_notification_keys_read(
     return list_notification_read_keys(db, user)
 
 
-def register_expo_push_token(db: Session, user: User, expo_push_token: str) -> User:
-    user.expo_push_token = expo_push_token.strip()
+def register_expo_push_token(
+    db: Session, user: User, expo_push_token: str, *, session_key: str | None = None
+) -> User:
+    token = expo_push_token.strip()
+    if not token.startswith(("ExponentPushToken[", "ExpoPushToken[")):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="That isn't a push token."
+        )
+    # A phone belongs to whoever signed in on it last. Without this the person
+    # before them, signed out without a connection, kept sending theirs there.
+    db.execute(
+        update(User).where(User.expo_push_token == token, User.id != user.id).values(expo_push_token=None)
+    )
+    user.expo_push_token = token
+    user.push_session_key = session_key
     db.commit()
     db.refresh(user)
     return user
 
 
 def unregister_expo_push_token(db: Session, user: User) -> User:
-    user.expo_push_token = None
+    user.expo_push_token = user.push_session_key = None
     db.commit()
     db.refresh(user)
     return user

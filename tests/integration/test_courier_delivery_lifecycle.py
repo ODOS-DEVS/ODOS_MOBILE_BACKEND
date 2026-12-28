@@ -237,21 +237,27 @@ def test_a_released_delivery_can_be_offered_again(db):
 
     advance_delivery(db, user, delivery.id, "release")
     db.refresh(delivery)
-    assert delivery.status == "pending_assignment"
+    # Release now re-offers on its own (BIZ-038, D16): the delivery goes
+    # straight back into the pool with a fresh offer.
+    assert delivery.status == "offered"
     assert delivery.courier_id is None
     assert delivery.order.courier_id is None
 
+    reoffer = db.scalar(
+        select(DeliveryOffer).where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+    )
+    assert reoffer is not None and reoffer.id != first.id
+
     second = open_offer(db, delivery)
     db.flush()
-
-    assert second.id != first.id
+    assert second.id not in (first.id, reoffer.id)
     db.refresh(delivery)
     assert delivery.status == "offered"
 
     offers = db.scalars(
         select(DeliveryOffer).where(DeliveryOffer.delivery_id == delivery.id)
     ).all()
-    assert len(offers) == 2
+    assert len(offers) == 3  # first, the re-offer on release, and this one
     assert sum(1 for o in offers if o.status == "open") == 1
 
 
@@ -276,11 +282,13 @@ def test_only_one_open_offer_per_delivery_can_exist(db):
 
 
 def test_location_is_rejected_without_an_active_delivery(db):
-    """§20: riders are not tracked when they are not delivering."""
+    """§20: riders are not tracked when they are neither delivering nor online for work."""
     from app.controllers.courier_controller import update_courier_location
     from app.schemas.courier import CourierLocationUpdate
 
     user, courier = _courier(db)
+    courier.is_online = False
+    db.flush()
 
     with pytest.raises(HTTPException) as exc:
         update_courier_location(
@@ -373,7 +381,8 @@ def test_expired_offers_leave_the_pool_and_free_the_delivery(db):
 
     assert list_delivery_pool(db, user) == []
 
-    assert expire_stale_offers(db) == 1
+    # Asked again and again for a while; then nobody is coming.
+    assert expire_stale_offers(db, now=datetime.now(UTC) + timedelta(minutes=16)) == 1
     db.refresh(offer)
     db.refresh(delivery)
     assert offer.status == "expired"
@@ -452,7 +461,9 @@ def test_a_vendor_with_a_fleet_gets_first_refusal_then_it_escalates(db):
     open_pool_user, _ = _courier(db)
 
     delivery = _delivery(db, _order(db), status="pending_assignment", vendor_id=store.id)
-    first = open_offer(db, delivery, sla_minutes=-1)
+    first = open_offer(db, delivery)
+    first.sla_deadline = datetime.now(UTC) - timedelta(minutes=1)
+    db.flush()
     db.flush()
 
     assert first.vendor_id == store.id
@@ -461,7 +472,7 @@ def test_a_vendor_with_a_fleet_gets_first_refusal_then_it_escalates(db):
     # scope is asserted on the row itself above.)
     assert list_delivery_pool(db, open_pool_user) == []
 
-    expire_stale_offers(db)
+    expire_stale_offers(db, now=datetime.now(UTC) + timedelta(minutes=16))
     db.refresh(first)
     assert first.status == "expired"
 

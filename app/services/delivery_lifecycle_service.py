@@ -65,6 +65,8 @@ FAILED = "failed"
 CONFIRMATION_CUSTOMER = "customer"
 CONFIRMATION_AUTO_RELEASE = "auto_release"
 CONFIRMATION_ADMIN_OVERRIDE = "admin_override"
+#: The ODOS rider typed the shopper's drop-off code (delivery stage 2).
+CONFIRMATION_COURIER_CODE = "courier_code"
 
 # --- Settlement status ---
 SETTLEMENT_NOT_ELIGIBLE = "not_eligible"
@@ -263,6 +265,94 @@ def dispatch_package(
     return True
 
 
+def dispatch_package_with_courier(
+    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None
+) -> bool:
+    """The ODOS rider has collected this bag (the shop's pickup code matched).
+
+    The courier-side twin of dispatch_package: the package goes
+    out_for_delivery with its own auto-release clock, and the timeline says a
+    rider collected it. Two differences, both deliberate:
+
+    * no fulfilment-ladder check -- the shop handed the parcel over and gave
+      the rider its code, which is the dispatch;
+    * no SMS. The shopper hears through the in-app notification and push that
+      carries their drop-off code (delivery_handover_service).
+
+    Idempotent: a package already out (the shop dispatched it themselves) or
+    finished is left alone.
+    """
+    if package.vendor_status == "cancelled" or package.delivery_status in (
+        OUT_FOR_DELIVERY,
+        DELIVERED,
+    ):
+        return False
+
+    now = datetime.now(UTC)
+    package.delivery_status = OUT_FOR_DELIVERY
+    package.vendor_status = "out_for_delivery"
+    package.dispatched_at = now
+    package.dispatch_attempt_count = (package.dispatch_attempt_count or 0) + 1
+    package.auto_release_at = now + timedelta(hours=AUTO_RELEASE_GRACE_HOURS)
+    package.delivery_reminder_sent_at = None
+    package.reschedule_requested_at = None
+    package.reschedule_note = None
+    package.tracking_eta = "Out for delivery · with your ODOS rider"
+
+    recompute_order_rollup(order)
+    _record_event(
+        db,
+        order,
+        status_value=OUT_FOR_DELIVERY,
+        actor_role="courier",
+        actor_id=rider_user_id,
+        note=_package_note(order, package, "collected by the ODOS rider"),
+        event_type="COURIER_PICKED_UP",
+        extra_metadata={
+            "attempt": package.dispatch_attempt_count,
+            "package_id": str(package.id),
+            "package_number": package.package_number,
+            "store_name": package.store_name,
+        },
+    )
+    return True
+
+
+def complete_package_by_courier_code(
+    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None
+) -> set[uuid.UUID]:
+    """The rider typed the shopper's drop-off code: the package is delivered
+    through the one completion path, so vendor settlement (and the rider's
+    own credit, see on_package_completed) fire exactly once. The caller
+    commits."""
+    if package.vendor_status == "cancelled" or package.delivery_status == DELIVERED:
+        return set()
+    changed = _complete_package(
+        db,
+        order,
+        package,
+        confirmation_method=CONFIRMATION_COURIER_CODE,
+        actor_role="courier",
+        actor_id=rider_user_id,
+        note=_package_note(order, package, "handed over · delivery code confirmed"),
+        event_type="COURIER_CODE_VERIFIED",
+    )
+    remaining = [
+        p for p in order.packages if p.vendor_status != "cancelled" and p.delivery_status != DELIVERED
+    ]
+    _notify_customer_delivered(
+        db,
+        order,
+        title="Order delivered" if not remaining else "Package delivered",
+        body=(
+            f"Order #{order.order_number} has arrived. Thanks for shopping with ODOS."
+            if not remaining
+            else f"Part of order #{order.order_number} has arrived. {len(remaining)} more on the way."
+        ),
+    )
+    return changed
+
+
 def _package_note(order: Order, package: OrderPackage, verb: str) -> str:
     """Timeline copy that names the shop when there is more than one.
 
@@ -356,6 +446,21 @@ def _complete_package(
     # transaction, same commit) rather than a separate async pipeline —
     # crediting a wallet is pure Postgres arithmetic here, not an external
     # payment-gateway call, so there's nothing to make "pending" about it.
+    # An ODOS rider carrying this bag finishes with it, whoever completed the
+    # package (their verified code, the shopper, support, auto-release), and
+    # is paid exactly once. Before vendor settlement on purpose: settlement
+    # reads whether ODOS carried the bag to decide who keeps the delivery fee.
+    from app.services.delivery_settlement_service import on_package_completed
+
+    on_package_completed(
+        db,
+        order,
+        package,
+        confirmation_method=confirmation_method,
+        actor_role=actor_role,
+        actor_id=actor_id,
+    )
+
     changed_wallet_vendor_ids: set[uuid.UUID] = set()
     if package.vendor_user_id:
         changed_wallet_vendor_ids = settle_vendor_wallets_for_order(
@@ -488,6 +593,18 @@ def confirm_delivery_by_customer(
             "DELIVERY_NOT_STARTED",
             "This hasn't been dispatched yet — there's nothing to confirm.",
         )
+
+    from app.services.delivery_settlement_service import is_coming_back
+
+    # Confirming pays the shop, and this package is on its way back to it.
+    coming_back = [p for p in outstanding if is_coming_back(db, order, p)]
+    if len(not_dispatched) + len(coming_back) == len(outstanding):
+        raise _err(
+            "DELIVERY_COMING_BACK",
+            "The rider couldn't deliver this and is taking it back to the shop, so there's nothing to confirm. "
+            "If you do have it, contact ODOS support.",
+        )
+    outstanding = [p for p in outstanding if p not in coming_back]
 
     changed_wallet_vendor_ids: set[uuid.UUID] = set()
     for package in outstanding:
@@ -648,6 +765,10 @@ def send_auto_release_reminder(db: Session, order: Order, package: OrderPackage)
     """Idempotency guard is `delivery_reminder_sent_at IS NULL` in the
     caller's candidate query — this just performs the send + marks it sent
     in the same transaction so a crash between the two can't double-send."""
+    from app.services.delivery_settlement_service import odos_still_has_it
+
+    if odos_still_has_it(db, order, package):
+        return  # It isn't going to mark itself delivered.
     label = (
         package.store_name or f"Package {package.package_number}"
         if len(order.packages) > 1
@@ -723,6 +844,11 @@ def auto_release_package(db: Session, order_id, package_id) -> tuple[Order | Non
     if not is_eligible_for_auto_release(order, package, now):
         return order, set()
 
+    from app.services.delivery_settlement_service import handover_is_failing, odos_still_has_it
+
+    if handover_is_failing(db, order, package) or odos_still_has_it(db, order, package):
+        return order, set()
+
     label = (
         package.store_name or f"Package {package.package_number}"
         if len(order.packages) > 1
@@ -759,7 +885,23 @@ def auto_release_package(db: Session, order_id, package_id) -> tuple[Order | Non
     return order, changed_wallet_vendor_ids
 
 
-def admin_override_deliver(db: Session, admin_user: User, order_id: str, *, reason: str) -> tuple[Order, set[uuid.UUID]]:
+def admin_override_deliver(
+    db: Session,
+    admin_user: User,
+    order_id: str,
+    *,
+    reason: str,
+    allow_undispatched: bool = False,
+) -> tuple[Order, set[uuid.UUID]]:
+    """Mark an order delivered for the shopper, as ODOS support.
+
+    D17: the ordinary admin status change obeys the fulfilment ladder, so it
+    may only complete an order that has left the shop. Marking an
+    undispatched order delivered skips the vendor entirely and starts
+    settlement for goods nobody shipped. That takes the explicit force-deliver
+    endpoint (`allow_undispatched=True`), which is permission-gated, needs a
+    reason and is audited.
+    """
     if not reason or not reason.strip():
         raise _err("ADMIN_REASON_REQUIRED", "An override reason is required to force-complete a delivery.")
 
@@ -770,6 +912,16 @@ def admin_override_deliver(db: Session, admin_user: User, order_id: str, *, reas
         raise _err("ORDER_NOT_READY_FOR_DISPATCH", "Only paid orders can be marked delivered.")
     if order.delivery_status == DELIVERED:
         return order, set()
+    if not allow_undispatched:
+        live = [p for p in (order.packages or []) if (p.vendor_status or "") != "cancelled"]
+        undispatched = [p for p in live if (p.vendor_status or "") not in ("out_for_delivery", "delivered")]
+        if (live and undispatched) or (not live and (order.vendor_status or "") not in ("out_for_delivery", "delivered")):
+            raise _err(
+                "ORDER_NOT_DISPATCHED",
+                "This order hasn't been dispatched, so it can't be marked delivered. "
+                "If it really reached the customer, use Force deliver with a reason.",
+                status.HTTP_409_CONFLICT,
+            )
 
     changed_wallet_vendor_ids = _complete_delivery(
         db,

@@ -156,6 +156,7 @@ def send_invitation_email(
     able to record an invitation as sent when nothing left the building. The
     brief is explicit about not pretending.
     """
+    from app.services.email_outbox import outbox_is_active
     from app.services.email_service import (
         _cta,
         _detail_panel,
@@ -168,7 +169,7 @@ def send_invitation_email(
         send_transactional_email,
     )
 
-    if not settings.brevo_is_configured:
+    if not settings.brevo_is_configured and not outbox_is_active():
         raise RuntimeError(
             "Email sending is not configured, so the invitation cannot be delivered."
         )

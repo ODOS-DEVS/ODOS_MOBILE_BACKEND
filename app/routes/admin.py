@@ -1,11 +1,12 @@
 from datetime import UTC, date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.admin.account_closure import close_vendor_account
 from app.controllers.admin_controller import (
@@ -14,6 +15,7 @@ from app.controllers.admin_controller import (
     archive_admin_voucher,
     bootstrap_first_admin,
     bulk_generate_admin_vouchers,
+    cancel_suspended_vendor_open_orders,
     create_admin_category,
     create_admin_flash_sale_event,
     create_admin_market,
@@ -63,6 +65,7 @@ from app.controllers.admin_controller import (
     restore_admin_store,
     resume_admin_voucher,
     review_admin_voucher,
+    summarize_admin_products,
     update_admin_category,
     update_admin_flash_sale_event,
     update_admin_market,
@@ -126,6 +129,7 @@ from app.controllers.order_cancellation_controller import (
     settle_refund_to_wallet,
 )
 from app.controllers.vendor_controller import (
+    admin_application_item,
     approve_vendor_application,
     list_vendor_applications,
     read_application_business_certificate,
@@ -144,6 +148,7 @@ from app.core.admin_permissions import (
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import limit_login
+from app.helpers.request_models import validated
 from app.models import User
 from app.routes.admin_list_params import AdminListParams
 from app.schemas.admin import (
@@ -187,6 +192,8 @@ from app.schemas.admin import (
     AdminUserDetailRead,
     AdminUserRead,
     AdminUserStatusUpdate,
+    AdminVendorOpenOrdersCancelRead,
+    AdminVendorOpenOrdersCancelRequest,
     AdminVendorRead,
     AdminVendorStatusUpdate,
     AdminVendorWithdrawalRequestRead,
@@ -232,9 +239,9 @@ from app.schemas.promo_analytics import (
 from app.schemas.user import AuthToken, UserCreate, UserLogin, UserRead
 from app.schemas.vendor import (
     VendorApplicationListItem,
-    VendorApplicationRead,
     VendorApplicationReviewPayload,
 )
+from app.services.finance_math import MAX_AMOUNT
 from app.services.inventory_service import products_below_their_category_floor
 from app.services.promo_analytics_service import (
     ENTITY_TYPES as PROMO_ENTITY_TYPES,
@@ -290,6 +297,71 @@ RequireReviewsAdmin = Annotated[User, Depends(require_admin_feature("reviews"))]
 RequireNotificationsAdmin = Annotated[User, Depends(require_admin_feature("notifications"))]
 RequireDeliveryAdmin = Annotated[User, Depends(require_admin_feature("delivery"))]
 
+
+# Action-level guards for every write below.
+#
+# The module guards above answer "may this person reach this area", which is the
+# right question for a list or a detail page and the wrong one for anything that
+# changes a record. Only thirteen of the ninety-six catalogue permissions were
+# checked at action level, so within a module a role's individual permissions
+# decided nothing.
+#
+# Measured, not assumed: the Analyst role -- "holds no permission that changes a
+# business record" -- holds `products.view`, which granted the products module,
+# and PATCH /products/{id}/status answered 200. A read-only account approved a
+# pending product and put it on sale.
+RequireUserSuspend = Annotated[User, Depends(require_permission("users.suspend"))]
+RequireVendorStatus = Annotated[
+    User, Depends(require_permission("vendors.suspend", "vendors.activate"))
+]
+RequireVendorApprove = Annotated[User, Depends(require_permission("vendors.approve"))]
+#: Bulk cancel-and-refund of a suspended vendor's orders: an order action, so
+#: it needs the order-cancel permission, not a vendor one (BIZ-020).
+RequireOrdersCancel = Annotated[User, Depends(require_permission("orders.cancel"))]
+RequireVendorReject = Annotated[User, Depends(require_permission("vendors.reject"))]
+RequireStoreSuspend = Annotated[User, Depends(require_permission("stores.suspend"))]
+RequireStoreUpdate = Annotated[User, Depends(require_permission("stores.update"))]
+RequireMarketCreate = Annotated[User, Depends(require_permission("markets.create"))]
+RequireMarketUpdate = Annotated[User, Depends(require_permission("markets.update"))]
+RequireMarketDelete = Annotated[User, Depends(require_permission("markets.delete"))]
+RequireCategoryCreate = Annotated[User, Depends(require_permission("categories.create"))]
+RequireCategoryUpdate = Annotated[User, Depends(require_permission("categories.update"))]
+RequireCategoryDelete = Annotated[User, Depends(require_permission("categories.delete"))]
+RequireProductCreate = Annotated[User, Depends(require_permission("products.create"))]
+RequireProductUpdate = Annotated[User, Depends(require_permission("products.update"))]
+#: One endpoint sets every product status, so it accepts any of the four
+#: decisions that endpoint can express.
+RequireProductStatus = Annotated[
+    User,
+    Depends(
+        require_permission(
+            "products.approve", "products.reject", "products.publish", "products.unpublish"
+        )
+    ),
+]
+RequirePromotionCreate = Annotated[User, Depends(require_permission("promotions.create"))]
+RequirePromotionUpdate = Annotated[User, Depends(require_permission("promotions.update"))]
+RequirePromotionDelete = Annotated[User, Depends(require_permission("promotions.delete"))]
+RequirePromotionReview = Annotated[
+    User, Depends(require_permission("promotions.approve_submissions"))
+]
+RequireNegotiations = Annotated[
+    User, Depends(require_permission("promotions.manage_negotiations"))
+]
+RequireReviewModerate = Annotated[User, Depends(require_permission("reviews.moderate"))]
+RequireOrderUpdate = Annotated[User, Depends(require_permission("orders.update"))]
+RequireReturnDecide = Annotated[User, Depends(require_permission("returns.decide"))]
+RequireDeliverySettings = Annotated[
+    User, Depends(require_permission("delivery.manage_settings"))
+]
+RequireNotificationView = Annotated[User, Depends(require_permission("notifications.view"))]
+
+
+
+#: Whole-cedi ceiling on a price. Prices are integers and the payment row stores subunits in
+#: a Postgres `integer`, so anything above this overflows at CHECKOUT rather than being
+#: refused at entry -- a product priced 99,999,999 was accepted and then 500'd the order.
+MAX_PRICE = int(MAX_AMOUNT)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -347,8 +419,11 @@ async def admin_login(request: Request, db: Session = Depends(get_db)):
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
 
-    limit_login(request, credentials.email)
-    return login_admin_user(db, credentials, request=request)
+    # The body had to be awaited, which makes this an async route; the rest is
+    # blocking (Redis rate limit, the password hash, the database), so it runs
+    # in the threadpool rather than stalling every other request (INT-009).
+    await run_in_threadpool(limit_login, request, credentials.email)
+    return await run_in_threadpool(login_admin_user, db, credentials, request=request)
 
 
 @router.get("/auth/me", response_model=UserRead)
@@ -411,6 +486,20 @@ def admin_kpi_metrics(
     return get_kpi_metrics(db, current_user)
 
 
+@router.get("/email-outbox")
+def get_email_outbox(
+    current_user: RequireUsersAdmin,
+    to: Annotated[str | None, Query(max_length=254)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """Email staging kept instead of sending, newest first. 404 in production."""
+    from app.services.email_outbox import list_emails, outbox_is_active
+
+    if not outbox_is_active():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="There is no email outbox here.")
+    return {"items": list_emails(to=to, limit=limit)}
+
+
 @router.get("/users", response_model=AdminPageRead[AdminUserRead])
 def get_users(
     current_user: RequireUsersAdmin,
@@ -434,7 +523,7 @@ def get_user(
 def patch_user_status(
     user_id: str,
     payload: AdminUserStatusUpdate,
-    current_user: RequireUsersAdmin,
+    current_user: RequireUserSuspend,
     db: Session = Depends(get_db),
 ):
     return update_admin_user_status(db, current_user, user_id, payload)
@@ -492,10 +581,25 @@ def get_vendor(
 def patch_vendor_status(
     vendor_id: str,
     payload: AdminVendorStatusUpdate,
-    current_user: RequireVendorsAdmin,
+    current_user: RequireVendorStatus,
     db: Session = Depends(get_db),
 ):
     return update_admin_vendor_status(db, current_user, vendor_id, payload)
+
+
+@router.post(
+    "/vendors/{vendor_id}/cancel-open-orders",
+    response_model=AdminVendorOpenOrdersCancelRead,
+)
+def post_cancel_suspended_vendor_orders(
+    vendor_id: str,
+    current_user: RequireOrdersCancel,
+    payload: AdminVendorOpenOrdersCancelRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    return cancel_suspended_vendor_open_orders(
+        db, current_user, vendor_id, note=payload.note if payload else None
+    )
 
 
 @router.get("/vendor-applications", response_model=AdminPageRead[VendorApplicationListItem])
@@ -534,27 +638,29 @@ async def get_application_business_certificate(
     )
 
 
-@router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationRead)
+@router.patch("/vendor-applications/{application_id}/approve", response_model=VendorApplicationListItem)
 def approve_application(
     application_id: str,
-    current_user: RequireVendorsAdmin,
+    current_user: RequireVendorApprove,
     db: Session = Depends(get_db),
 ):
-    return approve_vendor_application(db, current_user, application_id)
+    return admin_application_item(approve_vendor_application(db, current_user, application_id))
 
 
-@router.patch("/vendor-applications/{application_id}/reject", response_model=VendorApplicationRead)
+@router.patch("/vendor-applications/{application_id}/reject", response_model=VendorApplicationListItem)
 def reject_application(
     application_id: str,
     payload: VendorApplicationReviewPayload,
-    current_user: RequireVendorsAdmin,
+    current_user: RequireVendorReject,
     db: Session = Depends(get_db),
 ):
-    return reject_vendor_application(
-        db,
-        current_user,
-        application_id,
-        payload.rejection_reason,
+    return admin_application_item(
+        reject_vendor_application(
+            db,
+            current_user,
+            application_id,
+            payload.rejection_reason,
+        )
     )
 
 
@@ -631,7 +737,7 @@ def get_store(
 def patch_store_status(
     store_id: str,
     payload: AdminStoreStatusUpdate,
-    current_user: RequireStoresAdmin,
+    current_user: RequireStoreSuspend,
     db: Session = Depends(get_db),
 ):
     return update_admin_store_status(db, current_user, store_id, payload)
@@ -668,7 +774,7 @@ async def get_store_business_certificate(
 def patch_store_verification(
     store_id: str,
     payload: AdminStoreVerificationUpdate,
-    current_user: RequireStoresAdmin,
+    current_user: RequireStoreUpdate,
     db: Session = Depends(get_db),
 ):
     """Grant or take back the verified badge.
@@ -687,7 +793,7 @@ async def post_store(
     category: Annotated[str, Form(min_length=2, max_length=120)],
     region: Annotated[str, Form(min_length=2, max_length=120)],
     city: Annotated[str, Form(min_length=2, max_length=120)],
-    current_user: RequireStoresAdmin,
+    current_user: RequireStoreUpdate,
     db: Session = Depends(get_db),
     description: Annotated[str | None, Form(max_length=255)] = None,
     slug: Annotated[str | None, Form(max_length=80)] = None,
@@ -698,7 +804,8 @@ async def post_store(
     logo_image: UploadFile | None = File(default=None),
     banner_image: UploadFile | None = File(default=None),
 ):
-    payload = AdminStoreUpsert(
+    payload = validated(
+        AdminStoreUpsert,
         name=name,
         slug=slug,
         description=description or "",
@@ -726,14 +833,15 @@ def get_markets(
 @router.post("/markets", response_model=AdminMarketRead, status_code=status.HTTP_201_CREATED)
 async def post_market(
     name: Annotated[str, Form(min_length=1, max_length=120)],
-    current_user: RequireMarketsAdmin,
+    current_user: RequireMarketCreate,
     db: Session = Depends(get_db),
     slug: Annotated[str | None, Form(max_length=50)] = None,
     image_key: Annotated[str | None, Form(alias="image", max_length=200)] = None,
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminMarketUpsert(
+    payload = validated(
+        AdminMarketUpsert,
         name=name,
         slug=slug,
         image=image_key,
@@ -746,14 +854,15 @@ async def post_market(
 async def patch_market(
     market_id: str,
     name: Annotated[str, Form(min_length=1, max_length=120)],
-    current_user: RequireMarketsAdmin,
+    current_user: RequireMarketUpdate,
     db: Session = Depends(get_db),
     slug: Annotated[str | None, Form(max_length=50)] = None,
     image_key: Annotated[str | None, Form(alias="image", max_length=200)] = None,
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminMarketUpsert(
+    payload = validated(
+        AdminMarketUpsert,
         name=name,
         slug=slug,
         image=image_key,
@@ -765,7 +874,7 @@ async def patch_market(
 @router.delete("/markets/{market_id}")
 def remove_market(
     market_id: str,
-    current_user: RequireMarketsAdmin,
+    current_user: RequireMarketDelete,
     db: Session = Depends(get_db),
 ):
     delete_admin_market(db, current_user, market_id)
@@ -794,7 +903,7 @@ def get_promo_banner(
 @router.post("/promo-banners", response_model=AdminPromoBannerRead, status_code=status.HTTP_201_CREATED)
 async def post_promo_banner(
     title: Annotated[str, Form(min_length=2, max_length=120)],
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
     subtitle: Annotated[str | None, Form(max_length=255)] = None,
     cta_label: Annotated[str, Form(min_length=2, max_length=80)] = "Shop now",
@@ -809,7 +918,8 @@ async def post_promo_banner(
     ends_at: Annotated[str | None, Form()] = None,
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminPromoBannerUpsert(
+    payload = validated(
+        AdminPromoBannerUpsert,
         title=title,
         subtitle=subtitle,
         cta_label=cta_label,
@@ -830,7 +940,7 @@ async def post_promo_banner(
 async def patch_promo_banner(
     banner_id: str,
     title: Annotated[str, Form(min_length=2, max_length=120)],
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
     subtitle: Annotated[str | None, Form(max_length=255)] = None,
     cta_label: Annotated[str, Form(min_length=2, max_length=80)] = "Shop now",
@@ -845,7 +955,8 @@ async def patch_promo_banner(
     ends_at: Annotated[str | None, Form()] = None,
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminPromoBannerUpsert(
+    payload = validated(
+        AdminPromoBannerUpsert,
         title=title,
         subtitle=subtitle,
         cta_label=cta_label,
@@ -865,7 +976,7 @@ async def patch_promo_banner(
 @router.delete("/promo-banners/{banner_id}")
 def remove_promo_banner(
     banner_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionDelete,
     db: Session = Depends(get_db),
 ):
     archive_admin_promo_banner(db, current_user, banner_id)
@@ -885,7 +996,7 @@ def get_flash_sale_events(
 @router.post("/flash-sale-events", response_model=AdminFlashSaleEventRead, status_code=status.HTTP_201_CREATED)
 def post_flash_sale_event(
     payload: AdminFlashSaleEventUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return create_admin_flash_sale_event(db, current_user, payload)
@@ -895,7 +1006,7 @@ def post_flash_sale_event(
 def patch_flash_sale_event(
     event_id: str,
     payload: AdminFlashSaleEventUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
 ):
     return update_admin_flash_sale_event(db, current_user, event_id, payload)
@@ -904,7 +1015,7 @@ def patch_flash_sale_event(
 @router.delete("/flash-sale-events/{event_id}")
 def remove_flash_sale_event(
     event_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionDelete,
     db: Session = Depends(get_db),
 ):
     archive_admin_flash_sale_event(db, current_user, event_id)
@@ -952,7 +1063,7 @@ def get_merchandising_campaign(
 )
 async def post_merchandising_campaign(
     payload: AdminMerchandisingCampaignUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return await create_admin_campaign(db, current_user, payload)
@@ -965,7 +1076,7 @@ async def post_merchandising_campaign(
 async def patch_merchandising_campaign(
     campaign_id: UUID,
     payload: AdminMerchandisingCampaignUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
 ):
     return await update_admin_campaign(db, current_user, campaign_id, payload)
@@ -977,7 +1088,7 @@ async def patch_merchandising_campaign(
 )
 async def post_merchandising_campaign_artwork(
     campaign_id: UUID,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
     banner_image: UploadFile | None = File(default=None),
     thumbnail_image: UploadFile | None = File(default=None),
@@ -1001,7 +1112,7 @@ async def post_merchandising_campaign_artwork(
 @router.delete("/merchandising-campaigns/{campaign_id}")
 def remove_merchandising_campaign(
     campaign_id: UUID,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionDelete,
     db: Session = Depends(get_db),
 ):
     archive_admin_campaign(db, current_user, campaign_id)
@@ -1015,7 +1126,7 @@ def remove_merchandising_campaign(
 )
 def post_duplicate_merchandising_campaign(
     campaign_id: UUID,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return duplicate_admin_campaign(db, current_user, campaign_id)
@@ -1040,7 +1151,7 @@ def get_merchandising_campaign_participation(
 )
 def post_notify_merchandising_campaign_vendors(
     campaign_id: UUID,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
     force: bool = Query(
         default=False,
@@ -1226,7 +1337,7 @@ def get_admin_negotiation_detail(
 def post_set_product_negotiable(
     product_id: str,
     payload: AdminNegotiationToggle,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequireNegotiations,
     db: Session = Depends(get_db),
 ):
     """Stop (or restart) new haggling on one product. Live agreements are untouched."""
@@ -1239,7 +1350,7 @@ def post_set_product_negotiable(
 def post_set_vendor_negotiable(
     vendor_user_id: UUID,
     payload: AdminNegotiationToggle,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequireNegotiations,
     db: Session = Depends(get_db),
 ):
     """Stop new haggling across a whole vendor. Live agreements are untouched."""
@@ -1252,7 +1363,7 @@ def post_set_vendor_negotiable(
 def post_cancel_agreement(
     agreement_id: UUID,
     payload: AdminNegotiationToggle,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequireNegotiations,
     db: Session = Depends(get_db),
 ):
     """Void a live agreed price. Refuses one already spent on an order."""
@@ -1265,7 +1376,7 @@ def post_cancel_agreement(
 )
 def post_review_merchandising_campaign_opt_in(
     opt_in_id: UUID,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionReview,
     db: Session = Depends(get_db),
     status_value: str = Query(alias="status", min_length=1, max_length=30),
     review_notes: str | None = Query(default=None, max_length=255),
@@ -1327,7 +1438,7 @@ def get_products_below_category_floor(
 @router.post("/categories", response_model=AdminCategoryRead, status_code=status.HTTP_201_CREATED)
 async def post_category(
     name: Annotated[str, Form(min_length=1, max_length=120)],
-    current_user: RequireCategoriesAdmin,
+    current_user: RequireCategoryCreate,
     db: Session = Depends(get_db),
     slug: Annotated[str | None, Form(max_length=50)] = None,
     description: Annotated[str | None, Form(max_length=160)] = None,
@@ -1336,7 +1447,8 @@ async def post_category(
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminCategoryUpsert(
+    payload = validated(
+        AdminCategoryUpsert,
         name=name,
         slug=slug,
         description=description or "",
@@ -1350,7 +1462,7 @@ async def post_category(
 @router.patch("/categories/{category_id}", response_model=AdminCategoryRead)
 async def patch_category(
     category_id: str,
-    current_user: RequireCategoriesAdmin,
+    current_user: RequireCategoryUpdate,
     db: Session = Depends(get_db),
     name: Annotated[str, Form(min_length=1, max_length=120)] = "",
     slug: Annotated[str | None, Form(max_length=50)] = None,
@@ -1360,7 +1472,8 @@ async def patch_category(
     status_value: Annotated[str, Form(alias="status", min_length=1, max_length=30)] = "active",
     image_file: UploadFile | None = File(default=None),
 ):
-    payload = AdminCategoryUpsert(
+    payload = validated(
+        AdminCategoryUpsert,
         name=name,
         slug=slug,
         description=description or "",
@@ -1374,7 +1487,7 @@ async def patch_category(
 @router.delete("/categories/{category_id}")
 def remove_category(
     category_id: str,
-    current_user: RequireCategoriesAdmin,
+    current_user: RequireCategoryDelete,
     db: Session = Depends(get_db),
     permanent: bool = False,
 ):
@@ -1392,14 +1505,23 @@ def get_products(
     return list_admin_products(db, current_user, limit=limit, offset=offset)
 
 
+@router.get("/products/summary")
+def get_products_summary(
+    current_user: RequireProductsAdmin,
+    db: Session = Depends(get_db),
+):
+    """Counts across the whole catalogue: total, per status and out of stock."""
+    return summarize_admin_products(db, current_user)
+
+
 @router.post("/products", response_model=AdminProductRead, status_code=status.HTTP_201_CREATED)
 async def post_product(
     name: Annotated[str, Form(min_length=2, max_length=255)],
     description: Annotated[str, Form(min_length=12, max_length=1000)],
     category: Annotated[str, Form(min_length=2, max_length=120)],
-    price: Annotated[int, Form(ge=0)],
+    price: Annotated[str, Form(min_length=1, max_length=20)],  # Decimal-parsed by the schema (D9)
     stock: Annotated[int, Form(ge=0)],
-    current_user: RequireProductsAdmin,
+    current_user: RequireProductCreate,
     db: Session = Depends(get_db),
     store_id: Annotated[str | None, Form(max_length=50)] = None,
     audience_slug: Annotated[str | None, Form(max_length=50)] = None,
@@ -1407,7 +1529,7 @@ async def post_product(
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
     category_slugs: Annotated[str | None, Form(max_length=2000)] = None,
     subcategory_slugs: Annotated[str | None, Form(max_length=4000)] = None,
-    old_price: Annotated[int | None, Form(ge=0)] = None,
+    old_price: Annotated[str | None, Form(max_length=20)] = None,
     rating: Annotated[float | None, Form(ge=0, le=5)] = None,
     reviews: Annotated[str | None, Form(max_length=50)] = None,
     placement_tags: Annotated[str | None, Form(max_length=255)] = None,
@@ -1418,7 +1540,8 @@ async def post_product(
     image_key: Annotated[str | None, Form(max_length=100)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
-    payload = AdminProductCreate(
+    payload = validated(
+        AdminProductCreate,
         name=name,
         description=description,
         category=category,
@@ -1458,9 +1581,9 @@ async def patch_product(
     name: Annotated[str, Form(min_length=2, max_length=255)],
     description: Annotated[str, Form(min_length=12, max_length=1000)],
     category: Annotated[str, Form(min_length=2, max_length=120)],
-    price: Annotated[int, Form(ge=0)],
+    price: Annotated[str, Form(min_length=1, max_length=20)],  # Decimal-parsed by the schema (D9)
     stock: Annotated[int, Form(ge=0)],
-    current_user: RequireProductsAdmin,
+    current_user: RequireProductUpdate,
     db: Session = Depends(get_db),
     store_id: Annotated[str | None, Form(max_length=50)] = None,
     audience_slug: Annotated[str | None, Form(max_length=50)] = None,
@@ -1468,7 +1591,7 @@ async def patch_product(
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
     category_slugs: Annotated[str | None, Form(max_length=2000)] = None,
     subcategory_slugs: Annotated[str | None, Form(max_length=4000)] = None,
-    old_price: Annotated[int | None, Form(ge=0)] = None,
+    old_price: Annotated[str | None, Form(max_length=20)] = None,
     rating: Annotated[float | None, Form(ge=0, le=5)] = None,
     reviews: Annotated[str | None, Form(max_length=50)] = None,
     placement_tags: Annotated[str | None, Form(max_length=255)] = None,
@@ -1479,7 +1602,8 @@ async def patch_product(
     image_key: Annotated[str | None, Form(max_length=100)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
-    payload = AdminProductCreate(
+    payload = validated(
+        AdminProductCreate,
         name=name,
         description=description,
         category=category,
@@ -1508,7 +1632,7 @@ async def patch_product(
 def patch_product_status(
     product_id: str,
     payload: AdminProductStatusUpdate,
-    current_user: RequireProductsAdmin,
+    current_user: RequireProductStatus,
     db: Session = Depends(get_db),
 ):
     return update_admin_product_status(db, current_user, product_id, payload)
@@ -1540,7 +1664,7 @@ def get_vouchers(
 @router.post("/vouchers", response_model=AdminVoucherRead, status_code=status.HTTP_201_CREATED)
 def post_voucher(
     payload: AdminVoucherUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return create_admin_voucher(db, current_user, payload)
@@ -1550,7 +1674,7 @@ def post_voucher(
 def patch_voucher(
     voucher_id: str,
     payload: AdminVoucherUpsert,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
 ):
     return update_admin_voucher(db, current_user, voucher_id, payload)
@@ -1559,7 +1683,7 @@ def patch_voucher(
 @router.delete("/vouchers/{voucher_id}")
 def remove_voucher(
     voucher_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionDelete,
     db: Session = Depends(get_db),
 ):
     archive_admin_voucher(db, current_user, voucher_id)
@@ -1569,7 +1693,7 @@ def remove_voucher(
 @router.post("/vouchers/{voucher_id}/pause", response_model=AdminVoucherRead)
 def post_pause_voucher(
     voucher_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
 ):
     return pause_admin_voucher(db, current_user, voucher_id)
@@ -1578,7 +1702,7 @@ def post_pause_voucher(
 @router.post("/vouchers/{voucher_id}/resume", response_model=AdminVoucherRead)
 def post_resume_voucher(
     voucher_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionUpdate,
     db: Session = Depends(get_db),
 ):
     return resume_admin_voucher(db, current_user, voucher_id)
@@ -1587,7 +1711,7 @@ def post_resume_voucher(
 @router.post("/vouchers/{voucher_id}/duplicate", response_model=AdminVoucherRead, status_code=status.HTTP_201_CREATED)
 def post_duplicate_voucher(
     voucher_id: str,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return duplicate_admin_voucher(db, current_user, voucher_id)
@@ -1597,7 +1721,7 @@ def post_duplicate_voucher(
 def post_voucher_review(
     voucher_id: str,
     payload: AdminVoucherReview,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionReview,
     db: Session = Depends(get_db),
 ):
     return review_admin_voucher(db, current_user, voucher_id, payload)
@@ -1660,7 +1784,7 @@ def get_promo_analytics_leaderboard(
 @router.post("/vouchers/bulk-generate", response_model=list[AdminVoucherRead], status_code=status.HTTP_201_CREATED)
 def post_bulk_vouchers(
     payload: AdminVoucherBulkGenerate,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionCreate,
     db: Session = Depends(get_db),
 ):
     return bulk_generate_admin_vouchers(db, current_user, payload)
@@ -1670,10 +1794,15 @@ def post_bulk_vouchers(
 def get_flash_sale_nominations(
     current_user: RequirePromotionsAdmin,
     list_params: AdminListParams,
+    status_filter: Annotated[
+        Literal["pending", "approved", "rejected"] | None, Query(alias="status")
+    ] = None,
     db: Session = Depends(get_db),
 ):
     limit, offset = list_params
-    return list_admin_flash_sale_nominations(db, current_user, limit=limit, offset=offset)
+    return list_admin_flash_sale_nominations(
+        db, current_user, limit=limit, offset=offset, status_filter=status_filter
+    )
 
 
 @router.post(
@@ -1683,7 +1812,7 @@ def get_flash_sale_nominations(
 def post_flash_sale_nomination_review(
     nomination_id: str,
     payload: AdminFlashSaleNominationReview,
-    current_user: RequirePromotionsAdmin,
+    current_user: RequirePromotionReview,
     db: Session = Depends(get_db),
 ):
     return review_admin_flash_sale_nomination(db, current_user, nomination_id, payload)
@@ -1703,7 +1832,7 @@ def get_reviews(
 def patch_review_moderation(
     review_id: str,
     payload: AdminReviewModerationUpdate,
-    current_user: RequireReviewsAdmin,
+    current_user: RequireReviewModerate,
     db: Session = Depends(get_db),
 ):
     return moderate_admin_review(db, current_user, review_id, payload)
@@ -1812,10 +1941,27 @@ def get_order(
 def patch_order_status(
     order_id: str,
     payload: AdminOrderStatusUpdate,
-    current_user: RequireOrdersAdmin,
+    current_user: RequireOrderUpdate,
     db: Session = Depends(get_db),
 ):
     return update_admin_order_status(db, current_user, order_id, payload)
+
+
+class _ForceDeliverBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post("/orders/{order_id}/force-deliver", response_model=AdminOrderRead)
+def post_force_deliver_order(
+    order_id: str,
+    payload: _ForceDeliverBody,
+    current_user: RequireOrderUpdate,
+    db: Session = Depends(get_db),
+):
+    """Mark an order delivered that never went through dispatch (D17). Audited; needs orders.cancel."""
+    from app.controllers.admin.commerce import force_deliver_admin_order
+
+    return force_deliver_admin_order(db, current_user, order_id, payload.reason)
 
 
 @router.get("/returns", response_model=AdminPageRead[AdminReturnRequestRead])
@@ -1841,7 +1987,7 @@ def get_return_request(
 def patch_return_request(
     request_id: str,
     payload: AdminReturnRequestUpdate,
-    current_user: RequireReturnsAdmin,
+    current_user: RequireReturnDecide,
     db: Session = Depends(get_db),
 ):
     return update_admin_return_request(db, current_user, request_id, payload)
@@ -1894,7 +2040,7 @@ def get_notifications(
 )
 def patch_notification_read(
     notification_id: str,
-    current_user: RequireNotificationsAdmin,
+    current_user: RequireNotificationView,
     db: Session = Depends(get_db),
 ):
     return mark_admin_notification_read(db, current_user, notification_id)
@@ -1911,7 +2057,7 @@ def admin_get_delivery_settings(
 @router.patch("/delivery-settings", response_model=AdminDeliverySettingsRead)
 def admin_update_delivery_settings(
     payload: AdminDeliverySettingsUpdate,
-    current_user: RequireDeliveryAdmin,
+    current_user: RequireDeliverySettings,
     db: Session = Depends(get_db),
 ):
     return update_admin_delivery_settings(db, current_user, payload)

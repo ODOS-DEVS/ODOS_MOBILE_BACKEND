@@ -38,6 +38,13 @@ from app.services.push_service import (
     send_vendor_chat_push,
 )
 from app.services.realtime_service import realtime_manager
+from app.services.safety_service import (
+    OPEN,
+    BlockState,
+    block_state,
+    block_states,
+    require_can_message,
+)
 
 
 def require_vendor_access(user: User) -> None:
@@ -75,6 +82,7 @@ def _serialize_thread(
     current_user: User,
     *,
     unread_count: int = 0,
+    block: BlockState = OPEN,
 ) -> ChatThreadRead:
     if thread.thread_type == ChatThreadType.SUPPORT:
         if current_user.id == thread.customer_user_id:
@@ -148,6 +156,8 @@ def _serialize_thread(
         last_message_text=thread.last_message_text,
         last_message_at=thread.last_message_at,
         unread_count=unread_count,
+        can_message=block.can_message,
+        my_block_id=block.my_block_id,
         created_at=thread.created_at,
         updated_at=thread.updated_at,
     )
@@ -165,7 +175,10 @@ def _attachment_preview_text(attachment_type: str | None, attachment_name: str |
 
 def _serialize_message(message: ChatMessage, thread: ChatThread) -> ChatMessageRead:
     if thread.thread_type == ChatThreadType.SUPPORT:
-        if message.sender_user_id == thread.vendor_user_id:
+        # Whoever is not the customer is ODOS. The thread remembers only the last
+        # admin to answer, so comparing with that one labelled a colleague's
+        # earlier replies as the customer's own.
+        if message.sender_user_id != thread.customer_user_id:
             sender_role = "admin"
         else:
             sender_role = "vendor" if "vendor" in thread.customer_user.roles else "customer"
@@ -286,12 +299,43 @@ def _get_service_for_store(
     return service
 
 
-def _authorize_thread_participation(thread: ChatThread, user: User) -> None:
-    if user.id not in {thread.customer_user_id, thread.vendor_user_id} and user.role != UserRole.ADMIN:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this chat thread.",
-        )
+def _authorize_thread_participation(
+    db: Session,
+    thread: ChatThread,
+    user: User,
+    *,
+    admin_permission: str = "support.view",
+) -> None:
+    """The two people in the conversation, plus support staff who need to be.
+
+    Being an administrator used to be enough on its own. That meant every
+    administrator could read every private conversation on the platform --
+    measured with an account on the Market Manager role, whose job is
+    maintaining market listings and which holds no support permission at all:
+    it read a shopper's price negotiation with a vendor and their complaint to
+    ODOS, in full, HTTP 200.
+
+    `support.view` exists precisely to decide who may read these, and the
+    roles already draw that line; this is what makes the chat controller
+    respect it. Reading needs `support.view`, replying `support.respond`, and
+    changing a thread's status `support.manage`, so a read-only support role
+    cannot answer as ODOS.
+
+    Super Admins pass through `has_permission` like any other check.
+    """
+    if user.id in {thread.customer_user_id, thread.vendor_user_id}:
+        return
+
+    if user.role == UserRole.ADMIN:
+        from app.services.admin_rbac import has_permission
+
+        if has_permission(db, user, admin_permission):
+            return
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have access to this chat thread.",
+    )
 
 
 def _serialize_read_event(
@@ -307,6 +351,31 @@ def _serialize_read_event(
         "message_ids": [str(message_id) for message_id in message_ids],
         "read_at": read_at.isoformat(),
     }
+
+
+def _other_side(thread: ChatThread, user_id: uuid.UUID) -> uuid.UUID:
+    return (
+        thread.vendor_user_id if user_id == thread.customer_user_id else thread.customer_user_id
+    )
+
+
+def _thread_block(db: Session, thread: ChatThread, viewer_id: uuid.UUID) -> BlockState:
+    # ODOS support always answers, whoever the admin on the other end is.
+    if thread.thread_type != ChatThreadType.STORE:
+        return OPEN
+    return block_state(db, viewer_id, _other_side(thread, viewer_id))
+
+
+def publish_threads_between(db: Session, one: uuid.UUID, other: uuid.UUID) -> None:
+    """Both sides' open chats learn at once that messages were stopped or allowed."""
+    for thread in db.scalars(
+        select(ChatThread).where(
+            ChatThread.thread_type == ChatThreadType.STORE,
+            ChatThread.customer_user_id.in_((one, other)),
+            ChatThread.vendor_user_id.in_((one, other)),
+        )
+    ).all():
+        _publish_thread_updates(db, thread)
 
 
 def _publish_thread_updates(db: Session, thread: ChatThread) -> None:
@@ -342,6 +411,7 @@ def _publish_thread_updates(db: Session, thread: ChatThread) -> None:
             refreshed_thread,
             refreshed_thread.customer_user,
             unread_count=customer_unread_count,
+            block=_thread_block(db, refreshed_thread, refreshed_thread.customer_user_id),
         ).model_dump(mode="json"),
     )
     realtime_manager.publish_user_event_sync(
@@ -351,6 +421,7 @@ def _publish_thread_updates(db: Session, thread: ChatThread) -> None:
             refreshed_thread,
             refreshed_thread.vendor_user,
             unread_count=vendor_unread_count,
+            block=_thread_block(db, refreshed_thread, refreshed_thread.vendor_user_id),
         ).model_dump(mode="json"),
     )
 
@@ -428,8 +499,18 @@ def list_chat_threads(
         ).all()
     }
 
+    blocks = (
+        block_states(db, user.id, {_other_side(thread, user.id) for thread in threads})
+        if scope != "support"
+        else {}
+    )
     return [
-        _serialize_thread(thread, user, unread_count=unread_counts.get(thread.id, 0))
+        _serialize_thread(
+            thread,
+            user,
+            unread_count=unread_counts.get(thread.id, 0),
+            block=blocks.get(_other_side(thread, user.id), OPEN),
+        )
         for thread in threads
     ]
 
@@ -463,6 +544,14 @@ def ensure_store_chat_thread(
             ChatThread.thread_type == ChatThreadType.STORE,
         )
     )
+
+    block = block_state(db, user.id, store.vendor_user_id)
+    if not block.can_message:
+        # An old conversation can still be read, and unblocked from; a new one
+        # can't be started, and the old one's subject stays as it was.
+        if thread is None or thread.vendor_user_id != store.vendor_user_id:
+            require_can_message(db, user.id, store.vendor_user_id)
+        return _serialize_thread(_load_thread(db, thread.id), user, block=block)
 
     if thread is None:
         thread = ChatThread(
@@ -567,7 +656,7 @@ def list_chat_messages(db: Session, user: User, thread_id: str) -> list[ChatMess
             detail="That chat thread was not found.",
         )
 
-    _authorize_thread_participation(thread, user)
+    _authorize_thread_participation(db, thread, user)
 
     if user.id == thread.vendor_user_id and thread.thread_type == ChatThreadType.STORE:
         require_vendor_access(user)
@@ -746,10 +835,16 @@ async def post_chat_message(
             detail="That chat thread was not found.",
         )
 
-    _authorize_thread_participation(thread, user)
+    _authorize_thread_participation(db, thread, user, admin_permission="support.respond")
 
     if user.id == thread.vendor_user_id and thread.thread_type == ChatThreadType.STORE:
         require_vendor_access(user)
+
+    if thread.thread_type == ChatThreadType.STORE and user.id in {
+        thread.customer_user_id,
+        thread.vendor_user_id,
+    }:
+        require_can_message(db, user.id, _other_side(thread, user.id))
 
     # Only upload once the sender is known to belong to the thread; otherwise
     # anyone could push files into storage by posting to arbitrary thread ids.
@@ -862,7 +957,7 @@ def delete_chat_message(db: Session, user: User, message_id: str) -> None:
             detail="That chat thread was not found.",
         )
 
-    _authorize_thread_participation(thread, user)
+    _authorize_thread_participation(db, thread, user, admin_permission="support.view")
 
     if message.sender_user_id != user.id:
         raise HTTPException(
@@ -870,6 +965,15 @@ def delete_chat_message(db: Session, user: User, message_id: str) -> None:
             detail="You can only delete your own messages.",
         )
 
+    remove_chat_message(db, message)
+
+
+def remove_chat_message(db: Session, message: ChatMessage) -> None:
+    """Take a message out of its chat for both sides. The caller has checked who may."""
+    message_id = message.id
+    thread = _load_thread(db, message.thread_id)
+    if not thread:
+        return
     thread_id = thread.id
     db.delete(message)
     db.commit()
@@ -915,7 +1019,7 @@ def update_support_thread_status(
             detail="That support thread was not found.",
         )
 
-    _authorize_thread_participation(thread, user)
+    _authorize_thread_participation(db, thread, user, admin_permission="support.manage")
 
     if user.role != UserRole.ADMIN:
         if thread.customer_user_id != user.id:

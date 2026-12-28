@@ -30,6 +30,7 @@ from app.core.auth import get_current_user, get_optional_current_user
 from app.core.cache import (
     TTL_CATEGORIES,
     TTL_FLASH_SALE_EVENTS,
+    TTL_HOMEPAGE_LAYOUT,
     TTL_MARKETS,
     TTL_PRODUCT_DETAIL,
     TTL_PROMO_BANNERS,
@@ -60,8 +61,16 @@ from app.schemas.catalog import (
     StoreSectionDetailRead,
     StoreSectionRead,
 )
+from app.schemas.homepage import HomepageLayoutRead
 from app.services.deal_catalog_service import list_deal_products
 from app.services.discovery_rotation_service import rotation_bucket
+from app.services.homepage_layout_service import (
+    CACHE_KEY as HOMEPAGE_LAYOUT_CACHE_KEY,
+)
+from app.services.homepage_layout_service import (
+    default_sections,
+    resolve_effective_layout,
+)
 from app.services.store_section_service import list_sections, products_in_section
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
@@ -75,6 +84,41 @@ def get_categories(response: Response, db: Session = Depends(get_db)):
         schema=CategoryRead,
         loader=lambda: list_catalog_categories(db),
         response=response,
+    )
+
+
+@router.get("/homepage-layout", response_model=HomepageLayoutRead)
+def get_homepage_layout(response: Response, db: Session = Depends(get_db)):
+    """How the storefront should arrange its home page.
+
+    Public, and deliberately forgiving: `is_default` true with the built-in
+    order means nothing has been published yet, which is the normal state
+    until an administrator arranges the page for the first time. A client that
+    cannot reach this, or reads something it does not understand, is expected
+    to render its own order rather than nothing.
+    """
+    # Cached like the rest of the catalogue, and dropped the moment an
+    # administrator publishes -- see `invalidate_homepage_layout`. Without the
+    # cache that invalidation would be a call that cleared nothing, and with
+    # it but no invalidation a publish would take a TTL to appear and get
+    # published twice.
+    return cached_item(
+        key=HOMEPAGE_LAYOUT_CACHE_KEY,
+        ttl_seconds=TTL_HOMEPAGE_LAYOUT,
+        schema=HomepageLayoutRead,
+        loader=lambda: _effective_layout(db),
+        response=response,
+    )
+
+
+def _effective_layout(db: Session) -> HomepageLayoutRead:
+    layout = resolve_effective_layout(db)
+    if layout is None:
+        return HomepageLayoutRead(sections=default_sections(), is_default=True)
+    return HomepageLayoutRead(
+        sections=layout.sections or [],
+        is_default=False,
+        updated_at=layout.published_at or layout.updated_at,
     )
 
 
@@ -162,7 +206,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
 
 
 @router.get("/search")
-async def search_endpoint(
+def search_endpoint(
     q: str = Query(..., min_length=1, max_length=120, description="Search query"),
     limit: int = Query(default=30, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -170,7 +214,7 @@ async def search_endpoint(
 ):
     """Search products with enhanced ranking and click learning."""
     user_id = current_user.id if current_user else None
-    return await search_products(db, q, user_id=user_id, limit=limit)
+    return search_products(db, q, user_id=user_id, limit=limit)
 
 
 @router.get("/markets", response_model=list[MarketRead])
@@ -259,7 +303,7 @@ def get_store_sections(store_id: str, db: Session = Depends(get_db)):
                 description=section.description,
                 cover_image_url=section.cover_image_url,
                 sort_order=section.sort_order,
-                products=[ProductRead.model_validate(p) for p in products],
+                products=serialize_catalog_products(db, products),
             )
         )
     return payload
@@ -310,7 +354,7 @@ def get_store_section_detail(
         cover_image_url=section.cover_image_url,
         sort_order=section.sort_order,
         store=StoreRead.model_validate(store),
-        products=[ProductRead.model_validate(p) for p in products],
+        products=serialize_catalog_products(db, products),
     )
 
 

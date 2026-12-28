@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.ghana_regions import canonical_region, normalise_place
 from app.models.delivery_settings import DELIVERY_SETTINGS_ID, DeliverySettings
 
 DeliveryMethodId = Literal["economy", "express", "same_day"]
@@ -62,6 +63,8 @@ DEFAULT_SAME_DAY_CITIES = (
     "dansoman",
     "teshie-nungua",
 )
+
+_DEFAULT_CITY_KEYS = frozenset(normalise_place(name) for name in DEFAULT_SAME_DAY_CITIES)
 
 
 @dataclass(frozen=True)
@@ -156,25 +159,42 @@ def parse_same_day_regions(raw: str) -> list[str]:
     return values
 
 
+def _configured_places(config: DeliveryConfig) -> frozenset[str]:
+    return frozenset(normalise_place(alias) for alias in config.same_day_regions)
+
+
+#: Towns that belong to another region but sit on Accra's edge and are served
+#: same-day. Kasoa is in Central region; without this a correctly addressed
+#: Kasoa order would lose the option it has always had.
+SAME_DAY_BORDER_TOWNS: dict[str, str] = {"kasoa": "Central"}
+
+
 def is_same_day_eligible_region(region: str | None, config: DeliveryConfig) -> bool:
-    normalized = (region or "").strip().lower()
+    """The region (or district) is one the operator listed, exactly.
+
+    Matched whole, never as a substring: "Upper West" must not pass because a
+    listed name happens to sit inside it.
+    """
+    normalized = normalise_place(region)
     if not normalized:
         return False
-    return any(
-        alias == normalized or alias in normalized for alias in config.same_day_regions
-    )
+    configured = _configured_places(config)
+    if normalized in configured:
+        return True
+    canonical = canonical_region(region)
+    return canonical is not None and normalise_place(canonical) in configured
 
 
 def is_same_day_eligible_city(city: str | None, config: DeliveryConfig) -> bool:
-    normalized = (city or "").strip().lower()
+    """The town is on the same-day list, exactly (case and spacing aside).
+
+    This used to test substrings both ways, so "wa" matched inside "dodowa"
+    and the alias "la" inside "Lawra" and "Salaga" (BIZ-025).
+    """
+    normalized = normalise_place(city)
     if not normalized:
         return False
-    if any(alias == normalized or alias in normalized for alias in config.same_day_regions):
-        return True
-    return any(
-        city_name == normalized or city_name in normalized or normalized in city_name
-        for city_name in DEFAULT_SAME_DAY_CITIES
-    )
+    return normalized in _configured_places(config) or normalized in _DEFAULT_CITY_KEYS
 
 
 def is_same_day_eligible_location(
@@ -183,9 +203,21 @@ def is_same_day_eligible_location(
     city: str | None,
     config: DeliveryConfig,
 ) -> bool:
-    return is_same_day_eligible_region(region, config) or is_same_day_eligible_city(
-        city, config
-    )
+    """Same-day only where the region is served, or the town is and the region agrees.
+
+    A recognised region outside the same-day area decides it: an Accra-sounding
+    town typed against Upper West is not a reason to promise a rider today.
+    The town alone is enough only when no recognised region was given, or for
+    a listed border town in its own region.
+    """
+    if is_same_day_eligible_region(region, config):
+        return True
+    if not is_same_day_eligible_city(city, config):
+        return False
+    canonical = canonical_region(region)
+    if canonical is None:
+        return True
+    return SAME_DAY_BORDER_TOWNS.get(normalise_place(city)) == canonical
 
 
 def is_same_day_order_window_open(

@@ -62,6 +62,11 @@ def test_only_a_currently_approved_vendor_counts():
 
 
 def test_the_feed_filters_on_both_the_set_and_the_prefix():
-    src = inspect.getsource(_notification_events_query)
+    # The rule now lives in `_audience_filter`, shared by the list and both
+    # counts (INT-001); the list must still go through it.
+    from app.controllers.notification_controller import _audience_filter
+
+    assert "_audience_filter" in inspect.getsource(_notification_events_query)
+    src = inspect.getsource(_audience_filter)
     assert "VENDOR_KINDS" in src
     assert "vendor_%" in src, "the prefix rule must apply at read time too"

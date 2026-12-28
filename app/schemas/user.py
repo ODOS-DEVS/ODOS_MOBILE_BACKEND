@@ -363,6 +363,11 @@ class AuthToken(BaseModel):
     user: UserRead
 
 
+class LogoutRequest(BaseModel):
+    #: Sent by the rider app: this rider is also done taking offers.
+    rider_offline: bool = False
+
+
 class LogoutResponse(BaseModel):
     message: str
 

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
 from app.controllers.order_cancellation_controller import settle_cancelled_package
+from app.controllers.vendor_fleet_controller import apply_delivery_mode, delivery_mode_fields
 from app.controllers.wallet_controller import publish_vendor_wallet_updates
 from app.core.admin_pagination import normalize_page_params, paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
@@ -66,6 +67,7 @@ from app.services.delivery_service import (
     get_delivery_config,
     tracking_eta_for_vendor_status,
 )
+from app.services.delivery_settlement_service import returned_delivery
 from app.services.email_service import (
     send_admin_vendor_application_email,
     send_vendor_application_approved_email,
@@ -81,9 +83,12 @@ from app.services.media_service import (
     save_image_uploads,
     save_private_document_upload,
 )
+from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
     fulfilment_block_reason,
+    order_awaits_cancellation_answer,
     order_is_fulfilment_eligible,
+    order_was_paid_then_cancelled,
 )
 from app.services.order_package_service import (
     VENDOR_STAGE_PROGRESS,
@@ -397,6 +402,9 @@ def serialize_vendor_store(store: Store) -> VendorStoreRead:
         market_slug=store.market_slug,
         location=store.address,
         phone=store.phone,
+        email=store.email,
+        contact_public=bool(store.contact_public),
+        contact_confirmed_at=store.contact_confirmed_at,
         latitude=store.latitude,
         longitude=store.longitude,
         instagram_url=store.instagram_url,
@@ -550,7 +558,79 @@ def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, f
     }
 
 
-def _serialize_vendor_order(db: Session, user: User, order: Order) -> VendorOrderRead | None:
+def _rider_display_name(full_name: str | None) -> str | None:
+    parts = (full_name or "").split()
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return f"{parts[0]} {parts[-1][0].upper()}."
+
+
+def vendor_delivery_summaries(
+    db: Session, user: User, order_ids: list
+) -> dict:
+    """order_id -> VendorOrderDeliveryRead for this vendor's stores, in three
+    queries whatever the number of orders (deliveries, couriers, riders).
+
+    Per order: the latest delivery that wasn't cancelled, else the latest.
+    """
+    from app.models import ACTIVE_STATUSES, Courier, Delivery
+    from app.schemas.vendor import VendorOrderDeliveryRead
+    from app.services.delivery_steps import shop_step_label
+    from app.services.delivery_views import vendor_code_fields
+
+    if not order_ids:
+        return {}
+    store_ids = select(Store.id).where(Store.vendor_user_id == user.id)
+    deliveries = db.scalars(
+        select(Delivery)
+        .where(Delivery.order_id.in_(order_ids), Delivery.vendor_id.in_(store_ids))
+        .order_by(Delivery.created_at.desc(), Delivery.id.desc())
+    ).all()
+    chosen: dict = {}
+    for delivery in deliveries:
+        current = chosen.get(delivery.order_id)
+        if current is None or (current.status == "cancelled" and delivery.status != "cancelled"):
+            chosen[delivery.order_id] = delivery
+    courier_ids = {d.courier_id for d in chosen.values() if d.courier_id}
+    couriers = (
+        {c.id: c for c in db.scalars(select(Courier).where(Courier.id.in_(courier_ids))).all()}
+        if courier_ids
+        else {}
+    )
+    rider_ids = {c.user_id for c in couriers.values()}
+    riders = (
+        {u.id: u for u in db.scalars(select(User).where(User.id.in_(rider_ids))).all()}
+        if rider_ids
+        else {}
+    )
+    result = {}
+    for order_id, delivery in chosen.items():
+        courier = couriers.get(delivery.courier_id) if delivery.courier_id else None
+        rider = riders.get(courier.user_id) if courier else None
+        holding = delivery.status in ACTIVE_STATUSES
+        result[order_id] = VendorOrderDeliveryRead(
+            id=delivery.id,
+            status=delivery.status,
+            fleet=delivery.fleet,
+            rider_name=_rider_display_name(rider.full_name) if rider else None,
+            rider_phone=rider.phone_number if rider and holding else None,
+            vehicle_type=getattr(courier.vehicle_type, "value", courier.vehicle_type)
+            if courier
+            else None,
+            accepted_at=delivery.accepted_at,
+            picked_up_at=delivery.picked_up_at,
+            delivered_at=delivery.delivered_at,
+            step_label=shop_step_label(delivery.status),
+            **vendor_code_fields(db, delivery),
+        )
+    return result
+
+
+def _serialize_vendor_order(
+    db: Session, user: User, order: Order, delivery_map: dict | None = None
+) -> VendorOrderRead | None:
     matching_items = _matching_vendor_items(db, user, order)
     if not matching_items:
         return None
@@ -606,6 +686,7 @@ def _serialize_vendor_order(db: Session, user: User, order: Order) -> VendorOrde
         package_number=package.package_number if package else 1,
         package_count=len([p for p in order.packages if p.vendor_status != "cancelled"]) or 1,
         delivery_fee=round(float(package.delivery_fee), 2) if package else 0.0,
+        shop_delivery_share=round(float(package.shop_delivery_share or 0), 2) if package else 0.0,
         placed_at=order.placed_at,
         paid_at=order.paid_at,
         created_at=order.created_at,
@@ -617,6 +698,10 @@ def _serialize_vendor_order(db: Session, user: User, order: Order) -> VendorOrde
         cancellation_reason_code=order.cancellation_reason_code,
         cancellation_reason=order.cancellation_reason,
         refund_status=order.refund_status or "not_applicable",
+        delivery=(
+            delivery_map if delivery_map is not None
+            else vendor_delivery_summaries(db, user, [order.id])
+        ).get(order.id),
         timeline=[
             OrderStatusEventRead.model_validate(event) for event in order.timeline
         ],
@@ -643,13 +728,15 @@ def list_vendor_orders_payloads(
     user: User,
     *,
     include_unfulfillable: bool = False,
+    include_paid_cancelled: bool = False,
 ) -> list[VendorOrderRead]:
     """Orders this vendor may work on.
 
     Unpaid and closed orders are excluded by default. They are still real
     records — the shopper sees them, the admin desk sees them, reconciliation
     needs them — but a vendor queue is a to-do list, and an order nobody has
-    paid for is not a job. `include_unfulfillable` is for the places that are
+    paid for is not a job. One the shopper has asked to cancel stays in: the
+    shop has to answer it. `include_unfulfillable` is for the places that are
     explicitly auditing rather than dispatching.
     """
     order_ids = list(
@@ -677,10 +764,17 @@ def list_vendor_orders_payloads(
     )
 
     payloads: list[VendorOrderRead] = []
+    # Batched: one lookup for every order's delivery, not one per order.
+    delivery_map = vendor_delivery_summaries(db, user, [order.id for order in orders])
     for order in orders:
-        if not include_unfulfillable and not order_is_fulfilment_eligible(order):
+        if (
+            not include_unfulfillable
+            and not order_is_fulfilment_eligible(order)
+            and not order_awaits_cancellation_answer(order)
+            and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
+        ):
             continue
-        payload = _serialize_vendor_order(db, user, order)
+        payload = _serialize_vendor_order(db, user, order, delivery_map)
         if payload:
             payloads.append(payload)
 
@@ -1190,6 +1284,25 @@ def list_vendor_products(
     ]
 
 
+def _require_product_offering(store) -> None:
+    """Only a shop approved to sell products may list one (BIZ-015, decision D5).
+
+    A provider approved after a *services* review could create products, which
+    made them an unreviewed product seller. `offerings` is what the approval
+    granted; a store from before offerings existed (NULL) sold products, so it
+    still may -- matching how the store read treats it.
+    """
+    offerings = store.offerings if store.offerings is not None else ["products"]
+    if "products" not in offerings:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Your shop is approved for services only. Contact ODOS support to be "
+                "reviewed for selling products."
+            ),
+        )
+
+
 async def create_vendor_product(
     db: Session,
     user: User,
@@ -1203,6 +1316,7 @@ async def create_vendor_product(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This vendor account does not have a managed store yet.",
         )
+    _require_product_offering(store)
 
     image_urls = await save_image_uploads(images, folder="products")
     primary_image_url = image_urls[0] if image_urls else payload.image_url
@@ -1452,6 +1566,12 @@ async def update_vendor_product(
     db.commit()
     db.refresh(product)
     broadcast_catalog_product_change(product)
+    # After the commit: a shopper watching this price hears about a drop now,
+    # not at the next scheduled sweep. Never raises.
+    from app.services.shopper_alerts_service import notify_price_drop
+
+    notify_price_drop(db, product.id)
+    db.refresh(product)
     serialized_product = serialize_vendor_product(product)
     realtime_manager.publish_user_event_sync(
         str(user.id),
@@ -1559,31 +1679,62 @@ def update_vendor_product_status(
             detail="Suspended products can't be updated from the app.",
         )
 
-    if normalized_status == "hidden":
-        if product.status not in {"active", "hidden", "out_of_stock"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only live or out-of-stock products can be hidden.",
-            )
-        product.status = "hidden"
-        product.is_active = False
-    else:
-        if product.status not in VENDOR_RELISTABLE_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only hidden or out-of-stock products can be republished.",
-            )
-        if product.stock <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Increase stock before republishing this product.",
-            )
-        product.status = "active"
-        product.is_active = True
+    _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     db.refresh(product)
     return _publish_vendor_product_change(db, user, product)
+
+
+def _apply_vendor_self_service_status(product: Product, normalized_status: str) -> None:
+    """The one rule for a vendor hiding or re-showing their own product.
+
+    Used by the single and the bulk endpoint alike. The bulk path used to
+    have its own copy that only checked stock, so `PATCH /vendor/products/bulk
+    {"status": "active"}` turned a `pending` product -- never reviewed, or
+    sent back for review by a content edit -- live (BIZ-014). A vendor may
+    only re-show what they themselves hid or what sold out; approval is the
+    admin's.
+    """
+    if product.status == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is suspended and can't be changed from the app.",
+        )
+    if normalized_status == "hidden":
+        if product.status not in {"active", "hidden", "out_of_stock"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Only live or out-of-stock products can be hidden ({product.title} is awaiting review).",
+            )
+        if product.status != "hidden":
+            product.hidden_by = "vendor"
+        product.status = "hidden"
+        product.is_active = False
+        return
+    if product.status == "hidden" and getattr(product, "hidden_by", None) == "admin":
+        # Hidden by ODOS moderation, not by the vendor: re-showing it would
+        # undo the moderator's decision. It comes back through review.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} was hidden by ODOS. Edit it and it goes back for review.",
+        )
+    if product.status == "active":
+        product.is_active = True
+        return
+    if product.status not in VENDOR_RELISTABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.title} is awaiting review and can't be published until it is approved.",
+        )
+    if int(product.stock or 0) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Increase stock before republishing {product.title}.",
+        )
+    product.status = "active"
+    product.is_active = True
+    product.hidden_by = None
 
 
 def patch_vendor_product_stock(
@@ -1624,7 +1775,6 @@ def patch_vendor_product_stock(
         note="Stock adjusted from Seller Center",
         actor=user,
     )
-    # Restock alone does not republish — vendor must explicitly set status active.
     db.commit()
     db.refresh(product)
     reserved = compute_reserved_stock_map(db, [product.id]).get(product.id, 0)
@@ -1707,17 +1857,9 @@ def bulk_update_vendor_products(
                 note="Bulk stock update",
                 actor=user,
             )
-        if normalized_status == "hidden":
-            product.status = "hidden"
-            product.is_active = False
-        elif normalized_status == "active":
-            if int(product.stock or 0) <= 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Increase stock before republishing {product.title}.",
-                )
-            product.status = "active"
-            product.is_active = True
+        if normalized_status:
+            # Same rule as the single-product route (BIZ-014).
+            _apply_vendor_self_service_status(product, normalized_status)
 
     db.commit()
     for product in products:
@@ -1912,9 +2054,13 @@ def list_vendor_orders(
     q: str | None = None,
     limit: int | None = None,
     offset: int | None = None,
+    queue: str | None = None,
 ) -> list[VendorOrderRead]:
     require_vendor_access(user)
-    orders = list_vendor_orders_payloads(db, user)
+    # The Orders page also lists orders the shopper cancelled after paying, so
+    # the vendor can see what happened. Sales figures and reminders, which use
+    # list_vendor_orders_payloads directly, still leave them out.
+    orders = list_vendor_orders_payloads(db, user, include_paid_cancelled=True)
 
     cleaned_query = (q or "").strip().lower()
     if cleaned_query:
@@ -1925,6 +2071,14 @@ def list_vendor_orders(
             or cleaned_query in (order.customer_name or "").lower()
             or cleaned_query in (order.customer_phone or "").lower()
         ]
+
+    # Optional, so existing callers keep the newest-first list they had. With
+    # a queue the page is filtered and ordered before slicing, which is what
+    # lets the web load the next page as the vendor scrolls.
+    if queue:
+        from app.controllers.vendor.insights import filter_and_sort_by_queue
+
+        orders = filter_and_sort_by_queue(orders, queue)
 
     resolved_limit, resolved_offset = normalize_page_params(limit, offset)
     return orders[resolved_offset : resolved_offset + resolved_limit]
@@ -2101,6 +2255,15 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
     """
     require_vendor_access(user)
 
+    # Off until the courier product can finish a run (D16, BIZ-039): there is
+    # no courier onboarding, no pickup or delivery verification and no courier
+    # pay, and the vendor is still credited the delivery fee.
+    if not settings.courier_dispatch_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="ODOS couriers aren't available yet. Please deliver this order with your own rider.",
+        )
+
     order = db.scalar(
         select(Order)
         .options(selectinload(Order.items), selectinload(Order.packages))
@@ -2134,6 +2297,13 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
             detail="That order was not found for this vendor.",
         )
 
+    ensure_packages(db, order)
+    package = package_for_vendor(db, order, user.id)
+    if package is not None and package.delivery_status in ("out_for_delivery", "delivered"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order has already left your shop, so there is nothing for a rider to collect.",
+        )
     delivery = request_courier_for_order(db, order, actor=user)
     db.commit()
     db.refresh(delivery)
@@ -2142,6 +2312,25 @@ def request_odos_courier(db: Session, user: User, order_id: str) -> dict:
         "status": delivery.status,
         "order_number": order.order_number,
     }
+
+
+def fetch_vendor_order_tracking(db: Session, user: User, order_id: uuid.UUID) -> dict | None:
+    from app.services.delivery_tracking_service import vendor_tracking
+
+    require_vendor_access(user)
+    _require_owned_vendor_order(db, user, str(order_id))
+    return vendor_tracking(db, user, order_id)
+
+
+def confirm_vendor_order_return(db: Session, user: User, order_id: uuid.UUID) -> VendorOrderRead:
+    """The shop has the package the rider brought back."""
+    from app.services.delivery_return_service import confirm_return, vendor_return_delivery
+
+    require_vendor_access(user)
+    delivery = vendor_return_delivery(db, user, order_id)
+    confirm_return(db, delivery.id, actor=user, actor_type="vendor")
+    db.commit()
+    return get_vendor_order(db, user, str(order_id))
 
 
 def _package_status_note(order: Order, package, phrase: str) -> str:
@@ -2266,9 +2455,22 @@ def update_vendor_order_status(
         )
 
     current_status = package.vendor_status
+    if next_status == current_status == "cancelled":
+        # A second tap. The refund and the stock went back the first time.
+        already = _serialize_vendor_order(db, user, order)
+        if already is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="That order was not found for this vendor.",
+            )
+        return already
     if next_status != current_status:
         if next_status == "cancelled":
-            if current_status not in VENDOR_STATUS_CANCELLABLE_FROM:
+            # A package the rider brought back is on the shelf again.
+            if (
+                current_status not in VENDOR_STATUS_CANCELLABLE_FROM
+                and returned_delivery(db, order, package) is None
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(
@@ -2327,6 +2529,19 @@ def update_vendor_order_status(
             event_metadata={"package_id": str(package.id)},
         )
     elif next_status == "out_for_delivery":
+        # Not while an ODOS rider holds this shop's package: two people would be
+        # carrying one parcel, and the rider stays blocked (BIZ-036, D16).
+        # One nobody has taken yet is withdrawn.
+        from app.services.delivery_dispatch_service import (
+            active_delivery_for_order,
+            refuse_while_cancellation_is_open,
+            withdraw_unclaimed_delivery,
+        )
+
+        refuse_while_cancellation_is_open(order)
+        odos_run = active_delivery_for_order(db, order.id, store_id=package.store_id)
+        if odos_run is not None:
+            withdraw_unclaimed_delivery(db, odos_run)
         # Delivery sub-state (delivery_status, dispatched_at, auto-release
         # scheduling, SMS, the DISPATCHED/REDISPATCHED audit event) is fully
         # owned by delivery_lifecycle_service — this only owns the vendor's
@@ -2366,7 +2581,9 @@ def update_vendor_order_status(
     status_event = create_notification_event(
         db,
         order.user,
-        kind="vendor_order_update",
+        # Addressed to the shopper, so a shopper kind: "vendor_order_update"
+        # was filed as shop business and hidden from their own feed (INT-001).
+        kind=ORDER_STATUS_UPDATE_KIND,
         title=push_title,
         body=push_body,
         icon="bag-handle-outline",
@@ -2385,6 +2602,11 @@ def update_vendor_order_status(
     )
     db.commit()
     db.refresh(order)
+    if next_status == "cancelled":
+        from app.controllers.order_cancellation_controller import refund_wallet_payments_now
+
+        refund_wallet_payments_now(db, order, user, actor_role="vendor")
+        db.refresh(order)
     for vendor_user_id in changed_wallet_vendor_ids:
         publish_vendor_wallet_updates(vendor_user_id)
     realtime_manager.publish_user_event_sync(
@@ -2604,6 +2826,8 @@ async def update_vendor_store(
     vacation_message: str | None = None,
     business_hours: dict | None = None,
     business_hours_provided: bool = False,
+    contact_public: bool | None = None,
+    email: str | None = None,
 ) -> VendorStoreRead:
     require_vendor_access(user)
     store = get_vendor_store(db, user)
@@ -2623,6 +2847,13 @@ async def update_vendor_store(
     store.market_slug = market.slug if market else None
     store.address = location.strip() if location else None
     store.phone = phone.strip() if phone else None
+    if contact_public is not None:
+        store.contact_public = contact_public
+    if email is not None:
+        store.email = email.strip() or None
+    # Saved by the vendor through settings, where the stored values are shown:
+    # from now on they are the vendor's own and may be published (D19).
+    store.contact_confirmed_at = datetime.now(UTC)
     store.latitude = latitude
     store.longitude = longitude
     store.instagram_url = instagram_url.strip() if instagram_url else None
@@ -2673,15 +2904,23 @@ def list_vendor_applications(
     )
     applications, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     return AdminPageRead(
-        items=[
-            VendorApplicationListItem(
-                **VendorApplicationRead.model_validate(application).model_dump(),
-                full_name=application.user.full_name,
-                email=application.user.email,
-            )
-            for application in applications
-        ],
+        items=[admin_application_item(application) for application in applications],
         has_more=has_more,
+    )
+
+
+def admin_application_item(application: VendorApplication) -> VendorApplicationListItem:
+    """The admin's view of one application, applicant name and email included.
+
+    Approve and reject return this too. They used to return the bare
+    application, and the admin app replaced its cached record with it, so the
+    page header fell back to "Unknown applicant / No email on file" straight
+    after a decision (UX-008).
+    """
+    return VendorApplicationListItem(
+        **VendorApplicationRead.model_validate(application).model_dump(),
+        full_name=application.user.full_name,
+        email=application.user.email,
     )
 
 
@@ -2847,6 +3086,27 @@ def _apply_provider_profile(store: Store, application: VendorApplication) -> Non
         store.provider_location_modes = application.service_location_modes
     if application.portfolio_image_urls:
         store.provider_portfolio_urls = application.portfolio_image_urls
+    # The trades and the fact that they applied (UX-019). Without these the
+    # approved provider was "pending with nothing behind it": not in the
+    # provider review queue, and /seller/services asked for the whole
+    # application again with the trade they had already picked unselected.
+    if application.service_category_ids and not store.provider_category_ids:
+        from sqlalchemy.orm import object_session
+
+        from app.models.service import ServiceCategory
+
+        session = object_session(application)
+        if session is not None:
+            wanted = list(application.service_category_ids)
+            ids = session.scalars(
+                select(ServiceCategory.id).where(
+                    or_(ServiceCategory.slug.in_(wanted), ServiceCategory.id.in_(wanted))
+                )
+            ).all()
+            if ids:
+                store.provider_category_ids = sorted(set(ids))
+    if store.provider_applied_at is None and store.provider_reviewed_at is None:
+        store.provider_applied_at = application.submitted_at or datetime.now(UTC)
 
 
 def approve_vendor_application(
@@ -2871,9 +3131,15 @@ def approve_vendor_application(
     # A shop going live in a dormant category would sit somewhere no shopper can
     # browse to. Done at approval rather than at submission so a pending or
     # rejected application never lights up an empty aisle.
-    activated_category = activate_business_category(db, application.business_category)
-    if activated_category is not None:
-        application.business_category = activated_category.title
+    #
+    # Only for a business that sells products. A services-only application's
+    # business_category is its first service trade ("Plumbers"), which lives
+    # in service categories; activating it here created an empty
+    # "Plumbers" aisle in the shopping catalogue (UX-001).
+    if "products" in _approved_offerings(application):
+        activated_category = activate_business_category(db, application.business_category)
+        if activated_category is not None:
+            application.business_category = activated_category.title
 
     # The certificate follows the application onto the shop, so a document
     # supplied at application time is the same one an admin reads later. Without
@@ -2904,10 +3170,13 @@ def approve_vendor_application(
             facebook_url=application.store_facebook_url,
             tiktok_url=application.store_tiktok_url,
             twitter_url=application.store_twitter_url,
-            whatsapp_url=application.store_whatsapp_url or application.whatsapp_number,
+            # Only the business links the applicant chose to publish. Their
+            # login email and personal phone/WhatsApp used to be copied here
+            # and went straight onto the public storefront (UX-023, D10). The
+            # vendor adds public contact details in store settings; chat is
+            # the default contact channel.
+            whatsapp_url=application.store_whatsapp_url,
             website_url=application.store_website_url,
-            phone=application.phone_number,
-            email=applicant.email,
             city=application.city,
             region=application.region,
             description=_store_description_from(application),
@@ -2956,10 +3225,10 @@ def approve_vendor_application(
         store.facebook_url = application.store_facebook_url
         store.tiktok_url = application.store_tiktok_url
         store.twitter_url = application.store_twitter_url
-        store.whatsapp_url = application.store_whatsapp_url or application.whatsapp_number
+        # Contact details the vendor set in store settings are theirs to keep;
+        # re-approval no longer overwrites them with login details (UX-023).
+        store.whatsapp_url = application.store_whatsapp_url or store.whatsapp_url
         store.website_url = application.store_website_url
-        store.phone = application.phone_number
-        store.email = applicant.email
         store.city = application.city
         store.region = application.region
         store.description = _store_description_from(application)
@@ -3142,7 +3411,7 @@ async def upload_vendor_business_certificate(
     return serialize_vendor_store(store)
 
 
-def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
+def _delivery_settings_read(store, config, db: Session | None = None) -> VendorDeliverySettingsRead:
     pricing = vendor_delivery_pricing(store, config)
     return VendorDeliverySettingsRead(
         economy_fee=store.delivery_fee_economy,
@@ -3159,6 +3428,7 @@ def _delivery_settings_read(store, config) -> VendorDeliverySettingsRead:
         max_fee=MAX_VENDOR_DELIVERY_FEE,
         max_free_delivery_threshold=MAX_FREE_DELIVERY_THRESHOLD,
         is_custom=pricing.is_custom,
+        **(delivery_mode_fields(db, store) if db is not None else {}),
     )
 
 
@@ -3170,7 +3440,7 @@ def fetch_vendor_delivery_settings(db: Session, user: User) -> VendorDeliverySet
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
-    return _delivery_settings_read(store, get_delivery_config(db))
+    return _delivery_settings_read(store, get_delivery_config(db), db)
 
 
 #: Delivery tiers from slowest to fastest. A shopper paying more must get it sooner.
@@ -3265,6 +3535,15 @@ def update_vendor_delivery_settings(
 
     _reject_inverted_delivery_tiers(provided, store, get_delivery_config(db))
 
+    # Who delivers. Validated (422 when ODOS can't serve the shop) before any
+    # fee is written, so a refused mode change never half-saves the form.
+    apply_delivery_mode(
+        db,
+        store,
+        delivery_mode=provided.pop("delivery_mode", None),
+        hybrid_fallback_minutes=provided.pop("hybrid_fallback_minutes", None),
+    )
+
     field_map = {
         "economy_fee": "delivery_fee_economy",
         "express_fee": "delivery_fee_express",
@@ -3290,7 +3569,7 @@ def update_vendor_delivery_settings(
     # the fee it was quoted — recorded on its package at checkout — so a shop
     # raising its price today is never paid the new rate for yesterday's
     # delivery, and never paid less either.
-    return _delivery_settings_read(store, get_delivery_config(db))
+    return _delivery_settings_read(store, get_delivery_config(db), db)
 
 
 # Re-exported so every module and router importing from here keeps working

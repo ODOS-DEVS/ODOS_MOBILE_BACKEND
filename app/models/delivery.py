@@ -35,6 +35,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -51,6 +52,7 @@ from app.core.database import Base
 # gives type checkers and editors the real types without that cost.
 if TYPE_CHECKING:
     from app.models.courier import Courier
+    from app.models.delivery_zone import DeliveryZone
     from app.models.order import Order
 
 
@@ -181,6 +183,71 @@ class Delivery(Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- Rider pay, frozen at creation ------------------------------------
+    # Computed once from the zone's rates when the delivery is created and
+    # never recomputed: an admin editing a zone's rates must not change what a
+    # rider was promised for work already in flight. See
+    # app/services/delivery_zone_service.py.
+    zone_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("delivery_zones.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    #: Straight-line pickup -> drop-off x 1.3 road factor. Null when either end
+    #: has no map pin.
+    distance_km: Mapped[float | None] = mapped_column(
+        Numeric(7, 2, asdecimal=False), nullable=True
+    )
+    rider_pay_amount: Mapped[float | None] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=True
+    )
+    rider_pay_breakdown: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    #: Who is meant to carry it: 'odos' (ODOS riders) or 'vendor' (the shop's
+    #: own riders on the ODOS app). Follows the open offer's scope, then the
+    #: courier who actually holds it.
+    fleet: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="odos", server_default="odos"
+    )
+
+    # --- Handover proof ----------------------------------------------------
+    # The pickup code is held by the vendor and typed by the rider. Stored as
+    # a Fernet token (app/services/delivery_codes.py), never plaintext, and no
+    # rider-facing serializer reads this column.
+    pickup_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pickup_code_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    pickup_code_locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    pickup_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dropoff_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Private storage key (media_service.save_private_document_upload) of the
+    #: photo a rider takes when the customer can't be reached.
+    dropoff_photo_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    dropoff_photo_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: When the shopper was told the rider is close. Once per delivery.
+    nearby_notified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    #: How far the phone was from the customer's pin when the rider said they had
+    #: arrived. Null without a pin or a recent position.
+    arrival_distance_m: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Pay for a failed trip that needs a person to look at it:
+    #: null | 'pending' | 'paid' | 'refused'.
+    failed_trip_review: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    late_pickup_warned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -190,6 +257,7 @@ class Delivery(Base):
 
     order: Mapped[Order] = relationship()
     courier: Mapped[Courier | None] = relationship()
+    zone: Mapped[DeliveryZone | None] = relationship()
     events: Mapped[list[DeliveryEvent]] = relationship(
         back_populates="delivery",
         cascade="all, delete-orphan",
@@ -283,11 +351,27 @@ class DeliveryAttempt(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The customer's drop-off code for this attempt, as a Fernet token. A new
+    #: attempt gets a new code, so a code from a failed attempt is dead.
+    dropoff_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    code_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    code_locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     delivery: Mapped[Delivery] = relationship(back_populates="attempts")
 
     __table_args__ = (
         UniqueConstraint(
             "delivery_id", "attempt_number", name="uq_delivery_attempts_delivery_number"
+        ),
+        Index(
+            "uq_delivery_attempts_one_in_progress",
+            "delivery_id",
+            unique=True,
+            postgresql_where=text("outcome = 'in_progress'"),
         ),
     )

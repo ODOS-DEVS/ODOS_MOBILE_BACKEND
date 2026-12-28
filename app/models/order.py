@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -163,6 +163,11 @@ class Order(Base):
     address_street: Mapped[str] = mapped_column(String(255), nullable=False)
     address_city: Mapped[str] = mapped_column(String(120), nullable=False)
     address_region: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: The address's map pin as it was at checkout, if it had one.
+    address_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    address_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: The shopper removed this cancelled order from their list.
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     payment_type: Mapped[str] = mapped_column(String(30), nullable=False)
     payment_label: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -173,6 +178,10 @@ class Order(Base):
         server_default="pending",
         index=True,
     )
+    #: What stock this order holds: None (placed before reservations existed;
+    #: stock was taken only when it was paid), "reserved" (taken at checkout),
+    #: "released" (given back). See app/services/order_reservation_service.py.
+    inventory_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     payment_provider: Mapped[str] = mapped_column(
         String(30),
         nullable=False,
@@ -331,6 +340,16 @@ class OrderItem(Base):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     unit_price: Mapped[float] = mapped_column(Float, nullable=False)
     line_total: Mapped[float] = mapped_column(Float, nullable=False)
+    #: This line's share of the order's discounts, fixed at order creation in
+    #: exact pesewas (D11). `vendor_discount_allocated` is the vendor-funded
+    #: part, which comes off the vendor's gross; the rest is ODOS's cost.
+    #: NULL on orders placed before allocations were stored.
+    discount_allocated: Mapped[float | None] = mapped_column(
+        Numeric(12, 2, asdecimal=False), nullable=True
+    )
+    vendor_discount_allocated: Mapped[float | None] = mapped_column(
+        Numeric(12, 2, asdecimal=False), nullable=True
+    )
     is_returnable: Mapped[bool] = mapped_column(
         Boolean,
         default=True,
@@ -679,6 +698,11 @@ class OrderPackage(Base):
     #: "Free delivery (over GH₵299)" rather than a bare 0.00.
     delivery_fee_waived: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+    #: What the shop pays towards an ODOS delivery it chose to give away or
+    #: discount, fixed at checkout. See package_pricing_service.
+    shop_delivery_share: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0, server_default="0"
     )
     # not_eligible | eligible | settled | held
     settlement_status: Mapped[str] = mapped_column(

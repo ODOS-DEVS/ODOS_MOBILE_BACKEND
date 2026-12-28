@@ -7,10 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
-from app.controllers.vendor_controller import VENDOR_ACTIVE_ORDER_STATUSES, list_vendor_orders_payloads
+from app.controllers.vendor_controller import list_vendor_orders_payloads
 from app.core.database import SessionLocal
-from app.models import NotificationEvent, Order, User
+from app.models import ACTIVE_STATUSES, NotificationEvent, Order, User
 from app.models.user import UserRole, VendorStatus
+from app.services.money_text import cedis
 from app.services.push_service import (
     build_push_data,
     send_vendor_order_push,
@@ -20,6 +21,18 @@ from app.services.push_service import (
 logger = logging.getLogger(__name__)
 
 REMINDER_TIERS_MINUTES = (5, 15, 30, 45)
+
+
+#: Stages where the shop is the one holding the order up.
+_SHOP_HAS_WORK = frozenset({"pending", "confirmed", "processing", "ready"})
+
+
+def _waits_on_the_shop(vendor_order) -> bool:
+    """Not once it has left, nor packed with a rider coming, nor while the shopper wants to cancel."""
+    if vendor_order.status not in _SHOP_HAS_WORK or vendor_order.cancellation_status == "requested":
+        return False
+    delivery = vendor_order.delivery
+    return not (vendor_order.status == "ready" and delivery is not None and delivery.status in ACTIVE_STATUSES)
 
 
 def _reminder_kind(minutes: int) -> str:
@@ -69,7 +82,7 @@ def process_vendor_order_reminders() -> None:
             vendor_orders = [
                 order
                 for order in list_vendor_orders_payloads(db, vendor)
-                if order.status in VENDOR_ACTIVE_ORDER_STATUSES
+                if _waits_on_the_shop(order)
             ]
 
             for vendor_order in vendor_orders:
@@ -108,7 +121,7 @@ def process_vendor_order_reminders() -> None:
                 minutes = due_tiers[-1]
                 preview = order_notification_image(order)
                 item_label = "item" if vendor_order.product_count == 1 else "items"
-                amount_label = f"GHS {vendor_order.total_amount:,.2f}"
+                amount_label = f"{cedis(vendor_order.total_amount)}"
                 urgency = "Still waiting" if minutes < 30 else "Urgent"
                 notification_body = (
                     f"{urgency}: Order #{order.order_number} has been waiting {minutes} minutes. "

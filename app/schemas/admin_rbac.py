@@ -7,6 +7,13 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.core.password_policy import (
+    PASSWORD_MAX_BYTES,
+    PASSWORD_MIN,
+    PasswordRejected,
+    validate_password,
+)
+
 
 class PermissionRead(BaseModel):
     """One entry in the catalogue, as the permission editor shows it."""
@@ -170,8 +177,29 @@ class InvitationAccept(BaseModel):
     """
 
     token: str = Field(min_length=10, max_length=256)
-    password: str = Field(min_length=12, max_length=128)
+    #: Bounds from `password_policy`, not hand-written numbers. This field carried
+    #: `min_length=12, max_length=128` and no policy check at all, which made the
+    #: ADMINISTRATOR password rules weaker than a shopper's:
+    #:
+    #:   * `odos12345678` was ACCEPTED here (HTTP 201) and the account could then
+    #:     sign in, while the same password on /api/auth/signup is refused with
+    #:     "That password is one of the first an attacker tries."
+    #:   * the repeated-character check never ran.
+    #:   * 128 exceeded `PASSWORD_MAX_BYTES`, so bcrypt silently truncated at 72
+    #:     and everything past that was decoration.
+    #:
+    #: password_policy's own docstring says signup and reset both validate through
+    #: it "so the two cannot drift" — this path was simply never wired to it.
+    password: str = Field(min_length=PASSWORD_MIN, max_length=PASSWORD_MAX_BYTES)
     full_name: str | None = Field(default=None, min_length=2, max_length=160)
+
+    @field_validator("password")
+    @classmethod
+    def enforce_password_policy(cls, value: str) -> str:
+        try:
+            return validate_password(value)
+        except PasswordRejected as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class InvitationPreviewRead(BaseModel):

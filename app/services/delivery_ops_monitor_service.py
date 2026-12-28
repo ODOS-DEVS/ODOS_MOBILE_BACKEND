@@ -47,7 +47,22 @@ def _already_processed(db: Session, order_id) -> bool:
 
 
 def _admin_users(db: Session) -> list[User]:
-    return list(db.scalars(select(User).where(User.role == UserRole.ADMIN)).all())
+    """Administrators whose access covers deliveries.
+
+    It used to be every account with role ADMIN, whatever they could do -- on
+    staging a test account that had been made an admin for something else was
+    receiving late-delivery pushes. Now: super admins, plus anyone the RBAC
+    resolver says holds `delivery.view` (legacy band admins are answered by
+    their band through the same resolver, so nobody who could act loses it).
+    """
+    from app.services.admin_rbac import has_permission, is_super_admin
+
+    admins = db.scalars(select(User).where(User.role == UserRole.ADMIN)).all()
+    return [
+        admin
+        for admin in admins
+        if is_super_admin(admin) or has_permission(db, admin, "delivery.view")
+    ]
 
 
 def process_delivery_sla_alerts() -> None:

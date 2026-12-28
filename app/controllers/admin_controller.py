@@ -14,6 +14,7 @@ from app.controllers.vendor_controller import (
 from app.core.auth import require_admin
 from app.core.security import hash_password
 from app.models import (
+    FlashSaleNomination,
     NotificationEvent,
     NotificationRead,
     Order,
@@ -26,6 +27,7 @@ from app.models import (
     VendorStatus,
 )
 from app.models.chat import ChatThread, ChatThreadType, SupportChatStatus
+from app.models.service import Service
 from app.models.wallet import VendorWithdrawalRequest
 from app.schemas.admin import (
     AdminBootstrapStatusRead,
@@ -350,6 +352,22 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
             )
         )
         or 0,
+        pending_flash_sale_nominations=db.scalar(
+            select(func.count(FlashSaleNomination.id)).where(
+                FlashSaleNomination.status == "pending"
+            )
+        )
+        or 0,
+        pending_service_listings=db.scalar(
+            select(func.count(Service.id)).where(Service.status == "pending_review")
+        )
+        or 0,
+        pending_service_providers=db.scalar(
+            select(func.count(Store.id)).where(
+                Store.offerings.any("services"), Store.provider_verification == "pending"
+            )
+        )
+        or 0,
     )
 
     recent_orders = list(
@@ -632,6 +650,7 @@ from app.controllers.admin.people import (  # noqa: E402,F401  (re-exported)
     _serialize_vendor_application_detail,
     _vendor_activity_summary,
     _vendor_application_by_user,
+    cancel_suspended_vendor_open_orders,
     create_admin_staff,
     get_admin_user,
     get_admin_vendor,
@@ -652,6 +671,7 @@ from app.controllers.admin.products import (  # noqa: E402,F401  (re-exported)
     create_admin_product,
     get_admin_product,
     list_admin_products,
+    summarize_admin_products,
     update_admin_product,
     update_admin_product_status,
 )

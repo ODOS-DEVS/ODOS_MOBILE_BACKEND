@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.order_cancellation_controller import (
     decide_cancellation,
@@ -21,6 +22,7 @@ from app.controllers.order_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.helpers.request_models import validated_from
 from app.models import User
 from app.schemas.order import (
     OrderCancellationDecision,
@@ -33,6 +35,7 @@ from app.schemas.order import (
     ReturnRequestCreate,
     ReturnRequestRead,
 )
+from app.schemas.tracking import OrderTrackingRead
 from app.schemas.user import MessageResponse
 from app.services.media_service import save_image_uploads
 
@@ -53,7 +56,27 @@ def get_order_by_id(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return get_order(db, current_user, order_id)
+    order = get_order(db, current_user, order_id)
+    # The ODOS rider carrying each bag, and the shopper's own drop-off code
+    # while it is useful (delivery stage 2). get_order is owner-scoped, and
+    # this is attached here -- not inside get_order -- so no internal caller
+    # (the assistant, returns) ever has the code in hand.
+    from app.services.delivery_views import attach_shopper_deliveries
+
+    attach_shopper_deliveries(db, order, current_user)
+    return order
+
+
+@router.get("/{order_id}/tracking", response_model=OrderTrackingRead)
+def get_order_tracking(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Where each package of the shopper's own order is, live while a rider has it."""
+    from app.services.delivery_tracking_service import shopper_tracking
+
+    return shopper_tracking(db, current_user, order_id)
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)
@@ -206,7 +229,8 @@ async def create_order_return_request(
             if getattr(upload, "filename", None)
         ]
         evidence_image_urls = await save_image_uploads(uploads, folder="returns/evidence")
-        payload = ReturnRequestCreate.model_validate(
+        payload = validated_from(
+            ReturnRequestCreate,
             {
                 "order_item_id": form_data.get("order_item_id"),
                 "request_type": form_data.get("request_type"),
@@ -217,9 +241,10 @@ async def create_order_return_request(
             }
         )
     else:
-        payload = ReturnRequestCreate.model_validate(await request.json())
+        payload = validated_from(ReturnRequestCreate, await request.json())
 
-    return create_return_request(db, current_user, order_id, payload)
+    # Blocking database work: off the event loop (INT-009).
+    return await run_in_threadpool(create_return_request, db, current_user, order_id, payload)
 
 
 @router.delete("/{order_id}", response_model=MessageResponse)

@@ -20,14 +20,14 @@ from app.services.inventory_service import customer_visible_product_filters
 from app.services.recommendation_service import _cold_start_products
 
 
-async def get_home_feed(db: Session, user: User | None) -> dict:
+def get_home_feed(db: Session, user: User | None) -> dict:
     """Build personalized home feed for user."""
 
     sections = {}
 
     # Section 1: Recommended for you (personalized or best-sellers)
     if user:
-        recommendations = await get_recommendations(db, user, limit=12)
+        recommendations = get_recommendations(db, user, limit=12)
         sections["recommended"] = {
             "title": "Recommended for you",
             "subtitle": "Based on your preferences",
@@ -109,8 +109,8 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
                 UserBehaviorEvent.event_type == "product_view",
                 UserBehaviorEvent.created_at >= datetime.now(UTC) - timedelta(days=30),
             )
-            .distinct()
-            .order_by(UserBehaviorEvent.created_at.desc())
+            .group_by(UserBehaviorEvent.product_id)
+            .order_by(func.max(UserBehaviorEvent.created_at).desc())
             .limit(6)
         ).scalars().all()
 
@@ -188,7 +188,7 @@ async def get_home_feed(db: Session, user: User | None) -> dict:
     }
 
 
-async def get_feed_section_products(
+def get_feed_section_products(
     db: Session,
     section_key: str,
     product_ids: list[str],

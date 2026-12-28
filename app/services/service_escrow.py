@@ -75,36 +75,6 @@ def confirm_and_release(
     return amount
 
 
-def release_due_holds(db: Session, *, now: datetime | None = None) -> int:
-    """Pay out holds whose grace window has elapsed. Returns how many.
-
-    Run on a schedule. Re-reads each booking's state immediately before
-    acting so a confirmation or dispute landing in the same instant is not
-    silently overwritten -- the same care `auto_release_package` takes on
-    the order side.
-    """
-
-    moment = now or datetime.now(UTC)
-    due = db.scalars(
-        select(Booking).where(
-            Booking.status == "completed",
-            Booking.earnings_released_at.is_(None),
-            Booking.auto_release_at.is_not(None),
-            Booking.auto_release_at <= moment,
-        )
-    ).all()
-
-    released = 0
-    for booking in due:
-        # A dispute opened after the sweep's read must stop the payout.
-        if booking.status != "completed" or booking.earnings_released_at is not None:
-            continue
-        if confirm_and_release(db, booking, reason=RELEASE_AUTO, now=moment) >= 0:
-            released += 1
-
-    return released
-
-
 def hold_summary(booking: Booking) -> dict:
     """What the two parties are shown about the hold."""
 

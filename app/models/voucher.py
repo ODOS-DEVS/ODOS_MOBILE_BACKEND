@@ -7,6 +7,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -181,6 +182,11 @@ class Voucher(Base):
 
 class VoucherRedemption(Base):
     __tablename__ = "voucher_redemptions"
+    #: One redemption per voucher per order: a stacked order redeems each of
+    #: its vouchers (BIZ-024).
+    __table_args__ = (
+        UniqueConstraint("order_id", "voucher_id", name="uq_voucher_redemptions_order_voucher"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -204,7 +210,6 @@ class VoucherRedemption(Base):
         ForeignKey("orders.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
-        unique=True,
     )
     voucher_code: Mapped[str] = mapped_column(String(40), nullable=False)
     discount_amount: Mapped[float] = mapped_column(Float, nullable=False)
@@ -260,4 +265,35 @@ class VoucherAssignment(Base):
 
     __table_args__ = (
         UniqueConstraint("voucher_id", "user_id", name="uq_voucher_assignments_voucher_user"),
+    )
+
+
+class OrderAppliedVoucher(Base):
+    """Every voucher applied to an order, primary or stacked (D11, BIZ-024).
+
+    `orders.voucher_id` names only the primary voucher, so a stacked
+    secondary was never counted against its own limits while the order was
+    open, nor redeemed once it was paid.
+    """
+
+    __tablename__ = "order_applied_vouchers"
+    __table_args__ = (
+        UniqueConstraint("order_id", "voucher_id", name="uq_order_applied_vouchers_order_voucher"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    voucher_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("vouchers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    voucher_code: Mapped[str] = mapped_column(String(40), nullable=False)
+    discount_amount: Mapped[float] = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
+    funding: Mapped[str] = mapped_column(String(20), nullable=False, default="vendor", server_default="vendor")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )

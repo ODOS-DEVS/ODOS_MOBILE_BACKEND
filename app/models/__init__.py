@@ -53,7 +53,15 @@ from app.models.delivery import (
     DeliveryStatus,
 )
 from app.models.delivery_settings import DeliverySettings
+from app.models.delivery_zone import DeliveryZone, VendorRiderInvite
 from app.models.guide import GuideVideo
+from app.models.homepage import (
+    LAYOUT_ARCHIVED,
+    LAYOUT_DRAFT,
+    LAYOUT_PUBLISHED,
+    LAYOUT_STATUSES,
+    HomepageLayout,
+)
 from app.models.inventory import InventoryMovement
 from app.models.loyalty import LoyaltyAccount, LoyaltyTierBenefit, LoyaltyTransaction
 from app.models.negotiation import (
@@ -83,10 +91,24 @@ from app.models.payment import (
     PlatformTreasuryAccount,
 )
 from app.models.promo_analytics import PromoAnalyticsEvent
+from app.models.resource import (
+    Resource,
+    ResourceBookmark,
+    ResourceCategory,
+    ResourceFeedback,
+    ResourcePlayEvent,
+    ResourceSearchMiss,
+    ResourceSection,
+    ResourceSuggestion,
+    ResourceView,
+)
+from app.models.safety import ContentReport, UserBlock
 from app.models.service import (
     Booking,
     BookingAddon,
     BookingStatusEvent,
+    ProviderProject,
+    ProviderProjectImage,
     ProviderTeamMember,
     Service,
     ServiceAddon,
@@ -98,6 +120,8 @@ from app.models.service import (
     ServiceQuotation,
     ServiceReview,
 )
+from app.models.session import EndedSession
+from app.models.shopper_alerts import PriceAlert, SavedSearch
 from app.models.system_event_log import SystemEventLog
 from app.models.user import (
     AuthProvider,
@@ -111,7 +135,7 @@ from app.models.user import (
 from app.models.user_behavior import UserBehaviorEvent
 from app.models.user_verified_phone import UserVerifiedPhone
 from app.models.vendor import VendorApplication
-from app.models.voucher import Voucher, VoucherAssignment, VoucherRedemption
+from app.models.voucher import OrderAppliedVoucher, Voucher, VoucherAssignment, VoucherRedemption
 from app.models.wallet import (
     CustomerWallet,
     CustomerWalletTopUp,
@@ -122,6 +146,16 @@ from app.models.wallet import (
 )
 
 __all__ = [
+    "ContentReport",
+    "UserBlock",
+    "EndedSession",
+    "PriceAlert",
+    "SavedSearch",
+    "HomepageLayout",
+    "LAYOUT_ARCHIVED",
+    "LAYOUT_DRAFT",
+    "LAYOUT_PUBLISHED",
+    "LAYOUT_STATUSES",
     "AdminInvitation",
     "AdminInvitationRole",
     "AdminPermission",
@@ -137,6 +171,8 @@ __all__ = [
     "ServiceAvailabilityException",
     "ServiceAvailabilityRule",
     "ServiceCategory",
+    "ProviderProject",
+    "ProviderProjectImage",
     "ProviderTeamMember",
     "ServiceImage",
     "ServicePackage",
@@ -175,6 +211,8 @@ __all__ = [
     "CustomerWalletTopUp",
     "CustomerWalletTransaction",
     "DeliverySettings",
+    "DeliveryZone",
+    "VendorRiderInvite",
     "InventoryMovement",
     "SupportChatStatus",
     "Market",
@@ -199,6 +237,15 @@ __all__ = [
     "Product",
     "PromoAnalyticsEvent",
     "GuideVideo",
+    "Resource",
+    "ResourceBookmark",
+    "ResourceCategory",
+    "ResourceFeedback",
+    "ResourcePlayEvent",
+    "ResourceSearchMiss",
+    "ResourceSection",
+    "ResourceSuggestion",
+    "ResourceView",
     "PromoBanner",
     "Review",
     "SavedAddress",
@@ -229,8 +276,25 @@ __all__ = [
     "VoucherAssignment",
     "Voucher",
     "VoucherRedemption",
+    "OrderAppliedVoucher",
     "LoyaltyAccount",
     "LoyaltyTransaction",
     "LoyaltyTierBenefit",
     "WishlistItem",
 ]
+
+# An ODOS delivery follows its order (D16): see app/services/delivery_order_sync.
+from app.services.delivery_order_sync import install as _install_delivery_order_sync  # noqa: E402
+
+_install_delivery_order_sync()
+
+# Delivery events over /api/ws, published after commit (delivery stage 2).
+from app.services.delivery_realtime import install as _install_delivery_realtime  # noqa: E402
+
+_install_delivery_realtime()
+
+# Every committed store change clears that store's caches (UX-029, D19).
+from app.core.cache import install_store_cache_invalidation  # noqa: E402
+
+install_store_cache_invalidation()
+from app.models.email_outbox import OutboxEmail  # noqa: E402,F401

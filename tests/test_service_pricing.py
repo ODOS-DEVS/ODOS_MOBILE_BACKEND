@@ -245,3 +245,44 @@ class TestBufferTime:
             pricing_model="quote", duration_minutes=None, buffer_minutes=15
         )
         assert quote_booking(service).duration_minutes == 0
+
+
+class TestPackagesOutrankTheModel:
+    """A menu is authoritative wherever one exists.
+
+    The bug: a provider listed packages on a service still marked
+    `starting_at`. The page showed "Basic — GH₵1,500", the quote was refused
+    for naming a package, the client fell back to `base_price`, and the
+    customer was quoted GH₵1,000 for the thing it had just priced at 1,500.
+    """
+
+    def test_a_chosen_package_is_priced_even_when_the_model_says_otherwise(self):
+        service = make_service(
+            pricing_model="starting_at",
+            base_price=1000.0,
+            packages=[make_package(id="pkg-1", price=1500.0)],
+        )
+        quote = quote_booking(service, package_id="pkg-1")
+        assert quote.total_amount == 1500.0
+
+    def test_the_plain_rate_still_applies_when_no_package_is_named(self):
+        """"From GH₵1,000, and here are some bundles" stays bookable at the
+        rate it advertises."""
+        service = make_service(
+            pricing_model="starting_at",
+            base_price=1000.0,
+            packages=[make_package(id="pkg-1", price=1500.0)],
+        )
+        assert quote_booking(service).total_amount == 1000.0
+
+    def test_a_service_sold_as_packages_still_insists_on_one(self):
+        service = make_service(pricing_model="package", packages=[make_package()])
+        with pytest.raises(PricingError, match="Choose a package"):
+            quote_booking(service)
+
+    def test_a_retired_package_is_named_as_retired_not_as_a_missing_menu(self):
+        service = make_service(
+            pricing_model="starting_at", packages=[make_package(is_active=False)]
+        )
+        with pytest.raises(PricingError, match="no longer offered"):
+            quote_booking(service, package_id="pkg-1")

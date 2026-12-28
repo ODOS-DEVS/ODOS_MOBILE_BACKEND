@@ -14,6 +14,8 @@ def get_customer_profile(
     db: Session,
     current_user: User,
     user_id: str,
+    *,
+    include_contact: bool = False,
 ) -> dict:
     """Get customer profile with segmentation data."""
     require_admin(current_user)
@@ -30,8 +32,8 @@ def get_customer_profile(
         "success": True,
         "profile": {
             "user_id": profile.user_id,
-            "email": profile.email,
-            "name": profile.name,
+            "email": profile.email if include_contact else None,
+            "name": profile.name if include_contact else None,
             "segment": profile.segment.value,
             "lifetime_spend": profile.lifetime_spend,
             "total_orders": profile.total_orders,
@@ -49,8 +51,14 @@ def get_segment_members(
     current_user: User,
     segment: str,
     limit: int = 100,
+    *,
+    include_contact: bool = False,
 ) -> dict:
-    """Get all members of a customer segment."""
+    """Get all members of a customer segment.
+
+    Names and e-mail addresses only with `include_contact` (the caller holds
+    `users.view_sensitive_information`); otherwise rows are pseudonymous.
+    """
     require_admin(current_user)
 
     try:
@@ -70,8 +78,8 @@ def get_segment_members(
         "members": [
             {
                 "user_id": p.user_id,
-                "email": p.email,
-                "name": p.name,
+                "email": p.email if include_contact else None,
+                "name": p.name if include_contact else None,
                 "lifetime_spend": p.lifetime_spend,
                 "total_orders": p.total_orders,
                 "engagement_score": p.engagement_score,
@@ -142,6 +150,8 @@ def get_churn_risk_users(
     current_user: User,
     threshold: float = 0.7,
     limit: int = 100,
+    *,
+    include_contact: bool = False,
 ) -> dict:
     """Get users at high risk of churning."""
     require_admin(current_user)
@@ -161,8 +171,8 @@ def get_churn_risk_users(
         "users": [
             {
                 "user_id": p.user_id,
-                "email": p.email,
-                "name": p.name,
+                "email": p.email if include_contact else None,
+                "name": p.name if include_contact else None,
                 "churn_risk_score": p.churn_risk_score,
                 "days_since_last_purchase": p.days_since_last_purchase,
                 "lifetime_spend": p.lifetime_spend,

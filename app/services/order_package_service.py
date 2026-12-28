@@ -212,6 +212,7 @@ def build_packages_for_order(
             discount_share=round_money(shares.get(quote.vendor_user_id, 0.0)),
             delivery_fee=quote.delivery_fee,
             delivery_fee_waived=quote.fee_waived,
+            shop_delivery_share=quote.shop_delivery_share if quote.vendor_user_id else 0.0,
             settlement_status="not_eligible",
         )
         order.packages.append(package)

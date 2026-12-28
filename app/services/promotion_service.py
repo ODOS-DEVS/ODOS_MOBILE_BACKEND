@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.models import Order, Product, Store, User, Voucher, VoucherAssignment, VoucherRedemption
 from app.schemas.order import OrderItemCreate
 from app.services.finance_math import round_money
-from app.services.pricing_service import resolve_cart_line_prices
+from app.services.pricing_service import LineKey, line_key, resolve_cart_line_prices
 
 PROMOTION_TYPES = frozenset(
     {"coupon", "automatic", "product", "cart", "bogo", "free_shipping"}
@@ -98,14 +98,41 @@ def _counts_for_voucher(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) 
             VoucherRedemption.user_id == user_id,
         )
     )
+    from sqlalchemy import exists, or_
+
+    from app.models import OrderAppliedVoucher
+
+    # An open order holds a use of every voucher applied to it, stacked
+    # secondaries included (BIZ-024). `orders.voucher_id` covers orders
+    # placed before order_applied_vouchers existed.
+    uses_voucher = or_(
+        Order.voucher_id == voucher_id,
+        exists().where(
+            OrderAppliedVoucher.order_id == Order.id,
+            OrderAppliedVoucher.voucher_id == voucher_id,
+        ),
+    )
     pending_count = db.scalar(
         select(func.count(Order.id)).where(
-            Order.voucher_id == voucher_id,
+            uses_voucher,
             Order.user_id == user_id,
             Order.status == "pending_payment",
         )
     )
-    return int(overall or 0), int(user_count or 0) + int(pending_count or 0)
+    # Unpaid orders hold a use of the voucher against the *overall* limit too,
+    # not only the shopper's own. Counting them for the shopper alone let two
+    # people check out with the last use; the second paid and was then refused
+    # after capture (BIZ-004). Lapsed and cancelled orders stop holding one.
+    pending_overall = db.scalar(
+        select(func.count(Order.id)).where(
+            uses_voucher,
+            Order.status == "pending_payment",
+        )
+    )
+    return (
+        int(overall or 0) + int(pending_overall or 0),
+        int(user_count or 0) + int(pending_count or 0),
+    )
 
 
 def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> None:
@@ -240,12 +267,12 @@ def eligible_subtotal_for_voucher(
     items: list[OrderItemCreate],
     *,
     product_meta_map: dict[str, dict[str, object]],
-    line_prices: dict[str, float],
+    line_prices: dict[LineKey, float],
 ) -> float:
     total = 0.0
     for item in items:
         meta = product_meta_map.get(item.product_id, {})
-        unit_price = line_prices.get(item.product_id, float(item.unit_price))
+        unit_price = line_prices.get(line_key(item), float(item.unit_price))
         if _line_is_eligible(voucher, item, product_meta=meta, unit_price=unit_price):
             total += unit_price * item.quantity
     return round_money(total)
@@ -275,7 +302,7 @@ def discount_for_voucher(
     *,
     items: list[OrderItemCreate] | None = None,
     product_meta_map: dict[str, dict[str, object]] | None = None,
-    line_prices: dict[str, float] | None = None,
+    line_prices: dict[LineKey, float] | None = None,
 ) -> float:
     promotion_type = getattr(voucher, "promotion_type", None) or "coupon"
 
@@ -312,7 +339,7 @@ def _bogo_discount_for_voucher(
     items: list[OrderItemCreate],
     *,
     product_meta_map: dict[str, dict[str, object]],
-    line_prices: dict[str, float],
+    line_prices: dict[LineKey, float],
 ) -> float:
     buy_qty = int(getattr(voucher, "bogo_buy_quantity", None) or 0)
     get_qty = int(getattr(voucher, "bogo_get_quantity", None) or 0)
@@ -327,7 +354,7 @@ def _bogo_discount_for_voucher(
     unit_prices: list[float] = []
     for item in items:
         meta = product_meta_map.get(item.product_id, {})
-        unit_price = line_prices.get(item.product_id, float(item.unit_price))
+        unit_price = line_prices.get(line_key(item), float(item.unit_price))
         if not _line_is_eligible(voucher, item, product_meta=meta, unit_price=unit_price):
             continue
         unit_prices.extend([unit_price] * item.quantity)
@@ -420,12 +447,15 @@ def validate_voucher_for_checkout(
             if not ok:
                 _raise_voucher_error(reason or "This voucher is not available for your account.")
 
-    pricing = resolve_cart_line_prices(db, items)
-    line_prices = {
-        product_id: price.sale_price for product_id, price in pricing.items()
-    }
+    # With the shopper's agreed prices, or a percentage would be taken off the
+    # list price of something they are paying less for.
+    try:
+        pricing = resolve_cart_line_prices(db, items, user_id=user.id)
+    except ValueError as exc:
+        _raise_voucher_error(str(exc))
+    line_prices = {key: price.sale_price for key, price in pricing.items()}
     subtotal_amount = round_money(
-        sum(line_prices.get(item.product_id, item.unit_price) * item.quantity for item in items)
+        sum(line_prices.get(line_key(item), item.unit_price) * item.quantity for item in items)
     )
     product_meta_map = _product_metadata_map(db, items)
     eligible_subtotal_amount = eligible_subtotal_for_voucher(

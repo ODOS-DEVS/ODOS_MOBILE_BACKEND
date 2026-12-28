@@ -241,7 +241,7 @@ def _normalize_assistant_route(
     parts = cleaned_route.strip("/").split("/")
     if len(parts) == 2 and parts[0] == "screens" and parts[1] not in {"[id]", "search", "deals"}:
         segment = parts[1]
-        if segment.startswith(("admin-product-", "product-")):
+        if segment.startswith(("vendor-product-", "admin-product-", "product-")):
             cleaned_params.setdefault("id", segment)
             return "/screens/[id]", cleaned_params or None
 

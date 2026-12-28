@@ -1,11 +1,13 @@
 import hashlib
 import logging
 import re
+import secrets
 import time
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, status
 
+from app.core.config import settings
 from app.core.redis_client import get_redis, redis_is_enabled
 from app.models import User
 
@@ -21,9 +23,19 @@ class RateLimitRule:
 
 
 def client_ip(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
+    key = settings.site_proxy_key.strip()
+    sent = request.headers.get("x-odos-site-key", "")
+    visitor = request.headers.get("x-odos-client-ip", "").strip()
+    if key and visitor and secrets.compare_digest(sent.encode(), key.encode()):
+        return visitor
+
+    forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+    if forwarded:
+        # Whoever sends the request can write the start of this list; only what our
+        # own proxies add to the end is true. Set TRUSTED_PROXY_HOPS to how many
+        # there are and the caller can no longer pretend to be someone else.
+        hops = settings.trusted_proxy_hops
+        return forwarded[-min(hops, len(forwarded))] if hops else forwarded[0]
 
     if request.client and request.client.host:
         return request.client.host
@@ -40,13 +52,13 @@ def _redis_key(scope: str, identifier: str) -> str:
     return f"rl:{scope}:{safe}"
 
 
-def enforce_rate_limits(rules: list[RateLimitRule]) -> None:
-    if not rules or not redis_is_enabled():
-        return
-
-    client = get_redis()
+def enforce_rate_limits(rules: list[RateLimitRule]) -> bool:
+    """False when Redis couldn't answer, so nothing was limited."""
+    if not rules:
+        return True
+    client = get_redis() if redis_is_enabled() else None
     if client is None:
-        return
+        return False
 
     try:
         for rule in rules:
@@ -73,15 +85,18 @@ def enforce_rate_limits(rules: list[RateLimitRule]) -> None:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Rate limit skipped due to Redis error: %s", exc)
+        logger.warning("Rate limit could not use Redis: %s", exc)
+        return False
+    return True
 
 
-# In-process fallback limiter — used only where explicitly opted in (currently
-# just the assistant chat endpoint) for deployments without REDIS_URL configured.
+# In-process fallback limiter, for when Redis is absent or doesn't answer. An
+# outage must not leave six-digit codes open to unlimited guesses.
 # NOTE: this state is per-process, so it does not coordinate across multiple
 # worker processes the way the Redis-backed limiter above does. It exists purely
 # as a better-than-nothing safety net, not a replacement for configuring Redis.
 _memory_hits: dict[str, list[float]] = {}
+_MEMORY_KEYS_MAX = 50_000
 
 
 def _enforce_in_memory(rule: RateLimitRule) -> None:
@@ -89,6 +104,8 @@ def _enforce_in_memory(rule: RateLimitRule) -> None:
         return
 
     now = time.monotonic()
+    if len(_memory_hits) > _MEMORY_KEYS_MAX:
+        _memory_hits.clear()
     key = f"{rule.scope}:{rule.identifier.strip().lower()}"
     window_start = now - rule.window_seconds
     hits = [ts for ts in _memory_hits.get(key, []) if ts > window_start]
@@ -111,21 +128,23 @@ def enforce_rate_limits_with_memory_fallback(rules: list[RateLimitRule]) -> None
     instead of silently skipping when Redis isn't configured/reachable."""
     if not rules:
         return
-    if redis_is_enabled():
-        enforce_rate_limits(rules)
+    if enforce_rate_limits(rules):
         return
 
     for rule in rules:
         _enforce_in_memory(rule)
 
 
+# Mobile networks and shop wifi put many people behind one address, so the limits
+# per address leave room for a crowd. The ones per email or user stay tight: they
+# are what stops someone guessing a password or a code.
 def limit_signup(request: Request) -> None:
     enforce_rate_limits_with_memory_fallback(
         [
             RateLimitRule(
                 scope="auth:signup:ip",
                 identifier=client_ip(request),
-                limit=3,
+                limit=20,
                 window_seconds=3600,
             )
         ]
@@ -137,7 +156,7 @@ def limit_login(request: Request, email: str) -> None:
     email_key = email.strip().lower()
     enforce_rate_limits_with_memory_fallback(
         [
-            RateLimitRule("auth:login:ip", ip, 10, 900),
+            RateLimitRule("auth:login:ip", ip, 60, 900),
             RateLimitRule("auth:login:email", email_key, 10, 900),
         ]
     )
@@ -174,7 +193,7 @@ def limit_forgot_password(request: Request, email: str) -> None:
     email_key = email.strip().lower()
     enforce_rate_limits_with_memory_fallback(
         [
-            RateLimitRule("auth:forgot-password:ip", ip, 5, 3600),
+            RateLimitRule("auth:forgot-password:ip", ip, 20, 3600),
             RateLimitRule("auth:forgot-password:email", email_key, 3, 3600),
         ]
     )
@@ -185,7 +204,7 @@ def limit_verify_reset_code(request: Request, email: str) -> None:
     email_key = email.strip().lower()
     enforce_rate_limits_with_memory_fallback(
         [
-            RateLimitRule("auth:verify-reset:ip", ip, 10, 900),
+            RateLimitRule("auth:verify-reset:ip", ip, 40, 900),
             RateLimitRule("auth:verify-reset:email", email_key, 5, 900),
         ]
     )
@@ -203,7 +222,7 @@ def limit_verify_email_by_email(request: Request, email: str) -> None:
     email_key = email.strip().lower()
     enforce_rate_limits_with_memory_fallback(
         [
-            RateLimitRule("auth:verify-email-confirm:ip", ip, 10, 900),
+            RateLimitRule("auth:verify-email-confirm:ip", ip, 40, 900),
             RateLimitRule("auth:verify-email-confirm:email", email_key, 5, 900),
         ]
     )
@@ -215,7 +234,7 @@ def limit_resend_email_verification_by_email(request: Request, email: str) -> No
     email_key = email.strip().lower()
     enforce_rate_limits_with_memory_fallback(
         [
-            RateLimitRule("auth:resend-email-public:ip", ip, 5, 900),
+            RateLimitRule("auth:resend-email-public:ip", ip, 20, 900),
             RateLimitRule("auth:resend-email-public:email", email_key, 3, 900),
         ]
     )
@@ -333,4 +352,85 @@ def limit_assistant_chat(request: Request, user: User | None) -> None:
                 window_seconds=3600,
             )
         ]
+    )
+
+
+def limit_document_upload(user: User) -> None:
+    """Rider documents: five kinds, and room to retake each several times."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("courier:documents:user", str(user.id), 30, 3600)]
+    )
+
+
+def limit_voucher_code(user: User) -> None:
+    """Room for typing mistakes, none for guessing codes."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("vouchers:code:user", str(user.id), 30, 3600)]
+    )
+
+
+def limit_profile_photo(user: User) -> None:
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("auth:photo:user", str(user.id), 20, 3600)]
+    )
+
+
+def limit_chat_message(user: User) -> None:
+    """How fast one account may post into chat threads.
+
+    Chat was the one write path with no ceiling at all: 25 messages sent
+    concurrently were all accepted, so a single account could flood a vendor's
+    inbox -- or a vendor a shopper's -- at whatever rate it could open
+    connections.
+
+    Two windows, both set well above how fast a person actually talks. A burst
+    of 20 in a minute covers a rapid back-and-forth and someone sending several
+    short lines in a row; 400 an hour covers a support agent working a queue all
+    day. Neither is reachable by typing, and both stop a script.
+
+    Per account rather than per thread on purpose: the harm is one sender
+    flooding, and a per-thread limit would just be worked around by spreading
+    the same volume across threads.
+    """
+    user_id = str(user.id)
+    enforce_rate_limits_with_memory_fallback(
+        [
+            RateLimitRule("chat:message:user:minute", user_id, 20, 60),
+            RateLimitRule("chat:message:user:hour", user_id, 400, 3600),
+        ]
+    )
+
+
+def limit_report(user: User) -> None:
+    """Reports land in front of a person, so one account can't fill the queue."""
+    user_id = str(user.id)
+    enforce_rate_limits_with_memory_fallback(
+        [
+            RateLimitRule("safety:report:user:hour", user_id, 15, 3600),
+            RateLimitRule("safety:report:user:day", user_id, 40, 86400),
+        ]
+    )
+
+
+def limit_block(user: User) -> None:
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("safety:block:user:hour", str(user.id), 40, 3600)]
+    )
+
+
+def limit_resource_suggestion(request: Request, user: User | None) -> None:
+    """How often one person may suggest a Resources topic.
+
+    Open to signed-out visitors on purpose (a person deciding whether to join
+    Odos is exactly who has unanswered questions), so the ceiling is per
+    account when there is one and per address otherwise. Five an hour
+    is generous for a person; it stops a script filling the admin's queue.
+    The address is hashed into the key, never stored with the suggestion.
+    """
+    if user is not None:
+        identifier = f"user:{user.id}"
+    else:
+        identifier = "ip:" + hashlib.sha256(client_ip(request).encode("utf-8")).hexdigest()[:32]
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("resources:suggestion:hour", identifier, 5, 3600)]
     )

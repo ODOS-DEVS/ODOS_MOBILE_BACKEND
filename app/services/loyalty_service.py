@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import LoyaltyAccount, LoyaltyTransaction, Order, User
+from app.services.money_text import cedis
 
 # Tier configuration (can be moved to database later)
 LOYALTY_TIERS = {
@@ -311,7 +312,7 @@ def redeem_points_to_wallet(
             account_id=account.id,
             transaction_type="redeem",
             points_amount=-points_to_redeem,
-            reason=f"Redeemed for GHS {cash_value:.2f} wallet credit",
+            reason=f"Redeemed for {cedis(cash_value)} wallet credit",
             metadata_json={"cash_value": cash_value},
         )
     )
@@ -332,7 +333,7 @@ def redeem_points_to_wallet(
 
     return {
         "success": True,
-        "message": f"GHS {cash_value:.2f} added to your ODOS wallet.",
+        "message": f"{cedis(cash_value)} added to your ODOS wallet.",
         "points_redeemed": points_to_redeem,
         "cash_value_ghs": cash_value,
         "wallet_balance": wallet.available_balance,

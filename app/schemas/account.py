@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.ghana_regions import require_ghana_region
+
 
 class AddressCreate(BaseModel):
     label: str | None = Field(default=None, max_length=80)
@@ -48,6 +50,12 @@ class AddressCreate(BaseModel):
         if len(cleaned) < 4:
             raise ValueError("Enter a valid GhanaPost GPS code.")
         return cleaned
+
+    @field_validator("region")
+    @classmethod
+    def validate_region(cls, value: str | None) -> str | None:
+        # BIZ-025: one of Ghana's 16 regions, stored under its proper name.
+        return require_ghana_region(value)
 
     @field_validator("phone")
     @classmethod
@@ -105,6 +113,12 @@ class AddressUpdate(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("region")
+    @classmethod
+    def validate_optional_region(cls, value: str | None) -> str | None:
+        # BIZ-025: one of Ghana's 16 regions, stored under its proper name.
+        return require_ghana_region(value)
 
     @field_validator("phone")
     @classmethod
