@@ -1,9 +1,11 @@
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event
@@ -30,6 +32,7 @@ from app.schemas.chat import (
     SupportChatStatusUpdate,
     SupportChatThreadEnsurePayload,
 )
+from app.services.admin_rbac import has_permission
 from app.services.inventory_service import PLATFORM_STORE_SLUG
 from app.services.media_service import save_chat_attachment_upload
 from app.services.push_service import (
@@ -45,6 +48,9 @@ from app.services.safety_service import (
     block_states,
     require_can_message,
 )
+from app.services.support_desk import admin_for_new_thread, can_answer, desk_admins, desk_threads
+
+logger = logging.getLogger(__name__)
 
 
 def require_vendor_access(user: User) -> None:
@@ -321,16 +327,18 @@ def _authorize_thread_participation(
     changing a thread's status `support.manage`, so a read-only support role
     cannot answer as ODOS.
 
+    On a support thread the admin's name on it is an assignment, not a right: one
+    who has since lost the support role is asked for the permission like anyone.
+
     Super Admins pass through `has_permission` like any other check.
     """
-    if user.id in {thread.customer_user_id, thread.vendor_user_id}:
+    is_support = thread.thread_type == ChatThreadType.SUPPORT
+    participants = {thread.customer_user_id} if is_support else {thread.customer_user_id, thread.vendor_user_id}
+    if user.id in participants:
         return
 
-    if user.role == UserRole.ADMIN:
-        from app.services.admin_rbac import has_permission
-
-        if has_permission(db, user, admin_permission):
-            return
+    if user.role == UserRole.ADMIN and has_permission(db, user, admin_permission):
+        return
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -383,59 +391,42 @@ def _publish_thread_updates(db: Session, thread: ChatThread) -> None:
     if not refreshed_thread or not refreshed_thread.customer_user or not refreshed_thread.vendor_user:
         return
 
-    customer_unread_count = int(
-        db.scalar(
-            select(func.count(ChatMessage.id)).where(
-                ChatMessage.thread_id == refreshed_thread.id,
-                ChatMessage.recipient_user_id == refreshed_thread.customer_user_id,
-                ChatMessage.is_read.is_(False),
-            )
-        )
-        or 0
+    customer = refreshed_thread.customer_user
+    is_support = refreshed_thread.thread_type == ChatThreadType.SUPPORT
+    others = desk_admins(db) if is_support else [refreshed_thread.vendor_user]
+    unread = dict(
+        db.execute(
+            select(ChatMessage.sender_user_id, func.count(ChatMessage.id))
+            .where(ChatMessage.thread_id == refreshed_thread.id, ChatMessage.is_read.is_(False))
+            .group_by(ChatMessage.sender_user_id)
+        ).all()
     )
-    vendor_unread_count = int(
-        db.scalar(
-            select(func.count(ChatMessage.id)).where(
-                ChatMessage.thread_id == refreshed_thread.id,
-                ChatMessage.recipient_user_id == refreshed_thread.vendor_user_id,
-                ChatMessage.is_read.is_(False),
-            )
+    from_customer = unread.pop(customer.id, 0)
+    to_customer = sum(unread.values())
+    for viewer in [customer, *(other for other in others if other.id != customer.id)]:
+        realtime_manager.publish_user_event_sync(
+            str(viewer.id),
+            "chat.thread.updated",
+            _serialize_thread(
+                refreshed_thread,
+                viewer,
+                unread_count=to_customer if viewer.id == customer.id else from_customer,
+                block=_thread_block(db, refreshed_thread, viewer.id),
+            ).model_dump(mode="json"),
         )
-        or 0
-    )
 
-    realtime_manager.publish_user_event_sync(
-        str(refreshed_thread.customer_user_id),
-        "chat.thread.updated",
-        _serialize_thread(
-            refreshed_thread,
-            refreshed_thread.customer_user,
-            unread_count=customer_unread_count,
-            block=_thread_block(db, refreshed_thread, refreshed_thread.customer_user_id),
-        ).model_dump(mode="json"),
-    )
-    realtime_manager.publish_user_event_sync(
-        str(refreshed_thread.vendor_user_id),
-        "chat.thread.updated",
-        _serialize_thread(
-            refreshed_thread,
-            refreshed_thread.vendor_user,
-            unread_count=vendor_unread_count,
-            block=_thread_block(db, refreshed_thread, refreshed_thread.vendor_user_id),
-        ).model_dump(mode="json"),
-    )
+
+def _listeners(db: Session, thread: ChatThread) -> list[str]:
+    """Everyone with this conversation on screen: both sides, or the whole desk."""
+    if thread.thread_type == ChatThreadType.SUPPORT:
+        ids = [thread.customer_user_id, *(admin.id for admin in desk_admins(db))]
+    else:
+        ids = [thread.customer_user_id, thread.vendor_user_id]
+    return [str(user_id) for user_id in dict.fromkeys(ids)]
 
 
 def _resolve_support_admin(db: Session) -> User:
-    admin_user = db.scalar(
-        select(User)
-        .where(
-            User.role == UserRole.ADMIN,
-            User.is_active.is_(True),
-        )
-        .order_by(User.updated_at.desc(), User.created_at.asc())
-        .limit(1)
-    )
+    admin_user = admin_for_new_thread(db)
     if not admin_user:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -458,10 +449,14 @@ def list_chat_threads(
         )
     elif scope == "support":
         if user.role == UserRole.ADMIN:
-            query = select(ChatThread).where(
-                ChatThread.vendor_user_id == user.id,
-                ChatThread.thread_type == ChatThreadType.SUPPORT,
-            )
+            # A shared desk: listing only the threads that name this admin left
+            # customers waiting where nobody else on the team could see them.
+            if not has_permission(db, user, "support.view"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Your role doesn't include support chats.",
+                )
+            query = desk_threads()
         else:
             query = select(ChatThread).where(
                 ChatThread.customer_user_id == user.id,
@@ -479,6 +474,7 @@ def list_chat_threads(
                 selectinload(ChatThread.store),
                 selectinload(ChatThread.customer_user),
                 selectinload(ChatThread.vendor_user),
+                selectinload(ChatThread.assigned_admin_user),
             ).order_by(ChatThread.last_message_at.desc().nullslast(), ChatThread.updated_at.desc())
         ).all()
     )
@@ -490,8 +486,13 @@ def list_chat_threads(
         thread_id: int(count)
         for thread_id, count in db.execute(
             select(ChatMessage.thread_id, func.count(ChatMessage.id))
+            .join(ChatThread, ChatThread.id == ChatMessage.thread_id)
             .where(
-                ChatMessage.recipient_user_id == user.id,
+                # For the desk, anything the customer sent that nobody has opened,
+                # whichever admin it was addressed to at the time.
+                ChatMessage.sender_user_id == ChatThread.customer_user_id
+                if scope == "support" and user.role == UserRole.ADMIN
+                else ChatMessage.recipient_user_id == user.id,
                 ChatMessage.is_read.is_(False),
                 ChatMessage.thread_id.in_([thread.id for thread in threads]),
             )
@@ -597,6 +598,32 @@ def ensure_store_chat_thread(
     return _serialize_thread(created_thread, user, unread_count=0)
 
 
+def _unread_by(db: Session, thread: ChatThread, user: User) -> int:
+    """What `user` has not read: the other side's messages in this conversation."""
+    from_customer = ChatMessage.sender_user_id == thread.customer_user_id
+    return int(
+        db.scalar(
+            select(func.count(ChatMessage.id)).where(
+                ChatMessage.thread_id == thread.id,
+                ChatMessage.is_read.is_(False),
+                ~from_customer if user.id == thread.customer_user_id else from_customer,
+            )
+        )
+        or 0
+    )
+
+
+def _reads_for(db: Session, thread: ChatThread, user: User, message: ChatMessage) -> bool:
+    """Whether `user` opening this message counts as it being read.
+
+    On a support thread that is anyone who could answer it. Someone who may only
+    look must not tell the customer "Seen" and clear it from the desk's unread.
+    """
+    if thread.thread_type != ChatThreadType.SUPPORT or user.id == thread.customer_user_id:
+        return message.recipient_user_id == user.id
+    return message.sender_user_id == thread.customer_user_id and can_answer(db, user)
+
+
 def ensure_support_chat_thread(
     db: Session,
     user: User,
@@ -609,20 +636,17 @@ def ensure_support_chat_thread(
         )
 
     platform_store = _get_platform_store_or_404(db)
-    admin_user = _resolve_support_admin(db)
-
-    thread = db.scalar(
-        select(ChatThread).where(
-            ChatThread.customer_user_id == user.id,
-            ChatThread.store_id == platform_store.id,
-            ChatThread.thread_type == ChatThreadType.SUPPORT,
-        )
+    existing = select(ChatThread).where(
+        ChatThread.customer_user_id == user.id,
+        ChatThread.store_id == platform_store.id,
+        ChatThread.thread_type == ChatThreadType.SUPPORT,
     )
+    thread = db.scalar(existing)
 
     if thread is None:
         thread = ChatThread(
             customer_user_id=user.id,
-            vendor_user_id=admin_user.id,
+            vendor_user_id=_resolve_support_admin(db).id,
             store_id=platform_store.id,
             thread_type=ChatThreadType.SUPPORT,
             subject=payload.subject,
@@ -630,13 +654,22 @@ def ensure_support_chat_thread(
         )
         db.add(thread)
     else:
-        thread.vendor_user_id = admin_user.id
+        # It stays with whoever has it, unless they can no longer answer.
+        if not can_answer(db, thread.vendor_user):
+            thread.vendor_user_id = _resolve_support_admin(db).id
         if payload.subject and not thread.subject:
             thread.subject = payload.subject
         if thread.support_status is None:
             thread.support_status = SupportChatStatus.WAITING_ON_ADMIN
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Opened twice at once (two tabs, a double tap): the other one won.
+        db.rollback()
+        thread = db.scalar(existing)
+        if thread is None:
+            raise
 
     created_thread = _load_thread(db, thread.id)
     if not created_thread:
@@ -645,7 +678,7 @@ def ensure_support_chat_thread(
             detail="We couldn't open support chat right now.",
         )
 
-    return _serialize_thread(created_thread, user, unread_count=0)
+    return _serialize_thread(created_thread, user, unread_count=_unread_by(db, created_thread, user))
 
 
 def list_chat_messages(db: Session, user: User, thread_id: str) -> list[ChatMessageRead]:
@@ -673,7 +706,7 @@ def list_chat_messages(db: Session, user: User, thread_id: str) -> list[ChatMess
     did_update_reads = False
     newly_read_message_ids: list[uuid.UUID] = []
     for message in messages:
-        if message.recipient_user_id == user.id and not message.is_read:
+        if not message.is_read and _reads_for(db, thread, user, message):
             message.is_read = True
             message.read_at = now
             did_update_reads = True
@@ -681,18 +714,8 @@ def list_chat_messages(db: Session, user: User, thread_id: str) -> list[ChatMess
 
     if did_update_reads:
         db.commit()
-        realtime_manager.publish_user_event_sync(
-            str(thread.customer_user_id),
-            "chat.messages.read",
-            _serialize_read_event(
-                thread_id=thread.id,
-                reader_user_id=user.id,
-                message_ids=newly_read_message_ids,
-                read_at=now,
-            ),
-        )
-        realtime_manager.publish_user_event_sync(
-            str(thread.vendor_user_id),
+        realtime_manager.publish_many_user_event_sync(
+            _listeners(db, thread),
             "chat.messages.read",
             _serialize_read_event(
                 thread_id=thread.id,
@@ -812,6 +835,38 @@ def _notify_customer_store_reply(
     db.commit()
 
 
+def _notify_support_reply(db: Session, *, thread: ChatThread, message: ChatMessage) -> None:
+    customer = thread.customer_user
+    body = message.body.strip() or _attachment_preview_text(message.attachment_type, message.attachment_name)
+    if len(body) > 140:
+        body = f"{body[:137]}..."
+    event = create_notification_event(
+        db,
+        customer,
+        kind="support_chat_message",
+        title="ODOS Support replied",
+        body=body,
+        icon="chatbubble-ellipses-outline",
+        accent="info",
+        action_label="Open chat",
+        route_type="support_chat",
+        route_target_id=str(thread.id),
+    )
+    send_customer_chat_push(
+        user=customer,
+        title="ODOS Support replied",
+        body=body,
+        data=build_push_data(
+            push_type="support_chat_message",
+            route_type="support_chat",
+            route_target_id=str(thread.id),
+            notification_event=event,
+            extra={"threadId": str(thread.id)},
+        ),
+    )
+    db.commit()
+
+
 async def post_chat_message(
     db: Session,
     user: User,
@@ -856,12 +911,28 @@ async def post_chat_message(
             attachment
         )
 
-    if thread.thread_type == ChatThreadType.SUPPORT and user.role == UserRole.ADMIN:
+    is_support = thread.thread_type == ChatThreadType.SUPPORT
+    from_odos = is_support and user.id != thread.customer_user_id
+    if from_odos:
+        now = datetime.now(UTC)
         thread.vendor_user_id = user.id
         thread.vendor_user = user
-        thread.assigned_admin_user_id = user.id
-        if thread.assigned_admin_at is None:
-            thread.assigned_admin_at = datetime.now(UTC)
+        if thread.assigned_admin_user_id != user.id:
+            thread.assigned_admin_user_id = user.id
+            thread.assigned_admin_at = now
+        # Answering is reading, for the whole desk.
+        db.execute(
+            update(ChatMessage)
+            .where(
+                ChatMessage.thread_id == thread.id,
+                ChatMessage.sender_user_id == thread.customer_user_id,
+                ChatMessage.is_read.is_(False),
+            )
+            .values(is_read=True, read_at=now)
+        )
+    elif is_support and not can_answer(db, thread.vendor_user):
+        thread.vendor_user = _resolve_support_admin(db)
+        thread.vendor_user_id = thread.vendor_user.id
 
     recipient_user_id = thread.vendor_user_id if user.id == thread.customer_user_id else thread.customer_user_id
 
@@ -882,11 +953,10 @@ async def post_chat_message(
         attachment_type, attachment_name
     )
     thread.last_message_at = now
-    if thread.thread_type == ChatThreadType.SUPPORT:
-        if user.role == UserRole.ADMIN:
-            thread.support_status = SupportChatStatus.WAITING_ON_CUSTOMER
-        else:
-            thread.support_status = SupportChatStatus.WAITING_ON_ADMIN
+    if is_support:
+        thread.support_status = (
+            SupportChatStatus.WAITING_ON_CUSTOMER if from_odos else SupportChatStatus.WAITING_ON_ADMIN
+        )
         thread.resolved_at = None
 
     db.commit()
@@ -899,7 +969,7 @@ async def post_chat_message(
         )
     serialized_message = _serialize_message(created_message, thread)
     realtime_manager.publish_many_user_event_sync(
-        [str(thread.customer_user_id), str(thread.vendor_user_id)],
+        _listeners(db, thread),
         "chat.message.created",
         serialized_message.model_dump(mode="json"),
     )
@@ -938,6 +1008,13 @@ async def post_chat_message(
                 )
             except Exception:
                 db.rollback()
+
+    if from_odos:
+        try:
+            _notify_support_reply(db, thread=thread, message=created_message)
+        except Exception:
+            logger.exception("Could not tell the customer ODOS replied")
+            db.rollback()
 
     return serialized_message
 
@@ -979,7 +1056,7 @@ def remove_chat_message(db: Session, message: ChatMessage) -> None:
     db.commit()
 
     realtime_manager.publish_many_user_event_sync(
-        [str(thread.customer_user_id), str(thread.vendor_user_id)],
+        _listeners(db, thread),
         "chat.message.deleted",
         {"thread_id": str(thread_id), "message_id": str(message_id)},
     )
@@ -1043,12 +1120,12 @@ def update_support_thread_status(
                 detail="We couldn't update the support thread right now.",
             )
         _publish_thread_updates(db, refreshed_thread)
-        return _serialize_thread(refreshed_thread, refreshed_thread.vendor_user, unread_count=0)
+        return _serialize_thread(refreshed_thread, user, unread_count=_unread_by(db, refreshed_thread, user))
 
     next_status = SupportChatStatus(payload.status)
     thread.support_status = next_status
-    thread.assigned_admin_user_id = user.id
-    if thread.assigned_admin_at is None:
+    if thread.assigned_admin_user_id != user.id:
+        thread.assigned_admin_user_id = user.id
         thread.assigned_admin_at = datetime.now(UTC)
     thread.resolved_at = datetime.now(UTC) if next_status == SupportChatStatus.RESOLVED else None
     db.commit()
@@ -1061,4 +1138,4 @@ def update_support_thread_status(
         )
 
     _publish_thread_updates(db, refreshed_thread)
-    return _serialize_thread(refreshed_thread, refreshed_thread.vendor_user, unread_count=0)
+    return _serialize_thread(refreshed_thread, user, unread_count=_unread_by(db, refreshed_thread, user))

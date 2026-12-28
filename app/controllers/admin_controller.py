@@ -26,7 +26,6 @@ from app.models import (
     VendorApplication,
     VendorStatus,
 )
-from app.models.chat import ChatThread, ChatThreadType, SupportChatStatus
 from app.models.service import Service
 from app.models.wallet import VendorWithdrawalRequest
 from app.schemas.admin import (
@@ -37,6 +36,7 @@ from app.schemas.admin import (
 from app.schemas.user import AuthToken, UserCreate
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
 from app.services.media_service import remove_media_file, save_image_upload
+from app.services.support_desk import count_waiting
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -298,7 +298,9 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         total_orders=db.scalar(select(func.count(Order.id))) or 0,
         pending_orders=db.scalar(
             select(func.count(Order.id)).where(
-                Order.vendor_status.in_(["pending", "confirmed", "processing", "ready"])
+                Order.vendor_status.in_(["pending", "confirmed", "processing", "ready"]),
+                # Nobody can fulfil an order that was never paid for.
+                Order.payment_status == "paid",
             )
         )
         or 0,
@@ -339,13 +341,7 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
             )
         )
         or 0,
-        support_waiting_on_admin=db.scalar(
-            select(func.count(ChatThread.id)).where(
-                ChatThread.thread_type == ChatThreadType.SUPPORT,
-                ChatThread.support_status == SupportChatStatus.WAITING_ON_ADMIN,
-            )
-        )
-        or 0,
+        support_waiting_on_admin=count_waiting(db),
         pending_withdrawals=db.scalar(
             select(func.count(VendorWithdrawalRequest.id)).where(
                 VendorWithdrawalRequest.status.in_(["pending", "approved"])
