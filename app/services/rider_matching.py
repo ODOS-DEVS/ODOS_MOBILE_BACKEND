@@ -31,6 +31,7 @@ from app.core.config import settings
 from app.models import ACTIVE_STATUSES, Courier, Delivery, DeliveryEvent, DeliveryOffer, Order, Store, User
 from app.models.courier import COURIER_ACTIVE
 from app.services.delivery_zone_service import ROAD_FACTOR, haversine_km
+from app.services.trip_service import has_large_item, helping_or_stuck, in_a_breakdown, job_of, jobs_held, trip_of
 
 #: (how many riders at most, within how many km of the shop by road). After the
 #: last one everyone in scope is asked.
@@ -103,13 +104,66 @@ def own_interest(db: Session, delivery: Delivery) -> set[uuid.UUID]:
 
 
 def busy_couriers(db: Session):
-    """Ids of couriers already holding as much as they may."""
+    """Ids of couriers already holding as much as they may, or busy with a
+    breakdown. Three packages on one trip are one job."""
     return (
         select(Delivery.courier_id)
         .where(Delivery.courier_id.is_not(None), Delivery.status.in_(ACTIVE_STATUSES))
         .group_by(Delivery.courier_id)
-        .having(func.count(Delivery.id) >= max(int(settings.courier_max_active_deliveries or 1), 1))
+        .having(
+            func.count(func.distinct(func.coalesce(Delivery.trip_id, Delivery.id)))
+            >= max(int(settings.courier_max_active_deliveries or 1), 1)
+        )
+        .union(in_a_breakdown())
     )
+
+
+#: Handing over in moments: near the customer, with nothing else on board.
+NEARLY_DONE_KM = 2.0
+HANDOVER_MINUTES = 4.0
+
+
+def nearly_done(db: Session, courier: Courier) -> tuple[float, float] | None:
+    """The door a rider is about to finish at, when their next job may already
+    be lined up: one ODOS job, everything on board going there now."""
+    held = db.scalars(
+        select(Delivery).where(Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES))
+    ).all()
+    if courier.vendor_id is not None or helping_or_stuck(db, courier.id) or not held or len({d.order_id for d in held}) != 1:
+        return None
+    if any(d.status not in ("en_route_to_customer", "arrived_at_customer", "delivery_verification") for d in held):
+        return None
+    door = (held[0].dropoff_latitude, held[0].dropoff_longitude)
+    here = (courier.current_latitude, courier.current_longitude)
+    if None in (*door, *here) or haversine_km(*here, *door) * float(ROAD_FACTOR) > NEARLY_DONE_KM:
+        return None
+    return door
+
+
+def may_take_another(db: Session, courier: Courier) -> bool:
+    if helping_or_stuck(db, courier.id):
+        return False
+    held = jobs_held(db, courier.id)
+    allowed = max(int(settings.courier_max_active_deliveries or 1), 1)
+    return held < allowed or (held == allowed and nearly_done(db, courier) is not None)
+
+
+def asked_elsewhere(db: Session, delivery: Delivery, now: datetime) -> set[str]:
+    """Riders with another request on their screen. They are asked one thing at
+    a time, so this one goes to the next nearest."""
+    asked: set[str] = set()
+    for offer in db.scalars(
+        select(DeliveryOffer).where(
+            DeliveryOffer.status == "open", DeliveryOffer.delivery_id != delivery.id,
+            DeliveryOffer.invited_courier_ids.is_not(None), DeliveryOffer.sla_deadline > now,
+        )
+    ):
+        said_no = who_said_no(db, db.get(Delivery, offer.delivery_id))
+        for courier_id in offer.invited_courier_ids:
+            courier = db.get(Courier, uuid.UUID(courier_id))
+            if courier is not None and courier.user_id not in said_no:
+                asked.add(courier_id)
+    return asked
 
 
 def candidates(
@@ -127,10 +181,16 @@ def candidates(
             Courier.status == COURIER_ACTIVE,
             User.is_active.is_(True),
             Courier.vendor_id == vendor_scope if vendor_scope else Courier.vendor_id.is_(None),
-            Courier.id.not_in(busy_couriers(db)),
         )
     ).all()
-    excluded = own_interest(db, delivery) if vendor_scope is None else set()
+    busy = set(db.scalars(busy_couriers(db)))
+    finishing = {
+        courier.id: door for courier, _ in rows if courier.id in busy and (door := nearly_done(db, courier))
+    }
+    rows = [(courier, user) for courier, user in rows if courier.id not in busy or courier.id in finishing]
+    job = job_of(db, delivery) if delivery.trip_id else [delivery]
+    excluded = set().union(*(own_interest(db, d) for d in job)) if vendor_scope is None else set()
+    needs_car = any(has_large_item(db, d) for d in job)
     rows = [(courier, user) for courier, user in rows if user.id not in excluded]
     if not rows:
         return []
@@ -152,13 +212,18 @@ def candidates(
             .group_by(Delivery.courier_id)
         ).all()
     )
-    trip_km = float(delivery.distance_km) if delivery.distance_km is not None else None
+    trip = trip_of(db, delivery)
+    length = (trip or delivery).distance_km
+    trip_km = float(length) if length is not None else None
+    door = (delivery.dropoff_latitude, delivery.dropoff_longitude)
 
     found = []
     for courier, user in rows:
-        distance = _distance_to_shop(courier, delivery, now)
+        distance = _distance_to_shop(courier, delivery, now, leaving_from=finishing.get(courier.id))
         vehicle = vehicle_name(courier)
         minutes = None if distance is None else distance / SPEED_KMH.get(vehicle, 20.0) * 60
+        if minutes is not None and courier.id in finishing:
+            minutes += HANDOVER_MINUTES
         # Without a position there is no telling, so after everyone we can place.
         score = 1000.0 if minutes is None else minutes
         if minutes is not None and now - courier.location_updated_at > POSITION_FRESH:
@@ -167,13 +232,15 @@ def candidates(
         ended = last_run.get(courier.id)
         waited = WAITING_MINUTES_MAX if ended is None else (now - ended).total_seconds() / 600
         score -= min(max(waited, 0), WAITING_MINUTES_MAX)
+        score -= _on_the_way_home(courier, delivery, door, now)
         found.append(
             Candidate(
                 courier=courier,
                 user=user,
                 distance_km=None if distance is None else round(distance, 1),
                 minutes=None if minutes is None else max(1, round(minutes)),
-                suited=trip_km is None or trip_km <= LONGEST_TRIP_KM.get(vehicle, float("inf")),
+                suited=(trip_km is None or trip_km <= LONGEST_TRIP_KM.get(vehicle, float("inf")))
+                and (not needs_car or vehicle in ("car", "van")),
                 declined=user.id in said_no,
                 score=score,
             )
@@ -182,7 +249,24 @@ def candidates(
     return found
 
 
-def _distance_to_shop(courier: Courier, delivery: Delivery, now: datetime) -> float | None:
+#: What heading home is worth, in minutes, when a job ends that much nearer to it.
+HOMEWARD_MINUTES = 8.0
+
+
+def _on_the_way_home(courier: Courier, delivery: Delivery, door: tuple, now: datetime) -> float:
+    home = (courier.heading_latitude, courier.heading_longitude)
+    shop = (delivery.pickup_latitude, delivery.pickup_longitude)
+    if courier.heading_until is None or courier.heading_until < now or None in (*home, *door, *shop):
+        return 0.0
+    before, after = haversine_km(*shop, *home), haversine_km(*door, *home)
+    if before <= 0:
+        return -HOMEWARD_MINUTES
+    return HOMEWARD_MINUTES * max(-1.0, min(1.0, (before - after) / before))
+
+
+def _distance_to_shop(
+    courier: Courier, delivery: Delivery, now: datetime, *, leaving_from: tuple[float, float] | None = None
+) -> float | None:
     if None in (
         courier.current_latitude, courier.current_longitude, courier.location_updated_at,
         delivery.pickup_latitude, delivery.pickup_longitude,
@@ -190,9 +274,8 @@ def _distance_to_shop(courier: Courier, delivery: Delivery, now: datetime) -> fl
         return None
     if now - courier.location_updated_at > POSITION_USABLE:
         return None
-    return float(ROAD_FACTOR) * haversine_km(
-        courier.current_latitude, courier.current_longitude, delivery.pickup_latitude, delivery.pickup_longitude
-    )
+    here = leaving_from or (courier.current_latitude, courier.current_longitude)
+    return float(ROAD_FACTOR) * haversine_km(*here, delivery.pickup_latitude, delivery.pickup_longitude)
 
 
 def next_round(
@@ -202,7 +285,11 @@ def next_round(
     """The round to ask next, and everyone it covers (None: everybody in the
     pool). Those already asked stay asked."""
     already = list(invited or [])
-    pool = [c for c in candidates(db, delivery, now=now) if c.suited and not c.declined and c.minutes is not None]
+    elsewhere = asked_elsewhere(db, delivery, now or datetime.now(UTC))
+    pool = [
+        c for c in candidates(db, delivery, now=now)
+        if c.suited and not c.declined and c.minutes is not None and str(c.courier.id) not in elsewhere
+    ]
     for number, (most, within_km) in enumerate(ROUNDS, start=1):
         if number <= after:
             continue

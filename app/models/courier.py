@@ -228,6 +228,14 @@ class Courier(Base):
         String(12), nullable=False, default=COURIER_ACTIVE, server_default=COURIER_ACTIVE
     )
     suspended_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: Requests in a row that rang out unanswered. At three they go offline.
+    missed_offers: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: Send the day's earnings to MoMo without being asked.
+    auto_cashout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    #: "I'm heading home": work that way comes first until then.
+    heading_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     suspended_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -321,6 +329,10 @@ class DeliveryOffer(Base):
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    #: Invited couriers who let this ring out, each counted once.
+    missed_courier_ids: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     # Watched by the same admin-ops SLA sweep pattern that already exists for
     # delivery stage timeouts -- unclaimed past this is flagged for admin,

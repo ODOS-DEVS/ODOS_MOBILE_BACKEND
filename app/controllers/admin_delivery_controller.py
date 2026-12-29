@@ -81,6 +81,7 @@ from app.services.delivery_settlement_service import (
     settlement_for_delivery,
 )
 from app.services.event_log_service import record_admin_event
+from app.services.trip_service import trip_of
 
 S = DeliveryStatus
 
@@ -302,6 +303,8 @@ def _delivery_item(db: Session, delivery: Delivery, now: datetime) -> DeliveryLi
         dropoff_area=delivery.dropoff_area,
         distance_km=delivery.distance_km,
         rider_pay_amount=delivery.rider_pay_amount,
+        trip_id=delivery.trip_id,
+        trip_kind=trip.kind if (trip := trip_of(db, delivery)) else None,
         created_at=delivery.created_at,
         accepted_at=delivery.accepted_at,
         picked_up_at=delivery.picked_up_at,
@@ -690,6 +693,8 @@ def _rider_item(
         status=courier.status,
         is_online=bool(courier.is_online),
         location_updated_at=courier.location_updated_at,
+        current_latitude=courier.current_latitude,
+        current_longitude=courier.current_longitude,
         total_deliveries=courier.total_deliveries or 0,
         rating=courier.rating,
         active_delivery_id=active_delivery_id,
@@ -812,8 +817,6 @@ def rider_detail(db: Session, courier_id: uuid.UUID) -> RiderDetail:
             avg_minutes_to_pickup=round(sum(to_pickup) / len(to_pickup), 1) if to_pickup else None,
             earnings=float(earnings),
         ),
-        current_latitude=courier.current_latitude,
-        current_longitude=courier.current_longitude,
         suspended_reason=courier.suspended_reason,
         suspended_at=courier.suspended_at,
         licence_expires_at=application.licence_expires_at if application else None,
@@ -1155,6 +1158,12 @@ def _riders_by_city(db: Session) -> dict[str, int]:
     }
 
 
+_ZONE_TRIP_FIELDS = (
+    "extra_shop_pay", "day_runs_enabled", "day_start_pay", "day_per_order", "day_min_pay", "day_min_orders",
+    "fast_paused", "pause_reason",
+)
+
+
 def _zone_read(zone: DeliveryZone, riders_by_city: dict[str, int]) -> ZoneRead:
     return ZoneRead(
         id=zone.id,
@@ -1171,6 +1180,7 @@ def _zone_read(zone: DeliveryZone, riders_by_city: dict[str, int]) -> ZoneRead:
         rider_min_pay=zone.rider_min_pay,
         busy_bonus=zone.busy_bonus,
         busy_active=zone.busy_active,
+        **{field: getattr(zone, field) for field in _ZONE_TRIP_FIELDS},
         active_rider_count=riders_by_city.get(zone.city.lower(), 0) if zone.city else 0,
         created_at=zone.created_at,
         updated_at=zone.updated_at,
@@ -1180,9 +1190,9 @@ def _zone_read(zone: DeliveryZone, riders_by_city: dict[str, int]) -> ZoneRead:
 _ZONE_FIELDS = (
     "name", "region", "city", "center_latitude", "center_longitude", "radius_km",
     "is_active", "is_default", "rider_base_pay", "rider_per_km", "rider_min_pay",
-    "busy_bonus", "busy_active",
+    "busy_bonus", "busy_active", *_ZONE_TRIP_FIELDS,
 )
-_ZONE_REQUIRED = frozenset(_ZONE_FIELDS) - {"region", "city"}
+_ZONE_REQUIRED = frozenset(_ZONE_FIELDS) - {"region", "city", "pause_reason"}
 
 
 def _zone_state(zone: DeliveryZone) -> dict:

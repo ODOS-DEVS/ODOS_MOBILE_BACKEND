@@ -87,7 +87,8 @@ def db(engine):
     """
     connection = engine.connect()
     outer = connection.begin()
-    session = Session(bind=connection, join_transaction_mode="create_savepoint")
+    # No autoflush, like SessionLocal: code that reads back what it never flushed must fail here too.
+    session = Session(bind=connection, join_transaction_mode="create_savepoint", autoflush=False)
     try:
         yield session
     finally:

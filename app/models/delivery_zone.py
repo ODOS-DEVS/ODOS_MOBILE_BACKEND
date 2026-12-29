@@ -21,6 +21,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     func,
@@ -65,6 +66,31 @@ class DeliveryZone(Base):
     busy_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    #: Added for every shop after the first on a trip that collects from several.
+    extra_shop_pay: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=False, default=3, server_default="3"
+    )
+    # --- My day: a rider's run in this zone --------------------------------
+    day_runs_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    day_start_pay: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=False, default=20, server_default="20"
+    )
+    day_per_order: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=False, default=5, server_default="5"
+    )
+    #: The least a run pays, however short it turns out.
+    day_min_pay: Mapped[float] = mapped_column(
+        Numeric(10, 2, asdecimal=False), nullable=False, default=70, server_default="70"
+    )
+    #: Fewer orders than this and no run opens: they go out one by one.
+    day_min_orders: Mapped[int] = mapped_column(Integer, nullable=False, default=4, server_default="4")
+    #: Heavy rain or trouble: no new fast deliveries are sold here.
+    fast_paused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    pause_reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

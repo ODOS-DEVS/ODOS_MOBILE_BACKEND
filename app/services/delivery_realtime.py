@@ -50,6 +50,12 @@ def _outbox(db: Session) -> list:
 # --------------------------------------------------------------------------
 
 
+def send_after_commit(db: Session, user_id, event_type: str, payload: dict) -> None:
+    """A phone that hears of a change asks for it at once, so it must not hear
+    before the change is saved. Dropped if the transaction is rolled back."""
+    db.info.setdefault(_READY, ([], []))[0].append(([str(user_id)], event_type, payload))
+
+
 def queue_status_changed(db: Session, delivery, previous: str | None, current: str) -> None:
     try:
         _outbox(db).append(("status_changed", delivery.id, previous, current))
@@ -293,6 +299,7 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
                                     "routeType": "courier_offer",
                                     "routeTargetId": str(offer.id),
                                 },
+                                "rings": True,
                             }
                         )
             elif kind == "offer_closed":
@@ -361,9 +368,14 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
 
 
 def _send_pushes(jobs: list[dict]) -> None:
-    from app.services.push_service import send_expo_push_notification
+    from app.services.push_service import (
+        RIDER_REQUEST_CHANNEL,
+        RIDER_REQUEST_SOUND,
+        send_expo_push_notification,
+    )
 
     for job in jobs:
+        ring = {"channel_id": RIDER_REQUEST_CHANNEL, "sound": RIDER_REQUEST_SOUND} if job.get("rings") else {}
         try:
             send_expo_push_notification(
                 user=SimpleNamespace(
@@ -372,6 +384,7 @@ def _send_pushes(jobs: list[dict]) -> None:
                 title=job["title"],
                 body=job["body"],
                 data=job["data"],
+                **ring,
             )
         except Exception:
             logger.exception("Delivery push failed for user %s", job.get("user_id"))

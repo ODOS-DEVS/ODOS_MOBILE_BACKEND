@@ -23,6 +23,7 @@ from app.services.discovery_rotation_service import (
     rotation_bucket,
     rotation_seed,
 )
+from app.services.distance_pricing import distance_terms
 from app.services.finance_math import round_money
 from app.services.inventory_service import (
     PLATFORM_STORE_SLUG,
@@ -342,7 +343,7 @@ def list_stores(
     stores = list(db.scalars(statement).all())
     # "Free delivery" is the strongest badge a shop can wear on a card, so it
     # has to reach the browse list, not only the store page.
-    annotate_store_delivery(stores, get_delivery_config(db))
+    annotate_store_delivery(stores, get_delivery_config(db), distance_terms(db))
     annotate_store_verification(db, stores)
 
     if rotate:
@@ -469,7 +470,7 @@ def get_store(db: Session, store_id: str) -> Store | None:
             Store.status == "active",
         )
     )
-    annotate_store_delivery(store, get_delivery_config(db))
+    annotate_store_delivery(store, get_delivery_config(db), distance_terms(db))
     annotate_store_verification(db, store)
     return store
 

@@ -38,7 +38,13 @@ from app.models import (
     User,
 )
 from app.models.courier import COURIER_SUSPENDED
-from app.services.delivery_settlement_service import KIND_FAILED_TRIP, lock_courier_wallet
+from app.services.delivery_settlement_service import (
+    KIND_FAILED_TRIP,
+    KIND_TAKEN_OVER,
+    KIND_WAITING,
+    KIND_WASTED,
+    lock_courier_wallet,
+)
 from app.services.finance_math import round_money
 from app.services.money_text import cedis
 
@@ -83,6 +89,10 @@ def period_bounds(period: str, now: datetime | None = None) -> tuple[date, date]
     )
 
 
+#: Paid beside deliveries.
+EXTRA_PAY_KINDS = (KIND_FAILED_TRIP, KIND_WAITING, KIND_WASTED, KIND_TAKEN_OVER)
+
+
 def _bonus(delivery: Delivery) -> float:
     breakdown = delivery.rider_pay_breakdown or {}
     try:
@@ -108,18 +118,22 @@ def earnings_between(
     ).all()
     total = bonus = 0.0
     per_day: dict[date, tuple[float, int]] = {}
+    visits: set[tuple] = set()
     for delivery in rows:
         pay = float(delivery.rider_pay_amount or 0)
         total += pay
         bonus += _bonus(delivery) if delivery.rider_pay_amount is not None else 0.0
         day = delivery.delivered_at.astimezone(UTC).date()
         amount, count = per_day.get(day, (0.0, 0))
-        per_day[day] = (amount + pay, count + 1)
-    # Trips the customer's side ended pay too, but they aren't deliveries.
+        # Three packages at one door are one delivery.
+        first = (delivery.order_id, day) not in visits
+        visits.add((delivery.order_id, day))
+        per_day[day] = (amount + pay, count + first)
+    # Failed trips, waiting and handed-over runs pay too, but aren't deliveries.
     trips = db.scalars(
         select(CourierWalletTransaction).where(
             CourierWalletTransaction.courier_id == courier.id,
-            CourierWalletTransaction.kind == KIND_FAILED_TRIP,
+            CourierWalletTransaction.kind.in_(EXTRA_PAY_KINDS),
             CourierWalletTransaction.created_at >= start,
             CourierWalletTransaction.created_at < end,
         )
@@ -129,7 +143,7 @@ def earnings_between(
         day = trip.created_at.astimezone(UTC).date()
         amount, count = per_day.get(day, (0.0, 0))
         per_day[day] = (amount + float(trip.amount), count)
-    return round_money(total), round_money(bonus), len(rows), per_day
+    return round_money(total), round_money(bonus), len(visits), per_day
 
 
 def wallet_summary(db: Session, courier: Courier) -> dict:
@@ -290,6 +304,46 @@ def _alert_payout_admins(db: Session, rider: User, request: CourierWithdrawalReq
             )
         except Exception:
             logger.exception("Could not alert admin %s about a rider payout", admin.id)
+
+
+#: When the day's earnings go out to riders who asked for that.
+CASH_OUT_HOUR = 20
+
+
+def cash_out_for_the_day(db: Session, now: datetime | None = None) -> int:
+    """The same request a rider would make by hand, to the number they last used.
+    Once a day: a rider with one waiting isn't given a second."""
+    now = now or datetime.now(UTC)
+    if now.hour < CASH_OUT_HOUR:
+        return 0
+    from app.schemas.courier import CourierWithdrawalCreate
+
+    asked_today = select(CourierWithdrawalRequest.courier_id).where(
+        (CourierWithdrawalRequest.created_at >= _day_start(now.date())) | (CourierWithdrawalRequest.status == "pending")
+    )
+    sent = 0
+    for courier, wallet, user in db.execute(
+        select(Courier, CourierWallet, User)
+        .join(CourierWallet, CourierWallet.courier_id == Courier.id).join(User, User.id == Courier.user_id)
+        .where(
+            Courier.auto_cashout.is_(True), Courier.vendor_id.is_(None), Courier.status != COURIER_SUSPENDED,
+            CourierWallet.available_balance >= settings.courier_withdrawal_minimum,
+            CourierWallet.payout_account_number.is_not(None), Courier.id.not_in(asked_today),
+        )
+    ).all():
+        try:
+            create_withdrawal(
+                db, user, courier,
+                CourierWithdrawalCreate(
+                    amount=round_money(wallet.available_balance), momo_number=wallet.payout_account_number,
+                    network=wallet.payout_provider_code,
+                ),
+            )
+            sent += 1
+        except Exception:
+            db.rollback()
+            logger.exception("Could not cash out rider %s", courier.id)
+    return sent
 
 
 def create_withdrawal(db: Session, user: User, courier: Courier, payload):

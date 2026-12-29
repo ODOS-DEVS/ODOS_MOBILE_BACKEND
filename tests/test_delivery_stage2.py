@@ -237,7 +237,9 @@ def test_rider_sees_customer_only_after_pickup(db, run):
     assert before["code_attempts_left"] == {"pickup": 5, "dropoff": None}
     assert "verify_pickup" in before["allowed_intents"]
     assert "verify_dropoff" not in before["allowed_intents"]
-    assert before["package"] == {"item_count": 2, "size_hint": "small"}
+    assert before["package"] == {
+        "item_count": 2, "size_hint": "small", "items": [{"title": "Thing", "quantity": 2, "detail": None}]
+    }
 
     _verify_pickup(db, r)
     after = fetch_active_delivery(db, r.rider_user).model_dump()

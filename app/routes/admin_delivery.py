@@ -25,6 +25,7 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.controllers import admin_delivery_controller as desk
+from app.controllers import admin_trip_controller as trip_desk
 from app.core.admin_permissions import require_admin_feature, require_permission
 from app.core.database import get_db
 from app.models import User
@@ -44,11 +45,14 @@ from app.schemas.admin_delivery import (
     QuoteRequest,
     ReasonRequest,
     ReportLostRequest,
+    RescueRequest,
     ResetCodeRequest,
+    RiderAlertItem,
     RiderCandidates,
     RiderDetail,
     RiderListItem,
     RiderPayoutItem,
+    TripBoard,
     TripPayDecision,
     VendorFleetItem,
     VendorFleetUpdate,
@@ -375,3 +379,27 @@ def post_mark_rider_payout_paid(
     from app.services.courier_wallet_service import admin_mark_paid
 
     return admin_mark_paid(db, admin, request_id, payload.reference)
+
+
+# --- Trips, riders' days and riders in trouble --------------------------------
+
+
+@router.get("/trips", response_model=TripBoard)
+def get_trips(_: CanView, db: DB):
+    return trip_desk.trip_board(db)
+
+
+@router.get("/alerts", response_model=list[RiderAlertItem])
+def get_rider_alerts(_: CanView, db: DB):
+    return trip_desk.rider_alerts(db)
+
+
+@router.post("/alerts/{alert_id}/rescue", response_model=RiderAlertItem)
+def post_rescue(alert_id: uuid.UUID, payload: RescueRequest, admin: CanAssign, db: DB):
+    """Send another rider to take over from one who broke down."""
+    return trip_desk.rescue(db, admin, alert_id, payload.courier_id)
+
+
+@router.post("/alerts/{alert_id}/close", response_model=RiderAlertItem)
+def post_close_alert(alert_id: uuid.UUID, admin: CanAssign, db: DB):
+    return trip_desk.close(db, admin, alert_id)

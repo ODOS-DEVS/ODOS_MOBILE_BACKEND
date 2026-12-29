@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.ghana_regions import canonical_region, normalise_place
 from app.models.delivery_settings import DELIVERY_SETTINGS_ID, DeliverySettings
 
-DeliveryMethodId = Literal["economy", "express", "same_day"]
+DeliveryMethodId = Literal["economy", "express", "same_day", "collect"]
 ACCRA_TZ = ZoneInfo("Africa/Accra")
 
 DEFAULT_SAME_DAY_REGIONS = (
@@ -421,8 +421,14 @@ def validate_delivery_checkout(
     return expected_method, expected_amount
 
 
-def delivery_method_label(method: str | None, config: DeliveryConfig = DEFAULT_DELIVERY_CONFIG) -> str:
+def delivery_method_label(
+    method: str | None, config: DeliveryConfig = DEFAULT_DELIVERY_CONFIG, deliver_on: date | None = None
+) -> str:
     normalized = (method or "economy").strip().lower()
+    if normalized == "collect":
+        return "Collect from the shop"
+    if deliver_on is not None:
+        return "Fast delivery" if normalized == "same_day" else "Day delivery"
     if normalized == "express":
         return config.express_title
     if normalized == "same_day":
@@ -433,8 +439,16 @@ def delivery_method_label(method: str | None, config: DeliveryConfig = DEFAULT_D
 def tracking_eta_after_payment(
     method: str | None,
     config: DeliveryConfig = DEFAULT_DELIVERY_CONFIG,
+    deliver_on: date | None = None,
 ) -> str:
     normalized = (method or "economy").strip().lower()
+    if normalized == "collect":
+        return "We'll tell you when it's ready to collect"
+    if deliver_on is not None:
+        return (
+            "Fast delivery, as soon as it's packed" if normalized == "same_day"
+            else f"Day delivery, {deliver_on:%A} {deliver_on.day} {deliver_on:%b}"
+        )
     if normalized == "same_day":
         return f"{config.same_day_title} · arriving today"
     if normalized == "express":
@@ -453,12 +467,12 @@ def tracking_eta_for_vendor_status(
         "pending": "Awaiting vendor confirmation",
         "confirmed": "Confirmed by vendor",
         "processing": "Being prepared for dispatch",
-        "ready": "Ready for delivery handoff",
+        "ready": "Packed and ready to go",
     }
     base = eta_map.get(vendor_status)
     if not base:
         return None
     method = (delivery_method or "economy").strip().lower()
-    if method == "same_day" and vendor_status == "ready":
-        return "Ready for same-day drop-off"
+    if method == "collect" and vendor_status == "ready":
+        return "Ready to collect"
     return base

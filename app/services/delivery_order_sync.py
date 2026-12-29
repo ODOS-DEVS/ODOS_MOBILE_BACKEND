@@ -143,7 +143,13 @@ def call_off_package(session: Session, order, package) -> None:
         ).all():
             offer.status, offer.closed_reason = "closed", "order_closed"
             offer.closed_at = datetime.now(UTC)
+        from app.services import trip_service
+
+        trip_id = delivery.trip_id
+        trip_service.leave_trip(session, delivery)
         _call_off(session, delivery, order, "cancelled")
+        session.flush()
+        trip_service.reoffer_rest(session, trip_id)
 
 
 def _before_flush(session: Session, _flush_context, _instances) -> None:

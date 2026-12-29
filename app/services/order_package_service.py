@@ -189,6 +189,7 @@ def build_packages_for_order(
     *,
     quotes: list[PackageQuote],
     discount_shares: dict[uuid.UUID, float] | None = None,
+    trip_groups: list[int | None] | None = None,
 ) -> list[OrderPackage]:
     """Attach one package per priced group to a freshly built order.
 
@@ -214,6 +215,7 @@ def build_packages_for_order(
             delivery_fee_waived=quote.fee_waived,
             shop_delivery_share=quote.shop_delivery_share if quote.vendor_user_id else 0.0,
             settlement_status="not_eligible",
+            trip_group=trip_groups[index - 1] if trip_groups else None,
         )
         order.packages.append(package)
         packages.append(package)

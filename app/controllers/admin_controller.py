@@ -382,6 +382,7 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
     recent_notifications = list(
         db.scalars(
             select(NotificationEvent)
+            .options(selectinload(NotificationEvent.user))
             .where(NotificationEvent.kind.notin_(PRIVATE_KINDS))
             .order_by(NotificationEvent.created_at.desc())
             .limit(5)

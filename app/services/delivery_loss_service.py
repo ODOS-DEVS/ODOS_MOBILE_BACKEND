@@ -13,6 +13,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.models import Courier, Delivery, User
+from app.services import trip_service
 from app.services.delivery_notifications import notify_user
 from app.services.delivery_settlement_service import (
     FLEET_ODOS,
@@ -96,6 +97,9 @@ def report_lost(
             accent="warning", action_label="View order", route_type="vendor_order",
             route_target_id=str(order.id),
         )
+
+    if (trip := trip_service.trip_of(db, delivery)) is not None:
+        trip_service.close_if_over(db, trip)
 
     courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
     if suspend and courier is not None:

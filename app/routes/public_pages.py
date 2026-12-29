@@ -94,8 +94,8 @@ def support_page() -> HTMLResponse:
 <h2>Where is my order?</h2>
 <p>Open the app, go to your profile and choose Orders. Each order shows its own
 progress. If your order contains items from more than one shop, each shop
-delivers its own part, so those parts can arrive separately and each shows its
-own status.</p>
+packs its own part. An ODOS rider can bring them together in one visit, or they
+can arrive separately. Each part shows its own status.</p>
 
 <h2>My order hasn't arrived</h2>
 <p>You confirm delivery yourself — a seller cannot mark your order as delivered

@@ -104,10 +104,19 @@ def dropoff_failures(db: Session, delivery: Delivery) -> int:
     return int(
         db.scalar(
             select(func.coalesce(func.sum(DeliveryAttempt.code_failed_attempts), 0)).where(
-                DeliveryAttempt.delivery_id == delivery.id
+                DeliveryAttempt.delivery_id.in_(_same_code(delivery))
             )
         )
         or 0
+    )
+
+
+def _same_code(delivery: Delivery):
+    """Packages handed over together share one code, so also its five tries."""
+    if delivery.trip_id is None:
+        return select(Delivery.id).where(Delivery.id == delivery.id)
+    return select(Delivery.id).where(
+        Delivery.trip_id == delivery.trip_id, Delivery.order_id == delivery.order_id
     )
 
 
@@ -120,9 +129,10 @@ def attempts_left(failed: int | None) -> int:
 # --------------------------------------------------------------------------
 
 
-def issue_pickup_code(delivery: Delivery) -> None:
-    """A fresh code each time a rider takes the delivery (claim or assign)."""
-    delivery.pickup_code_cipher = seal(new_code())
+def issue_pickup_code(delivery: Delivery, code: str | None = None) -> None:
+    """A fresh code each time a rider takes the delivery (claim or assign).
+    A shop with several packages on one run is given the same `code` for all."""
+    delivery.pickup_code_cipher = seal(code or new_code())
     delivery.pickup_code_failed_attempts = 0
     delivery.pickup_code_locked_at = None
 
@@ -147,9 +157,21 @@ def current_attempt(db: Session, delivery: Delivery) -> DeliveryAttempt | None:
     )
 
 
-def start_dropoff_attempt(db: Session, delivery: Delivery) -> tuple[DeliveryAttempt, str]:
+def door_code(db: Session, deliveries: list[Delivery]) -> str | None:
+    """The code this shopper already holds for another package on the trip."""
+    for delivery in deliveries:
+        attempt = current_attempt(db, delivery)
+        if attempt is not None and (code := unseal(attempt.dropoff_code_cipher)):
+            return code
+    return None
+
+
+def start_dropoff_attempt(
+    db: Session, delivery: Delivery, code: str | None = None
+) -> tuple[DeliveryAttempt, str]:
     """Open the next attempt with its own code. Any attempt still open is
-    closed as failed first, so an old code can never complete a new attempt."""
+    closed as failed first, so an old code can never complete a new attempt.
+    `code` is the one the same visit already uses for another package."""
     now = datetime.now(UTC)
     open_attempt = current_attempt(db, delivery)
     if open_attempt is not None:
@@ -163,7 +185,7 @@ def start_dropoff_attempt(db: Session, delivery: Delivery) -> tuple[DeliveryAtte
         .order_by(DeliveryAttempt.attempt_number.desc())
         .limit(1)
     )
-    code = new_code()
+    code = code or new_code()
     attempt = DeliveryAttempt(
         delivery_id=delivery.id,
         attempt_number=int(last or 0) + 1,
@@ -202,16 +224,22 @@ def dropoff_code_for_holder(db: Session, delivery: Delivery) -> str | None:
 def reset_dropoff_code(db: Session, delivery: Delivery) -> tuple[DeliveryAttempt, str] | None:
     db.execute(
         update(DeliveryAttempt)
-        .where(DeliveryAttempt.delivery_id == delivery.id)
+        .where(DeliveryAttempt.delivery_id.in_(_same_code(delivery)))
         .values(code_failed_attempts=0, code_locked_at=None)
+        .execution_options(synchronize_session="fetch")
     )
     attempt = current_attempt(db, delivery)
     if attempt is None:
         return None
     code = new_code()
-    attempt.dropoff_code_cipher = seal(code)
-    attempt.code_failed_attempts = 0
-    attempt.code_locked_at = None
+    for each in db.scalars(
+        select(DeliveryAttempt).where(
+            DeliveryAttempt.delivery_id.in_(_same_code(delivery)), DeliveryAttempt.outcome == "in_progress"
+        )
+    ):
+        each.dropoff_code_cipher = seal(code)
+        each.code_failed_attempts = 0
+        each.code_locked_at = None
     return attempt, code
 
 

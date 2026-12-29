@@ -53,6 +53,7 @@ from app.models.delivery import (
     DeliveryStatus,
 )
 from app.models.delivery_settings import DeliverySettings
+from app.models.delivery_trip import DayBooking, DeliveryTrip, RiderAlert
 from app.models.delivery_zone import DeliveryZone, VendorRiderInvite
 from app.models.guide import GuideVideo
 from app.models.homepage import (
@@ -211,6 +212,9 @@ __all__ = [
     "CustomerWalletTopUp",
     "CustomerWalletTransaction",
     "DeliverySettings",
+    "DayBooking",
+    "DeliveryTrip",
+    "RiderAlert",
     "DeliveryZone",
     "VendorRiderInvite",
     "InventoryMovement",

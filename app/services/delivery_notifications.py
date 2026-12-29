@@ -122,8 +122,9 @@ def _tell_vendor(db: Session, delivery, *, title: str, body: str, accent: str) -
     )
 
 
-def tell_rider_found(db: Session, delivery) -> None:
-    """A rider took it, by claiming or by ODOS assigning them."""
+def tell_rider_found(db: Session, delivery, *, shopper: bool = True) -> None:
+    """A rider took it, by claiming or by ODOS assigning them. On a trip the shops
+    each hear it and the shopper once."""
     order = _order(db, delivery)
     if order is None:
         return
@@ -135,6 +136,8 @@ def tell_rider_found(db: Session, delivery) -> None:
             "code and give it to the rider when you hand over the package."
         ),
     )
+    if not shopper:
+        return
     _tell_shopper(
         db, delivery, kind="delivery_rider_assigned", title="You have a rider",
         body=(

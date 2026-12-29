@@ -17,6 +17,7 @@ from app.services.push_service import (
     send_vendor_order_push,
     vendor_wants_order_notify,
 )
+from app.services.trip_service import UNCLAIMED
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +29,14 @@ _SHOP_HAS_WORK = frozenset({"pending", "confirmed", "processing", "ready"})
 
 
 def _waits_on_the_shop(vendor_order) -> bool:
-    """Not once it has left, nor packed with a rider coming, nor while the shopper wants to cancel."""
+    """Not once it has left, nor packed with a rider coming or ODOS looking for one, nor while the shopper wants to cancel."""
     if vendor_order.status not in _SHOP_HAS_WORK or vendor_order.cancellation_status == "requested":
         return False
     delivery = vendor_order.delivery
-    return not (vendor_order.status == "ready" and delivery is not None and delivery.status in ACTIVE_STATUSES)
+    if vendor_order.status != "ready" or delivery is None:
+        return True
+    looking = delivery.fleet == "odos" and delivery.status in UNCLAIMED
+    return not (looking or delivery.status in ACTIVE_STATUSES)
 
 
 def _reminder_kind(minutes: int) -> str:

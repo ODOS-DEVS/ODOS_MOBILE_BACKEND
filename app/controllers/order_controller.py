@@ -47,6 +47,7 @@ from app.services.delivery_service import (
     resolve_delivery_amount,
     tracking_eta_after_payment,
 )
+from app.services.distance_pricing import DistanceTerms, distance_terms, plan_trips, quote_by_distance
 from app.services.email_service import (
     send_admin_delivery_problem_email,
     send_admin_return_request_email,
@@ -458,6 +459,16 @@ def _applied_vouchers(db: Session, promo_result) -> list[tuple[object, object]]:
     return found
 
 
+def plan_for_flat_order(db: Session, groups, payload: OrderCreate) -> list[int | None]:
+    """An app with flat fees still gets its shops collected in one trip."""
+    if payload.address_latitude is None or payload.address_longitude is None:
+        return [None] * len(groups)
+    return plan_trips(
+        db, [group.store for group in groups], (payload.address_latitude, payload.address_longitude),
+        (distance_terms(db) or DistanceTerms()).reach_km,
+    )
+
+
 def prepare_order_for_checkout(
     db: Session,
     user: User,
@@ -495,12 +506,31 @@ def prepare_order_for_checkout(
     # number. It now gets the server's own, derived from the cart's packages.
     delivery_config = get_delivery_config(db)
     package_groups = group_checkout_items(db, payload.items, product_snapshot_map)
-    delivery_options = build_package_delivery_options(
-        groups=package_groups,
-        region=payload.address_region,
-        city=payload.address_city,
-        config=delivery_config,
-    )
+    distance = None
+    terms = distance_terms(db) if payload.delivery_pricing == "distance" else None
+    if terms is not None:
+        pin = (
+            None
+            if payload.address_latitude is None or payload.address_longitude is None
+            else (payload.address_latitude, payload.address_longitude)
+        )
+        distance = quote_by_distance(
+            db, package_groups, method=payload.delivery_method, pin=pin,
+            product_ids=[item.product_id for item in payload.items], terms=terms, config=delivery_config,
+        )
+        if distance.needs_pin and payload.delivery_method != "collect":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mark your place on the map first. The delivery price depends on the distance.",
+            )
+        delivery_options = distance.options
+    else:
+        delivery_options = build_package_delivery_options(
+            groups=package_groups,
+            region=payload.address_region,
+            city=payload.address_city,
+            config=delivery_config,
+        )
     requested_option = next(
         (option for option in delivery_options if option.id == payload.delivery_method), None
     )
@@ -518,7 +548,15 @@ def prepare_order_for_checkout(
         delivery_options, payload.delivery_method or "economy"
     )
     validated_shipping = resolve_delivery_amount(delivery_options, delivery_method)
-    package_quotes = quote_packages(package_groups, delivery_method, delivery_config)
+    package_quotes = (
+        distance.packages if distance else quote_packages(package_groups, delivery_method, delivery_config)
+    )
+    if delivery_method == "collect":
+        trip_groups = None
+    elif distance:
+        trip_groups = distance.trip_groups
+    else:
+        trip_groups = plan_for_flat_order(db, package_groups, payload)
 
     # Belt and braces: the options total and the per-package sum are computed
     # from the same quotes, so a divergence means a bug in one of them rather
@@ -587,6 +625,7 @@ def prepare_order_for_checkout(
         address_latitude=payload.address_latitude,
         address_longitude=payload.address_longitude,
         delivery_instructions=payload.delivery_instructions,
+        deliver_on=distance.deliver_on if distance else None,
         payment_type=payload.payment_type,
         payment_label=payload.payment_label,
         payment_status="pending",
@@ -700,6 +739,7 @@ def prepare_order_for_checkout(
             vendor_user_id: allocation["discount_share"]
             for vendor_user_id, allocation in allocations.items()
         },
+        trip_groups=trip_groups,
     )
     db.flush()
 
@@ -882,6 +922,8 @@ def _redeem_order_vouchers(db: Session, user: User, order: Order) -> None:
                 discount_amount=amount,
             )
         )
+        # The next look for an existing redemption has to find this one.
+        db.flush()
 
 
 def activate_order_after_payment(
@@ -896,6 +938,7 @@ def activate_order_after_payment(
     order.tracking_eta = tracking_eta_after_payment(
         order.delivery_method,
         get_delivery_config(db),
+        order.deliver_on,
     )
     order.payment_status = "paid"
     order.paid_at = datetime.now(UTC)

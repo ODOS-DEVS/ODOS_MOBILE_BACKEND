@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 from app.models import NotificationEvent, NotificationRead, Order, User
 from app.models.vendor import VendorStatus
 from app.schemas.notification import NotificationEventRead, NotificationPageRead
+from app.services.delivery_realtime import send_after_commit
 from app.services.notification_audience import VENDOR_KINDS
-from app.services.realtime_service import realtime_manager
 
 DEFAULT_NOTIFICATION_PAGE_SIZE = 25
 MAX_NOTIFICATION_PAGE_SIZE = 50
@@ -61,10 +61,8 @@ def create_notification_event(
     )
     db.add(event)
     db.flush()
-    realtime_manager.publish_user_event_sync(
-        str(user.id),
-        "notification.created",
-        NotificationEventRead.model_validate(event).model_dump(mode="json"),
+    send_after_commit(
+        db, user.id, "notification.created", NotificationEventRead.model_validate(event).model_dump(mode="json")
     )
     return event
 

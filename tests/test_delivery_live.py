@@ -758,6 +758,7 @@ def _wallet(db, courier):
 
 def test_a_trip_the_customer_missed_pays_half_once_it_is_back(db, live, client_as):
     live.delivery.rider_pay_amount = 15
+    db.flush()
     body = _missed(db, live, client_as, back=False)
     assert float(body["failed_trip_pay"]) == 7.5
     assert _wallet(db, live.courier) == 0  # not before the shop has it
@@ -775,6 +776,7 @@ def test_no_pay_for_a_trip_that_failed_otherwise(db, live, client_as, why):
     live.delivery.rider_pay_amount = 15
     if why == "shop_rider":
         live.delivery.fleet = "vendor"
+    db.flush()
     if why == "never_arrived":
         _verify_pickup(db, live)
         body = _go(client_as(live.rider_user), live, "fail-delivery", reason="customer_unavailable")
@@ -1031,10 +1033,11 @@ def test_the_shop_is_only_reminded_while_it_is_holding_the_order_up():
 
     from app.services.vendor_order_reminder_service import _waits_on_the_shop
 
-    waits = lambda status, delivery=None: _waits_on_the_shop(  # noqa: E731
-        N(status=status, cancellation_status="none", delivery=N(status=delivery) if delivery else None)
+    waits = lambda status, delivery=None, fleet="odos": _waits_on_the_shop(  # noqa: E731
+        N(status=status, cancellation_status="none", delivery=N(status=delivery, fleet=fleet) if delivery else None)
     )
-    assert waits("pending") and waits("ready") and waits("ready", "offered") and waits("ready", "cancelled")
+    assert waits("pending") and waits("ready") and waits("ready", "offered", "vendor") and waits("ready", "cancelled")
+    assert not waits("ready", "offered"), "ODOS is the one finding a rider"
     assert not waits("ready", "accepted") and not waits("ready", "arrived_at_pickup")
     assert not waits("out_for_delivery", "en_route_to_customer") and not waits("delivered")
 
@@ -1117,3 +1120,15 @@ def test_pushes_wait_for_the_commit(db, live, monkeypatch):
     notify_user(db, live.rider_user, kind="courier_test", title="Hello", body="There")
     _, pushes = resolve(db, db.info.pop(_OUTBOX))
     assert [p["title"] for p in pushes] == ["Hello"]
+
+
+def test_only_a_request_rings(monkeypatch):
+    from app.services import push_service
+    from app.services.delivery_realtime import _send_pushes
+
+    sent = []
+    monkeypatch.setattr(push_service, "send_expo_push_notification", lambda **job: sent.append(job))
+    job = {"user_id": "u", "token": "ExponentPushToken[test]", "title": "New", "body": "Osu", "data": {}}
+    _send_pushes([{**job, "rings": True}, job])
+    assert (sent[0]["channel_id"], sent[0]["sound"]) == ("requests", "request.wav")
+    assert "sound" not in sent[1]

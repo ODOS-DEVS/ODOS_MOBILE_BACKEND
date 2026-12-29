@@ -82,8 +82,13 @@ def attach_shopper_deliveries(db: Session, order: Order, viewer: User) -> None:
     """Set `package.delivery` (ShopperPackageDeliveryRead) on each package of
     the viewer's own order. The code is only ever attached for the owner."""
     from app.schemas.order import ShopperPackageDeliveryRead
+    from app.services.package_handover_service import code_for_shopper, is_waiting
 
     is_owner = order.user_id == viewer.id
+    for package in order.packages:
+        if is_owner and is_waiting(order, package):
+            package.handover_code = code_for_shopper(order, package)
+            package.handover_code_locked = package.handover_code is None
     for package, delivery in deliveries_by_package(db, order):
         courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
         rider = db.get(User, courier.user_id) if courier else None

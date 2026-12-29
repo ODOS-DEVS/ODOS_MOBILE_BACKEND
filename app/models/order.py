@@ -1,8 +1,8 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -93,6 +93,10 @@ class Order(Base):
         String(24), nullable=False, default="not_applicable", server_default="not_applicable"
     )
 
+    #: The day promised at checkout, when delivery was priced by distance.
+    deliver_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: Someone else who may take it at the door: "my sister Efua".
+    receiver_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     delivery_instructions: Mapped[str | None] = mapped_column(String(280), nullable=True)
     delivery_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delivery_rated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -750,6 +754,21 @@ class OrderPackage(Base):
         DateTime(timezone=True), nullable=True
     )
     tracking_eta: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+    # --- How this package travels -----------------------------------------
+    #: Packages with the same number are collected by one ODOS rider in one
+    #: trip. Null: the shop looks after its own (or hands it to ODOS).
+    trip_group: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: When the shop said it will be packed, and when it really was.
+    ready_by: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    late_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The shopper's code when no rider on the app is involved: given at the
+    #: counter when they collect, or at the door to the shop's own person.
+    handover_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    handover_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

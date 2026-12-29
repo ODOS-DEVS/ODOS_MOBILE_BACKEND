@@ -16,7 +16,7 @@ from app.models import Store
 def db():
     connection = engine.connect()
     outer = connection.begin()
-    session = Session(bind=connection, join_transaction_mode="create_savepoint")
+    session = Session(bind=connection, join_transaction_mode="create_savepoint", autoflush=False)
     try:
         yield session
     finally:

@@ -60,10 +60,16 @@ from app.schemas.courier import (
     DeliveryOfferRead,
     DeliveryRead,
     DeliveryTimelineRead,
+    OfferStopRead,
+    TripPartRead,
+    TripRead,
+    TripStopRead,
 )
+from app.services import trip_service as trips
 from app.services.delivery_state_machine import (
     COURIER_INTENTS,
     apply_transition,
+    can_apply,
 )
 
 logger = logging.getLogger(__name__)
@@ -120,15 +126,12 @@ def _require_working_courier(db: Session, user: User) -> Courier:
     return courier
 
 
-def _item_count(db: Session, order_id: uuid.UUID) -> int:
-    return int(
-        db.scalar(
-            select(func.coalesce(func.sum(OrderItem.quantity), 0)).where(
-                OrderItem.order_id == order_id
-            )
-        )
-        or 0
-    )
+def _item_count(db: Session, order_id: uuid.UUID, store_id: str | None = None) -> int:
+    query = select(func.coalesce(func.sum(OrderItem.quantity), 0)).where(OrderItem.order_id == order_id)
+    if store_id is not None:
+        # An item whose shop was never recorded still counts.
+        query = query.where(or_(OrderItem.store_id == store_id, OrderItem.store_id.is_(None)))
+    return int(db.scalar(query) or 0)
 
 
 # --------------------------------------------------------------------------
@@ -177,6 +180,7 @@ def update_courier_status(
         _require_working_courier(db, user) if payload.is_online else _require_courier(db, user)
     )
     courier.is_online = payload.is_online
+    courier.missed_offers = 0
     if not payload.is_online and not _holds_delivery(db, courier):
         # Off duty: where they are is nobody's business.
         forget_position(courier)
@@ -252,6 +256,8 @@ def _serialize_offer(db: Session, offer: DeliveryOffer) -> DeliveryOfferRead:
     delivery = db.get(Delivery, offer.delivery_id) if offer.delivery_id else None
     order = offer.order
 
+    job = trips.job_of(db, delivery) if delivery else []
+    trip = trips.trip_of(db, delivery) if delivery else None
     pickup_area = None
     if delivery and delivery.vendor_id:
         store = db.get(Store, delivery.vendor_id)
@@ -277,9 +283,15 @@ def _serialize_offer(db: Session, offer: DeliveryOffer) -> DeliveryOfferRead:
             )
             or None
         ),
-        item_count=_item_count(db, order.id),
-        rider_pay_amount=delivery.rider_pay_amount if delivery else None,
-        distance_km=delivery.distance_km if delivery else None,
+        item_count=(
+            sum(_item_count(db, d.order_id, d.vendor_id) for d in job) if delivery else _item_count(db, order.id)
+        ),
+        rider_pay_amount=(trip or delivery).rider_pay_amount if delivery else None,
+        distance_km=(trip or delivery).distance_km if delivery else None,
+        stops=[
+            OfferStopRead(name=d.pickup_name, item_count=_item_count(db, d.order_id, d.vendor_id)) for d in job
+        ],
+        needs_car=any(trips.has_large_item(db, d) for d in job),
         paid_km=(
             settings.rider_pay_max_km
             if delivery and (delivery.rider_pay_breakdown or {}).get("distance_capped")
@@ -334,6 +346,9 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
     offers = db.scalars(query).all()
     if not courier.vendor_id:
         offers = [o for o in offers if not _has_own_interest(db, user, o.delivery_id)]
+        # One question at a time. The next is asked once this one is answered.
+        offers.sort(key=lambda o: (o.requested_by != "shop", o.created_at, str(o.id)))
+        offers = offers[:1]
     return [_serialize_offer(db, offer) for offer in offers]
 
 
@@ -341,7 +356,7 @@ def _has_own_interest(db: Session, user: User, delivery_id) -> bool:
     from app.services.rider_matching import own_interest
 
     delivery = db.get(Delivery, delivery_id) if delivery_id else None
-    return delivery is not None and user.id in own_interest(db, delivery)
+    return delivery is not None and any(user.id in own_interest(db, d) for d in trips.job_of(db, delivery))
 
 
 def _declined_by(user: User):
@@ -379,22 +394,16 @@ def claim_delivery_offer(
 
     # The order before anything else, as cancelling, dispatching and assigning
     # do, so none of them can deadlock with a claim.
-    from app.services.delivery_lifecycle_service import _lock_order_by_id
-
-    order_id = db.scalar(select(DeliveryOffer.order_id).where(DeliveryOffer.id == offer_id))
-    if order_id is not None:
-        _lock_order_by_id(db, order_id)
+    offered_id = db.scalar(select(DeliveryOffer.delivery_id).where(DeliveryOffer.id == offer_id))
+    job = trips.lock_job(db, offered_id) if offered_id is not None else []
 
     # Then this courier's row, so two claims from the same rider
     # serialise. Counted without it, two parallel claims on two offers both saw
     # zero and the rider held two deliveries (BIZ-037, D16).
     db.execute(select(Courier.id).where(Courier.id == courier.id).with_for_update())
-    already_holding = db.scalar(
-        select(func.count(Delivery.id)).where(
-            Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES)
-        )
-    )
-    if already_holding and already_holding >= max(int(settings.courier_max_active_deliveries or 1), 1):
+    from app.services.rider_matching import may_take_another
+
+    if not may_take_another(db, courier):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Finish the delivery you're carrying before claiming another.",
@@ -446,7 +455,7 @@ def claim_delivery_offer(
             detail="This offer has expired.",
         )
 
-    delivery = db.get(Delivery, offer.delivery_id) if offer.delivery_id else None
+    delivery = job[0] if job else None
     if delivery is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -475,35 +484,43 @@ def claim_delivery_offer(
     offer.claimed_at = now
     offer.closed_at = now
 
-    delivery.courier_id = courier.id
-    delivery.fleet = "vendor" if courier.vendor_id else "odos"
-    apply_transition(
-        db,
-        delivery,
-        "claim",
-        actor_type="courier",
-        actor_user_id=user.id,
-        context={"offer_id": str(offer.id)},
-    )
-
-    # Denormalized read path the vendor and admin views already query.
-    order = delivery.order
-    order.courier_id = courier.id
-    order.courier_assigned_at = now
-
-    # The shop's code for this rider's pickup; the rider never sees it.
-    from app.services.delivery_codes import issue_pickup_code
+    from app.services.delivery_dispatch_service import give_rider_time_for_the_next
     from app.services.delivery_realtime import queue_assigned
 
-    issue_pickup_code(delivery)
+    for index, each in enumerate(job):
+        hand_to_rider(
+            db, each, courier, "claim", actor_type="courier", actor_user_id=user.id,
+            context={"offer_id": str(offer.id)}, tell_shopper=index == 0,
+        )
+    trips.taken(db, delivery, courier)
+    courier.missed_offers = 0
     queue_assigned(db, delivery, by="claim")
-    from app.services.delivery_notifications import tell_rider_found
-
-    tell_rider_found(db, delivery)
+    give_rider_time_for_the_next(db, courier)
 
     db.commit()
     db.refresh(delivery)
     return _serialize_delivery(db, delivery)
+
+
+def hand_to_rider(
+    db: Session, delivery: Delivery, courier: Courier, intent: str, *, actor_type: str, actor_user_id=None,
+    context: dict | None = None, tell_shopper: bool = True, pickup_code: str | None = None,
+) -> None:
+    """One package becomes this rider's, however they came by it."""
+    from app.services.delivery_codes import issue_pickup_code
+    from app.services.delivery_notifications import tell_rider_found
+
+    delivery.courier_id = courier.id
+    delivery.fleet = "vendor" if courier.vendor_id else "odos"
+    apply_transition(db, delivery, intent, actor_type=actor_type, actor_user_id=actor_user_id, context=context)
+    # Denormalized read path the vendor and admin views already query.
+    order = delivery.order
+    order.courier_id = courier.id
+    order.courier_assigned_at = datetime.now(UTC)
+    # The shop's code for this rider's pickup; the rider never sees it.
+    issue_pickup_code(delivery, pickup_code)
+    db.flush()
+    tell_rider_found(db, delivery, shopper=tell_shopper)
 
 
 # --------------------------------------------------------------------------
@@ -537,9 +554,15 @@ def allowed_rider_intents(db: Session, delivery: Delivery) -> list[str]:
     that are legal from here, plus the two code checks and the photo
     fallback. Computed from the same rules the endpoints enforce."""
     from app.services import delivery_codes as codes
-    from app.services.delivery_state_machine import can_apply
 
     intents = [i for i in _INTENT_ORDER if can_apply(i, delivery.status)]
+    if delivery.trip_id is not None:
+        # Everything is collected before the first door, and a trip that has
+        # begun collecting can't be handed back whole.
+        if trips.uncollected(db, delivery):
+            intents = [i for i in intents if i not in ("start_dropoff", "arrive_at_customer")]
+        if any(d.picked_up_at for d in trips.job_of(db, delivery)):
+            intents = [i for i in intents if i != "release"]
     if delivery.status in codes.PICKUP_VERIFIABLE and delivery.pickup_code_locked_at is None:
         intents.append("verify_pickup")
     if delivery.status in codes.DROPOFF_VERIFIABLE:
@@ -603,6 +626,192 @@ def _finished_at(delivery: Delivery) -> datetime | None:
     return delivery.delivered_at or delivery.returned_at or delivery.cancelled_at or delivery.updated_at
 
 
+def _items_to_check(db: Session, delivery: Delivery) -> list[dict]:
+    """What the rider counts at the shop before taking it. No prices."""
+    if delivery.status in TERMINAL_STATUSES:
+        return []
+    rows = db.scalars(
+        select(OrderItem).where(
+            OrderItem.order_id == delivery.order_id,
+            or_(OrderItem.store_id == delivery.vendor_id, OrderItem.store_id.is_(None)),
+        )
+    )
+    return [
+        {
+            "title": row.title, "quantity": row.quantity,
+            "detail": ", ".join(part for part in (row.selected_color, row.selected_size) if part) or None,
+        }
+        for row in rows
+    ]
+
+
+def _note_from_last_time(db: Session, delivery: Delivery) -> str | None:
+    """What another rider wrote about finding this shopper's door."""
+    from app.services.delivery_zone_service import haversine_km
+
+    here = trips.door_pin(delivery)
+    if here is None or delivery.order.user_id is None:
+        return None
+    for earlier in db.scalars(
+        select(Delivery)
+        .join(Order, Order.id == Delivery.order_id)
+        .where(
+            Order.user_id == delivery.order.user_id, Delivery.place_note.is_not(None), Delivery.id != delivery.id
+        )
+        .order_by(Delivery.created_at.desc())
+        .limit(10)
+    ):
+        there = trips.door_pin(earlier)
+        if there is not None and haversine_km(*here, *there) <= 0.15:
+            return earlier.place_note
+    return None
+
+
+def can_leave_behind(db: Session, delivery: Delivery) -> bool:
+    """A shop on a longer trip that still isn't ready after the free wait."""
+    from app.services.delivery_settlement_service import WAIT_FREE
+
+    return (
+        delivery.trip_id is not None
+        and delivery.status in ("arrived_at_pickup", "pickup_verification")
+        and delivery.arrived_at_pickup_at is not None
+        and datetime.now(UTC) - delivery.arrived_at_pickup_at >= WAIT_FREE
+        and len({d.vendor_id for d in trips.job_of(db, delivery)}) > 1
+    )
+
+
+def leave_behind(db: Session, user: User, delivery_id: uuid.UUID) -> DeliveryRead | None:
+    """The shop isn't ready: ride on with the rest. Its packages get another
+    rider, which ODOS pays for, and the shopper pays nothing more."""
+    from app.services.delivery_dispatch_service import open_offer
+    from app.services.delivery_handover_service import _lock_held_delivery
+    from app.services.delivery_notifications import notify_user
+    from app.services.delivery_settlement_service import credit_waiting_time, package_for_delivery
+
+    courier = _require_courier(db, user)
+    _, delivery = _lock_held_delivery(db, courier, delivery_id)
+    if not can_leave_behind(db, delivery):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Give the shop ten minutes first. You're paid for waiting after that.",
+        )
+    credit_waiting_time(db, delivery)
+    for each in trips.same_shop(db, delivery):
+        trips.leave_trip(db, each)
+        package = package_for_delivery(db, each)
+        if package is not None:
+            trips.on_its_own(each.order, package)
+        apply_transition(
+            db, each, "release", actor_type="courier", actor_user_id=user.id, context={"reason": "shop_not_ready"}
+        )
+        each.courier_id = None
+        each.rider_pay_amount = each.rider_pay_breakdown = None
+        from app.services.delivery_zone_service import freeze_rider_pay
+
+        freeze_rider_pay(db, each)
+        offer = open_offer(db, each, actor_type="system", force_open_pool=True)
+        _record_decline(db, user, courier, offer, "handed_back")
+        _tell_vendor_rider_released(db, each, "shop_not_ready")
+        notify_user(
+            db, each.order.user, kind="order_status_update", title="Your order is coming in two parts",
+            body=(
+                f"{each.pickup_name or 'One shop'} needs more time, so its part of order "
+                f"#{each.order.order_number} follows with another rider. You don't pay anything extra."
+            ),
+            accent="neutral", action_label="Track order", route_type="order", route_target_id=str(each.order_id),
+        )
+    db.commit()
+    return fetch_active_delivery(db, user)
+
+
+def rate_shop(db: Session, user: User, delivery_id: uuid.UUID, rating: int, tags: list[str]) -> None:
+    delivery = _own_delivery(db, _require_courier(db, user), delivery_id)
+    if delivery.picked_up_at is None or delivery.fleet != "odos":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Rate the shop once you've collected.")
+    for each in trips.same_door(db, delivery) if delivery.trip_id is None else trips.job_of(db, delivery):
+        if each.vendor_id == delivery.vendor_id:
+            each.shop_rating, each.shop_rating_tags = rating, tags or None
+    db.commit()
+
+
+def leave_place_note(db: Session, user: User, delivery_id: uuid.UUID, note: str) -> None:
+    delivery = _own_delivery(db, _require_courier(db, user), delivery_id)
+    if delivery.arrived_at_customer_at is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Write this once you've been there.")
+    delivery.place_note = note.strip() or None
+    db.commit()
+
+
+def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
+    """The whole list of stops, for the rider: shops first, then doors."""
+    trip = trips.trip_of(db, delivery)
+    if trip is None:
+        return None
+    job = trips.members(db, trip)
+    shops: dict[str | None, list[Delivery]] = {}
+    doors: dict[uuid.UUID, list[Delivery]] = {}
+    for d in job:
+        shops.setdefault(d.vendor_id, []).append(d)
+        doors.setdefault(d.order_id, []).append(d)
+    # Who the customers are, and exactly where, only once it is all on the bike.
+    all_collected = not any(d.status in trips.BEFORE_PICKUP | trips.UNCLAIMED for d in job)
+    stops = [
+        TripStopRead(
+            kind="shop", delivery_id=group[0].id, name=group[0].pickup_name, area=group[0].pickup_address,
+            latitude=group[0].pickup_latitude, longitude=group[0].pickup_longitude,
+            packages=[_package_number(job, d) for d in group], parts=_parts(job, group),
+            item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in group),
+            state="done" if all(d.picked_up_at for d in group) else "todo",
+        )
+        for group in shops.values()
+    ]
+    for group in sorted(doors.values(), key=lambda g: g[0].dropoff_stop):
+        # Without what the customer sent back: the rider hands over the rest.
+        kept = [d for d in group if d.status not in trips.GOING_BACK | {"returned", "cancelled"}] or group
+        first = group[0]
+        name = (first.order.address_full_name or "").strip().split(" ")[0] or None
+        stops.append(
+            TripStopRead(
+                kind="door", delivery_id=first.id, name=name if all_collected else None, area=first.dropoff_area,
+                latitude=first.dropoff_latitude if all_collected else None,
+                longitude=first.dropoff_longitude if all_collected else None,
+                packages=[_package_number(job, d) for d in kept], parts=_parts(job, kept),
+                item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in kept),
+                state=_door_state(group), earned=_earned(group),
+            )
+        )
+    todo = next((s for s in stops if s.state == "todo"), None)
+    if todo is not None:
+        todo.state = "next"
+    return TripRead(
+        id=trip.id, kind=trip.kind, status=trip.status, rider_pay_amount=trip.rider_pay_amount,
+        distance_km=trip.distance_km, stops=stops, earned=_earned(job),
+        done=sum(1 for s in stops if s.state in ("done", "failed")), total=len(stops),
+    )
+
+
+def _parts(job: list[Delivery], group: list[Delivery]) -> list[TripPartRead]:
+    return [TripPartRead(delivery_id=d.id, number=_package_number(job, d), shop=d.pickup_name) for d in group]
+
+
+def _package_number(job: list[Delivery], delivery: Delivery) -> int:
+    """The number written on the package. The last to be delivered is packed
+    first, so number 1 ends up on top."""
+    ordered = sorted(job, key=lambda d: (d.dropoff_stop, d.pickup_stop, str(d.id)))
+    return ordered.index(delivery) + 1
+
+
+def _earned(group: list[Delivery]) -> float:
+    return round(sum(float(d.rider_pay_amount or 0) for d in group if d.status == "delivered"), 2)
+
+
+def _door_state(group: list[Delivery]) -> str:
+    states = {d.status for d in group}
+    if states <= TERMINAL_STATUSES or states <= trips.GOING_BACK | TERMINAL_STATUSES:
+        return "done" if "delivered" in states else "failed"
+    return "retry" if "customer_unavailable" in states else "todo"
+
+
 def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
     """The rider's view of a delivery they hold. Never reads a code column."""
     from app.schemas.courier import (
@@ -620,7 +829,8 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
     revealed = delivery.status in DROPOFF_REVEALED
     first_name = (order.address_full_name or "").strip().split(" ")[0] or None
     store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
-    items = _item_count(db, order.id)
+    items = _item_count(db, order.id, delivery.vendor_id)
+    sizes = trips.item_sizes(db, delivery)
     trip_pay = failed_trip_pay(db, delivery)
     state = codes.code_state(db, delivery)
     return DeliveryRead(
@@ -676,7 +886,19 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
             customer_phone=order.address_phone if revealed else None,
             instructions=order.delivery_instructions if revealed else None,
         ),
-        package=RiderPackageRead(item_count=items, size_hint=_size_hint(items)),
+        package=RiderPackageRead(
+            item_count=items,
+            size_hint="large" if "large" in sizes else "medium" if "medium" in sizes else _size_hint(items),
+            items=_items_to_check(db, delivery),
+        ),
+        trip=trip_view(db, delivery),
+        receiver_name=order.receiver_name if revealed else None,
+        place_note=_note_from_last_time(db, delivery) if revealed else None,
+        waiting_since=(
+            delivery.arrived_at_pickup_at if delivery.status in ("arrived_at_pickup", "pickup_verification") else None
+        ),
+        can_leave_behind=can_leave_behind(db, delivery),
+        can_rate_shop=delivery.shop_rating is None and delivery.picked_up_at is not None and delivery.fleet == "odos",
         step=RiderStepRead(**rider_step(delivery.status)),
         code_attempts_left=CodeAttemptsLeftRead(
             pickup=state["pickup"]["attempts_left"],
@@ -707,15 +929,8 @@ def _own_delivery(db: Session, courier: Courier, delivery_id: uuid.UUID) -> Deli
 
 
 def fetch_active_delivery(db: Session, user: User) -> DeliveryRead | None:
-    courier = _require_courier(db, user)
-    delivery = db.scalar(
-        select(Delivery)
-        .where(
-            Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES)
-        )
-        .order_by(Delivery.accepted_at.desc())
-        .limit(1)
-    )
+    """The step the rider is on: the next shop or door, one at a time."""
+    delivery = trips.next_step(db, _require_courier(db, user))
     return _serialize_delivery(db, delivery) if delivery else None
 
 
@@ -816,6 +1031,60 @@ def _tell_vendor_rider_released(
         logger.exception("Could not tell the vendor about a released delivery on %s", order.order_number)
 
 
+#: Steps that mean "I'm off to the customer".
+_TO_THE_DOOR = frozenset({"start_dropoff", "arrive_at_customer", "begin_delivery_verification"})
+
+
+def _moves_together(
+    db: Session, delivery: Delivery, intent: str, payload: DeliveryIntentRequest
+) -> list[Delivery]:
+    if intent in ("start_pickup", "arrive_at_pickup", "begin_pickup_verification"):
+        return trips.same_shop(db, delivery)
+    if intent == "release":
+        return trips.job_of(db, delivery)
+    if intent == "start_return" or (intent == "fail_delivery" and payload.only_this):
+        return [delivery]
+    return trips.same_door(db, delivery)
+
+
+def _apply_step(
+    db: Session, user: User, courier: Courier, delivery: Delivery, intent: str,
+    payload: DeliveryIntentRequest, context: dict,
+) -> None:
+    apply_transition(
+        db, delivery, intent, actor_type="courier", actor_user_id=user.id, context=context or None
+    )
+    if intent in {"fail_delivery", "report_customer_unavailable"}:
+        delivery.failure_reason = payload.reason
+        delivery.failure_note = payload.note
+        delivery.attempt_count = (delivery.attempt_count or 0) + 1
+        # This attempt's code is dead; a later attempt gets a new one.
+        from app.services.delivery_codes import end_dropoff_attempt
+
+        end_dropoff_attempt(db, delivery, outcome="failed", reason=payload.reason or intent)
+    if intent == "fail_delivery":
+        # The package is in the rider's hands, so failing it means taking it
+        # back. Without this the delivery stopped here for good.
+        from app.services.delivery_return_service import send_back
+
+        send_back(db, delivery)
+    elif intent == "arrive_at_pickup":
+        from app.services.delivery_settlement_service import note_shop_arrival
+
+        note_shop_arrival(delivery, courier)
+        delivery.arrived_at_pickup_at = delivery.arrived_at_pickup_at or datetime.now(UTC)
+    elif intent == "arrive_at_customer":
+        from app.services.delivery_settlement_service import note_arrival
+
+        note_arrival(delivery, courier)
+    elif intent == "release":
+        # The order's denormalized pointer has to let go too, or the vendor view
+        # keeps naming a rider who walked away.
+        delivery.courier_id = None
+        delivery.order.courier_id = None
+        delivery.order.courier_assigned_at = None
+
+
 def advance_delivery(
     db: Session,
     user: User,
@@ -859,46 +1128,37 @@ def advance_delivery(
     if payload.note:
         context["note"] = payload.note
 
+    if intent in _TO_THE_DOOR and trips.uncollected(db, delivery):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Collect from every shop on this trip before you ride to the customer.",
+        )
+    if intent == "release" and any(d.picked_up_at for d in trips.job_of(db, delivery)):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have packages from this trip. If you can't go on, tell ODOS you broke down.",
+        )
+
     previous_status = delivery.status
     if intent == "start_dropoff" and previous_status == "customer_unavailable":
         from app.services.delivery_handover_service import refuse_another_attempt
 
         refuse_another_attempt(db, delivery)
-    apply_transition(
-        db,
-        delivery,
-        intent,
-        actor_type="courier",
-        actor_user_id=user.id,
-        context=context or None,
-    )
-
-    if intent in {"fail_delivery", "report_customer_unavailable"}:
-        delivery.failure_reason = payload.reason
-        delivery.failure_note = payload.note
-        delivery.attempt_count = (delivery.attempt_count or 0) + 1
-        # This attempt's code is dead; a later attempt gets a new one.
-        from app.services.delivery_codes import end_dropoff_attempt
-
-        end_dropoff_attempt(db, delivery, outcome="failed", reason=payload.reason or intent)
+    # The tapped package decides whether this may happen; the ones it is true
+    # for as well (same shop, same door, whole trip) follow it.
+    for each in _moves_together(db, delivery, intent, payload):
+        if each is delivery or can_apply(intent, each.status):
+            _apply_step(db, user, courier, each, intent, payload, context)
 
     from app.services import delivery_notifications as tell
 
     if intent == "fail_delivery":
-        # The package is in the rider's hands, so failing it means taking it
-        # back. Without this the delivery stopped here for good.
-        from app.services.delivery_return_service import send_back
-
-        send_back(db, delivery)
         tell.tell_shopper_failed(db, delivery)
     elif intent == "report_customer_unavailable":
         tell.tell_shopper_missed(db, delivery)
     elif intent == "arrive_at_pickup":
         tell.tell_vendor_rider_arrived(db, delivery)
     elif intent == "arrive_at_customer":
-        from app.services.delivery_settlement_service import note_arrival
-
-        note_arrival(delivery, courier)
         tell.tell_shopper_arrived(db, delivery)
 
     if intent == "start_dropoff" and previous_status == "customer_unavailable":
@@ -907,26 +1167,21 @@ def advance_delivery(
         start_new_attempt(db, delivery, rider=user)
 
     if intent == "release":
-        # Handing it back: the delivery returns to the pool and stops being
-        # this rider's. The order's denormalized pointer has to let go too, or
-        # the vendor view keeps naming a rider who walked away.
-        delivery.courier_id = None
-        delivery.order.courier_id = None
-        delivery.order.courier_assigned_at = None
+        # Handing it back: it returns to the pool and stops being this rider's.
         # "Goes to the pool again" is what release promised: it used to leave
         # the delivery in pending_assignment with no offer, visible to nobody,
         # and tell nobody (BIZ-038, D16).
         from app.services.delivery_dispatch_service import open_offer, widen_if_all_said_no
 
+        job = trips.job_of(db, delivery)
+        trips.let_go(db, delivery)
         offer = open_offer(db, delivery, actor_type="system")
         # To other riders: the one who just gave it up isn't asked again.
         _record_decline(db, user, courier, offer, "handed_back")
         db.flush()
         widen_if_all_said_no(db, offer)
-        _tell_vendor_rider_released(db, delivery, payload.reason, payload.note)
-
-    if intent == "arrive_at_pickup":
-        delivery.arrived_at_pickup_at = delivery.arrived_at_pickup_at or datetime.now(UTC)
+        for each in job:
+            _tell_vendor_rider_released(db, each, payload.reason, payload.note)
 
     db.commit()
     db.refresh(delivery)
@@ -1016,9 +1271,11 @@ def decline_offer(db: Session, user: User, offer_id: uuid.UUID, reason: str | No
     if already is None:
         _record_decline(db, user, courier, offer, reason)
         db.flush()
-        from app.services.delivery_dispatch_service import widen_if_all_said_no
+        from app.services.delivery_dispatch_service import give_rider_time_for_the_next, widen_if_all_said_no
 
         widen_if_all_said_no(db, offer)
+        courier.missed_offers = 0
+        give_rider_time_for_the_next(db, courier)
         db.commit()
     return {"offer_id": offer.id, "declined": True}
 
@@ -1039,12 +1296,8 @@ def fetch_home(db: Session, user: User):
     courier = _require_courier(db, user)
     start, end = today_bounds()
     total, _bonus, deliveries, _series = earnings_between(db, courier, start, end)
-    active = db.scalar(
-        select(Delivery.id)
-        .where(Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES))
-        .order_by(Delivery.accepted_at.desc())
-        .limit(1)
-    )
+    step = trips.next_step(db, courier)
+    active = step.id if step else None
 
     notices: list[HomeNotice] = []
     if courier.status == COURIER_SUSPENDED:
@@ -1096,6 +1349,71 @@ def fetch_home(db: Session, user: User):
         active_delivery_id=active,
         open_offers_count=_open_offer_count(db, user, courier),
         notices=notices,
+        **_home_extras(db, courier),
+    )
+
+
+def _home_extras(db: Session, courier: Courier) -> dict:
+    from app.models import CourierWallet
+    from app.schemas.courier import HelpRead, RiderLevel
+    from app.services.day_run_service import level_of, next_level, run_for
+    from app.services.rider_help_service import help_view
+
+    if courier.vendor_id is not None:
+        return {}
+    now = datetime.now(UTC)
+    help_ = help_view(db, courier)
+    level, limit = level_of(courier)
+    following = next_level(courier)
+    wallet = db.scalar(select(CourierWallet).where(CourierWallet.courier_id == courier.id))
+    return {
+        "next_job": _job_after_this_one(db, courier),
+        "run_waiting": run_for(db, courier) is not None,
+        "help": HelpRead(**help_) if help_ else None,
+        "level": RiderLevel(
+            level=level, goods_limit=limit, next_level=following[0] if following else None,
+            deliveries_to_next=following[1] if following else None,
+        ),
+        "heading_home_until": courier.heading_until if courier.heading_until and courier.heading_until > now else None,
+        "auto_cashout": courier.auto_cashout,
+        "can_auto_cashout": bool(wallet and wallet.payout_account_number),
+    }
+
+
+def _job_after_this_one(db: Session, courier: Courier) -> str | None:
+    step = trips.next_step(db, courier)
+    if step is None:
+        return None
+    this = step.trip_id or step.id
+    later = db.scalars(
+        select(Delivery).where(Delivery.courier_id == courier.id, Delivery.status.in_(ACTIVE_STATUSES))
+        .order_by(Delivery.accepted_at, Delivery.pickup_stop)
+    )
+    return next((d.pickup_name or "Another delivery" for d in later if (d.trip_id or d.id) != this), None)
+
+
+def head_home(db: Session, courier: Courier, latitude, longitude, minutes: int) -> None:
+    from datetime import timedelta
+
+    courier.heading_latitude, courier.heading_longitude = latitude, longitude
+    courier.heading_until = datetime.now(UTC) + timedelta(minutes=minutes) if latitude is not None else None
+    db.commit()
+
+
+def run_offer(db: Session, courier: Courier):
+    from app.models import DeliveryZone
+    from app.schemas.courier import RunOfferRead
+    from app.services.day_run_service import run_for
+
+    trip = run_for(db, courier)
+    if trip is None:
+        return None
+    job = trips.members(db, trip)
+    zone = db.get(DeliveryZone, trip.zone_id) if trip.zone_id else None
+    return RunOfferRead(
+        trip=trip_view(db, job[0]), area=zone.name if zone else "", respond_by=trip.respond_by,
+        orders=len({d.order_id for d in job}), shops=len({d.vendor_id for d in job}),
+        pay_breakdown=trip.rider_pay_breakdown,
     )
 
 
