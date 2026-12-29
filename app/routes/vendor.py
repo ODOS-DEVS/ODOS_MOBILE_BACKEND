@@ -53,6 +53,7 @@ from app.controllers.vendor_controller import (
     get_vendor_order,
     get_vendor_return_request,
     gift_vendor_voucher,
+    hand_over_vendor_order,
     list_vendor_customers,
     list_vendor_inventory_feed,
     list_vendor_orders,
@@ -118,6 +119,7 @@ from app.schemas.vendor import (
     VendorDeliverySettingsUpdate,
     VendorFlashSaleNominationCreate,
     VendorFlashSaleNominationRead,
+    VendorHandoverCode,
     VendorInventoryFeedRead,
     VendorInventoryMovementRead,
     VendorOrderRead,
@@ -550,6 +552,7 @@ async def add_vendor_product(
     color_options: Annotated[str | None, Form(max_length=255)] = None,
     size_options: Annotated[str | None, Form(max_length=255)] = None,
     specifications: Annotated[str | None, Form(max_length=3000)] = None,
+    package_size: Annotated[str, Form(max_length=8)] = "small",
     is_returnable: Annotated[bool, Form()] = True,
     is_negotiable: Annotated[bool, Form()] = False,
     min_acceptable_price: Annotated[str | None, Form()] = None,
@@ -585,6 +588,7 @@ async def add_vendor_product(
         color_options=_split_csv_values(color_options),
         size_options=_split_csv_values(size_options),
         specifications=_split_multiline_values(specifications),
+        package_size=package_size,
         is_returnable=is_returnable,
         is_negotiable=is_negotiable,
         min_acceptable_price=_blank_to_none(min_acceptable_price),
@@ -635,6 +639,7 @@ async def patch_vendor_product(
     color_options: Annotated[str | None, Form(max_length=255)] = None,
     size_options: Annotated[str | None, Form(max_length=255)] = None,
     specifications: Annotated[str | None, Form(max_length=3000)] = None,
+    package_size: Annotated[str | None, Form(max_length=8)] = None,
     is_returnable: Annotated[bool | None, Form()] = None,
     is_negotiable: Annotated[bool | None, Form()] = None,
     min_acceptable_price: Annotated[str | None, Form()] = None,
@@ -679,6 +684,7 @@ async def patch_vendor_product(
         "color_options": _split_csv_values(color_options),
         "size_options": _split_csv_values(size_options),
         "specifications": _split_multiline_values(specifications),
+        "package_size": package_size,
         "is_returnable": is_returnable,
         "is_negotiable": is_negotiable,
         "min_acceptable_price": _blank_to_none(min_acceptable_price),
@@ -1037,6 +1043,17 @@ def post_vendor_request_courier(
     behaviour exactly: they dispatch it to their own rider themselves.
     """
     return request_odos_courier(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/handover", response_model=VendorOrderRead)
+def post_vendor_order_handover(
+    order_id: UUID,
+    payload: VendorHandoverCode,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Type the customer's code: the order is delivered and the shop is paid."""
+    return hand_over_vendor_order(db, current_user, order_id, payload.code)
 
 
 @router.get("/orders/{order_id}/riders", response_model=RiderOptionsRead)

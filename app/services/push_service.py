@@ -137,6 +137,11 @@ def build_push_data(
     return data
 
 
+#: The rider app's own ring, bundled with it, so a request is heard from a pocket.
+RIDER_REQUEST_SOUND = "request.wav"
+RIDER_REQUEST_CHANNEL = "requests"
+
+
 def can_receive_vendor_order_alerts(user: User) -> bool:
     notify_orders = getattr(user, "vendor_notify_orders", None)
     if notify_orders is None:

@@ -22,11 +22,12 @@ from app.models.courier import COURIER_ACTIVE
 from app.services import rider_matching as matching
 from app.services.delivery_dispatch_service import (
     active_delivery_for_order,
-    create_delivery_for_order,
+    create_delivery_for_package,
     open_offer,
-    refuse_if_it_spans_shops,
+    refuse_if_odos_collects_it_anyway,
     refuse_while_cancellation_is_open,
 )
+from app.services.trip_service import travels_together
 
 #: ODOS riders shown to a shop, and how far away they may be by road.
 ODOS_RIDERS_SHOWN = 5
@@ -119,7 +120,7 @@ def rider_options(db: Session, user: User, order_id) -> dict:
             if c.minutes is not None and c.distance_km <= ODOS_RIDERS_WITHIN_KM and c.suited and not c.declined
         ][:ODOS_RIDERS_SHOWN]
     return {
-        "can_choose": _waiting_at_shop(package) and (delivery is None or delivery.courier_id is None),
+        "can_choose": _waiting_at_shop(package) and not travels_together(order, package) and (delivery is None or delivery.courier_id is None),
         "own": own,
         "odos": odos,
     }
@@ -133,7 +134,7 @@ def choose_rider(db: Session, user: User, order_id, courier_id: uuid.UUID) -> di
     if not _waiting_at_shop(package):
         raise _conflict("Mark this order as ready first, then choose a rider.")
     refuse_while_cancellation_is_open(order)
-    refuse_if_it_spans_shops(db, order)
+    refuse_if_odos_collects_it_anyway(order, package)
 
     courier = db.get(Courier, courier_id)
     if courier is None or courier.vendor_id not in (None, store.id):
@@ -146,11 +147,11 @@ def choose_rider(db: Session, user: User, order_id, courier_id: uuid.UUID) -> di
         from app.services.delivery_admin_actions import assign_delivery
 
         if delivery is None:
-            delivery = create_delivery_for_order(db, order, actor=user)
+            delivery = create_delivery_for_package(db, order, package, actor=user)
         delivery = assign_delivery(db, user, delivery.id, courier.id, None, actor_type="vendor")
         result = "assigned"
     else:
-        delivery = delivery or create_delivery_for_order(db, order, actor=user)
+        delivery = delivery or create_delivery_for_package(db, order, package, actor=user)
         able = {c.courier.id for c in matching.candidates(db, delivery) if not c.declined}
         if courier.id not in able:
             raise _conflict("That rider just became unavailable. Choose another one.")
@@ -168,6 +169,9 @@ def change_rider(db: Session, user: User, order_id, reason: str) -> dict:
     delivery = active_delivery_for_order(db, order.id, store_id=store.id)
     if delivery is None:
         raise _conflict("No rider has this order.")
+    if delivery.trip_id is not None:
+        # The rider also carries other shops' packages; only ODOS may take them off it.
+        raise _conflict("This rider is collecting from other shops too. Contact ODOS support to change them.")
     delivery = unassign_delivery(db, user, delivery.id, reason, actor_type="vendor")
     db.commit()
     return {"delivery_id": delivery.id, "status": delivery.status, "result": "asked"}

@@ -125,6 +125,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.delivery_watch",
         "schedule": 120.0,
     },
+    "day-runs": {
+        "task": "app.tasks.day_runs",
+        "schedule": 60.0,
+    },
     "promo-expiry-reminders": {
         "task": "app.tasks.promo_expiry_reminders",
         "schedule": float(PROMO_REMINDER_INTERVAL_SECONDS),

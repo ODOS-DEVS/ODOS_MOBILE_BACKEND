@@ -22,12 +22,11 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models import (
-    ACTIVE_STATUSES,
     Courier,
     Delivery,
     DeliveryOffer,
@@ -35,9 +34,8 @@ from app.models import (
     User,
 )
 from app.models.courier import COURIER_ACTIVE, COURIER_SUSPENDED
+from app.services import trip_service as trips
 from app.services.delivery_dispatch_service import (
-    FLEET_ODOS,
-    FLEET_VENDOR,
     open_offer,
     refuse_while_cancellation_is_open,
     widen_if_all_said_no,
@@ -86,26 +84,19 @@ def allowed_actions(delivery: Delivery) -> list[str]:
 
 def _lock_delivery(db: Session, delivery_id: uuid.UUID) -> Delivery:
     """Order first, then delivery, as every rider and shop path does."""
-    from app.services.delivery_lifecycle_service import _lock_order_by_id
-
-    order_id = db.scalar(select(Delivery.order_id).where(Delivery.id == delivery_id))
-    if order_id is not None:
-        _lock_order_by_id(db, order_id)
-    delivery = db.scalar(
-        select(Delivery)
-        .where(Delivery.id == delivery_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if delivery is None:
+    job = trips.lock_job(db, delivery_id)
+    if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found.")
-    return delivery
+    return job[0]
 
 
 def _close_open_offers(db: Session, delivery: Delivery, *, reason: str, now: datetime, **fields) -> None:
     for offer in db.scalars(
         select(DeliveryOffer)
-        .where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+        .where(
+            DeliveryOffer.delivery_id.in_([d.id for d in trips.job_of(db, delivery)]),
+            DeliveryOffer.status == "open",
+        )
         .with_for_update()
     ).all():
         offer.status = "closed"
@@ -129,22 +120,20 @@ def check_courier_can_take(db: Session, courier: Courier, delivery: Delivery) ->
     if courier.vendor_id is None:
         from app.services.rider_matching import own_interest
 
-        if courier.user_id in own_interest(db, delivery):
+        if any(courier.user_id in own_interest(db, d) for d in trips.job_of(db, delivery)):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This is the rider's own order, or from their own shop. Choose someone else.",
             )
-    holding = db.scalar(
-        select(func.count(Delivery.id)).where(
-            Delivery.courier_id == courier.id,
-            Delivery.status.in_(ACTIVE_STATUSES),
-            Delivery.id != delivery.id,
-        )
-    )
-    if holding and holding >= max(int(settings.courier_max_active_deliveries or 1), 1):
+    holding = trips.jobs_held(db, courier.id, besides=delivery)
+    if holding >= max(int(settings.courier_max_active_deliveries or 1), 1):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This rider is already carrying a delivery.",
+        )
+    if trips.helping_or_stuck(db, courier.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="This rider is in the middle of a breakdown. Choose someone else."
         )
 
 
@@ -183,22 +172,19 @@ def assign_delivery(
         claimed_by_courier_id=courier.id,
         **({"assigned_by_admin_user_id": actor.id} if actor_type == "admin" else {}),
     )
-    delivery.courier_id = courier.id
-    delivery.fleet = FLEET_VENDOR if courier.vendor_id else FLEET_ODOS
     context: dict[str, str] = {"courier_id": str(courier.id)}
     if note:
         context["note"] = note
-    apply_transition(
-        db, delivery, "assign", actor_type=actor_type, actor_user_id=actor.id, context=context
-    )
-    order = delivery.order
-    order.courier_id = courier.id
-    order.courier_assigned_at = now
-    # A fresh pickup code for the shop to give this rider.
-    from app.services.delivery_codes import issue_pickup_code
+    from app.controllers.courier_controller import hand_to_rider
     from app.services.delivery_realtime import queue_assigned
 
-    issue_pickup_code(delivery)
+    for index, each in enumerate(d for d in trips.job_of(db, delivery) if d.status in ASSIGNABLE_STATUSES):
+        hand_to_rider(
+            db, each, courier, "assign", actor_type=actor_type, actor_user_id=actor.id, context=context,
+            tell_shopper=index == 0,
+        )
+    trips.taken(db, delivery, courier)
+    order = delivery.order
     queue_assigned(db, delivery, by=actor_type)
     db.flush()
 
@@ -217,9 +203,6 @@ def assign_delivery(
         route_type="courier_delivery",
         route_target_id=str(delivery.id),
     )
-    from app.services.delivery_notifications import tell_rider_found
-
-    tell_rider_found(db, delivery)
     return delivery
 
 
@@ -235,25 +218,28 @@ def unassign_delivery(
     db: Session, actor: User | None, delivery_id: uuid.UUID, reason: str, *, actor_type: str = "admin"
 ) -> Delivery:
     delivery = _lock_delivery(db, delivery_id)
-    if delivery.courier_id is None or delivery.status not in UNASSIGNABLE_STATUSES:
+    job = trips.job_of(db, delivery)
+    if delivery.courier_id is None or any(d.status not in UNASSIGNABLE_STATUSES for d in job):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A rider can only be taken off a delivery before they've picked it up.",
         )
     courier = db.get(Courier, delivery.courier_id)
-    apply_transition(
-        db,
-        delivery,
-        "unassign",
-        actor_type=actor_type,
-        actor_user_id=actor.id if actor else None,
-        context={"courier_id": str(delivery.courier_id), "reason": reason},
-    )
-    delivery.courier_id = None
+    for each in job:
+        apply_transition(
+            db,
+            each,
+            "unassign",
+            actor_type=actor_type,
+            actor_user_id=actor.id if actor else None,
+            context={"courier_id": str(each.courier_id), "reason": reason},
+        )
+        each.courier_id = None
+        if each.order is not None:
+            each.order.courier_id = None
+            each.order.courier_assigned_at = None
+    trips.let_go(db, delivery)
     order = delivery.order
-    if order is not None:
-        order.courier_id = None
-        order.courier_assigned_at = None
     db.flush()
     if not _closed_order(delivery):
         offer = open_offer(db, delivery, actor=actor, actor_type=actor_type)
@@ -295,6 +281,8 @@ def cancel_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: st
     now = datetime.now(UTC)
     _close_open_offers(db, delivery, reason="cancelled", now=now)
     courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    trip_id = delivery.trip_id
+    trips.leave_trip(db, delivery)
     apply_transition(
         db,
         delivery,
@@ -310,6 +298,7 @@ def cancel_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: st
         order.courier_id = None
         order.courier_assigned_at = None
     db.flush()
+    trips.reoffer_rest(db, trip_id)
     if courier is not None:
         notify_user(
             db,

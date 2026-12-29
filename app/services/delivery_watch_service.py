@@ -17,10 +17,21 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models import ACTIVE_STATUSES, Courier, Delivery, DeliveryEvent, DeliveryStatus, User
+from app.models import (
+    ACTIVE_STATUSES,
+    Courier,
+    CourierWalletTransaction,
+    Delivery,
+    DeliveryEvent,
+    DeliveryStatus,
+    DeliveryTrip,
+    User,
+)
+from app.services import trip_service as trips
 from app.services.delivery_notifications import notify_user
 from app.services.delivery_tracking_service import live_position
 from app.services.delivery_zone_service import haversine_km
+from app.services.rider_help_service import report_silent_riders
 
 logger = logging.getLogger(__name__)
 S = DeliveryStatus
@@ -39,11 +50,20 @@ _OVERDUE = (
 )
 #: Close enough to the shop that taking the order away would waste the trip.
 _NEARLY_THERE_KM = 1.0
+#: The last door of a day run is a long way from its first shop.
+DAY_RUN_LONGEST = timedelta(hours=9)
+
+
+def _on_day_runs():
+    return (
+        select(Delivery.id).join(DeliveryTrip, DeliveryTrip.id == Delivery.trip_id).where(DeliveryTrip.kind == "day")
+    )
 
 
 def watch_deliveries(db: Session, *, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
-    for step in (_chase_late_pickups, _report_overdue, _forget_offline_positions):
+    steps = (_chase_late_pickups, _report_overdue, _settle_called_off, report_silent_riders, _forget_offline_positions)
+    for step in steps:
         try:
             step(db, now)
             db.commit()
@@ -59,14 +79,16 @@ def _chase_late_pickups(db: Session, now: datetime) -> None:
     release_after = timedelta(minutes=settings.late_pickup_release_minutes)
     late = db.execute(
         select(Delivery.id, Delivery.late_pickup_warned_at, Delivery.accepted_at).where(
-            Delivery.status.in_(_GOING_TO_SHOP), Delivery.fleet == "odos", Delivery.accepted_at < now - warn_after
+            Delivery.status.in_(_GOING_TO_SHOP), Delivery.fleet == "odos", Delivery.accepted_at < now - warn_after,
+            # A day run collects over two hours, in the order the rider chooses.
+            Delivery.id.not_in(_on_day_runs()),
         )
     ).all()
     for delivery_id, warned_at, accepted_at in late:
         delivery = db.get(Delivery, delivery_id)
         courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
-        if courier is None:
-            continue
+        if courier is None or any(d.arrived_at_pickup_at for d in trips.job_of(db, delivery)):
+            continue  # already collecting: the other shops on the trip come next
         if warned_at is None or warned_at < accepted_at:
             delivery.late_pickup_warned_at = now
             notify_user(
@@ -80,6 +102,28 @@ def _chase_late_pickups(db: Session, now: datetime) -> None:
         elif accepted_at < now - release_after and not _nearly_there(delivery, courier):
             unassign_delivery(db, None, delivery.id, "not collected in time", actor_type="system")
         db.commit()
+
+
+def _settle_called_off(db: Session, now: datetime) -> None:
+    """Cancelled after a rider had agreed to it. On a longer trip they keep the
+    pay (it moves to what remains); standing in the shop with nothing else, they
+    get part of it. Cancelling an order runs inside a flush, so it is done here."""
+    from app.services.delivery_settlement_service import KIND_WASTED, credit_wasted_trip
+
+    paid = select(CourierWalletTransaction.delivery_id).where(CourierWalletTransaction.kind == KIND_WASTED)
+    for delivery in db.scalars(
+        select(Delivery).where(
+            Delivery.status == S.CANCELLED.value, Delivery.courier_id.is_not(None),
+            Delivery.cancelled_at > now - timedelta(days=1), Delivery.id.not_in(paid),
+            (Delivery.trip_id.is_not(None)) | (Delivery.pickup_distance_m.is_not(None)),
+        )
+    ).all():
+        going_on = delivery.trip_id is not None and any(
+            d.status in ACTIVE_STATUSES for d in trips.members(db, trips.trip_of(db, delivery))
+        )
+        trips.leave_trip(db, delivery)
+        if not going_on:
+            credit_wasted_trip(db, delivery)
 
 
 def _nearly_there(delivery: Delivery, courier: Courier) -> bool:
@@ -99,6 +143,7 @@ def _report_overdue(db: Session, now: datetime) -> None:
                 Delivery.status.in_(statuses),
                 Delivery.fleet == "odos",
                 Delivery.picked_up_at < now - timedelta(hours=hours),
+                (Delivery.id.not_in(_on_day_runs())) | (Delivery.picked_up_at < now - DAY_RUN_LONGEST),
                 Delivery.id.not_in(told),
             )
         ).all():

@@ -268,18 +268,23 @@ ARRIVED_WITHIN_M = 400
 ARRIVAL_POSITION_AGE = timedelta(minutes=5)
 
 
-def note_arrival(delivery: Delivery, courier: Courier) -> None:
-    """How far from the customer's pin the phone was when the rider tapped
-    "I've arrived". The tap alone proves nothing."""
+def _metres_away(courier: Courier, latitude: float | None, longitude: float | None) -> int | None:
     from app.services.delivery_zone_service import haversine_km
 
     here = (courier.current_latitude, courier.current_longitude)
-    there = (delivery.dropoff_latitude, delivery.dropoff_longitude)
     taken = courier.location_updated_at
-    if None in (*here, *there, taken) or datetime.now(UTC) - taken > ARRIVAL_POSITION_AGE:
-        return
-    away = haversine_km(*here, *there) * 1000 - min(courier.location_accuracy or 0, 200)
-    delivery.arrival_distance_m = max(0, round(away))
+    if None in (*here, latitude, longitude, taken) or datetime.now(UTC) - taken > ARRIVAL_POSITION_AGE:
+        return None
+    away = haversine_km(*here, latitude, longitude) * 1000 - min(courier.location_accuracy or 0, 200)
+    return max(0, round(away))
+
+
+def note_arrival(delivery: Delivery, courier: Courier) -> None:
+    """How far from the customer's pin the phone was when the rider tapped
+    "I've arrived". The tap alone proves nothing."""
+    away = _metres_away(courier, delivery.dropoff_latitude, delivery.dropoff_longitude)
+    if away is not None:
+        delivery.arrival_distance_m = away
 
 
 def failed_trip_needs_review(db: Session, delivery: Delivery) -> bool:
@@ -350,8 +355,28 @@ def credit_courier_for_delivery(db: Session, delivery: Delivery) -> CourierWalle
     )
     if credit is None:
         return None
-    order = delivery.order or db.get(Order, delivery.order_id)
+    if delivery.trip_id is None:
+        tell_rider_earned(db, [delivery])
+    return credit
 
+
+def tell_rider_earned(db: Session, deliveries: list[Delivery]) -> None:
+    """One message for one visit, however many packages were in it."""
+    first = deliveries[0]
+    if _has_event(db, first, "rider_told_earned"):
+        return
+    credits = [c for d in deliveries if (c := settlement_for_delivery(db, d)) is not None]
+    courier = db.get(Courier, first.courier_id) if first.courier_id else None
+    if not credits or courier is None:
+        return
+    amount = round_money(sum(c.amount for c in credits))
+    order = first.order or db.get(Order, first.order_id)
+    db.add(
+        DeliveryEvent(
+            delivery_id=first.id, event="rider_told_earned", from_status=first.status,
+            to_status=first.status, actor_type="system",
+        )
+    )
     try:
         from app.services.delivery_notifications import notify_user
 
@@ -369,20 +394,82 @@ def credit_courier_for_delivery(db: Session, delivery: Delivery) -> CourierWalle
             accent="success",
             action_label="View earnings",
             route_type="courier_earnings",
-            route_target_id=str(delivery.id),
+            route_target_id=str(first.id),
         )
     except Exception:
         logger.exception("Could not tell courier %s about a credit", courier.id)
-    return credit
 
 
-def mark_delivered(db: Session, delivery: Delivery) -> None:
+#: A shop that keeps a rider standing. Free for ten minutes, then paid for every
+#: five begun, up to a limit so nobody is better off waiting than riding.
+KIND_WAITING, KIND_WASTED, KIND_TAKEN_OVER = "waiting", "wasted_trip", "taken_over"
+WAIT_FREE, WAIT_STEP = timedelta(minutes=10), timedelta(minutes=5)
+WAIT_PAY, WAIT_PAY_MOST = 1.0, 10.0
+
+
+def waiting_pay(arrived_at: datetime | None, until: datetime) -> float:
+    late = (until - arrived_at) - WAIT_FREE if arrived_at else timedelta(0)
+    if late <= timedelta(0):
+        return 0.0
+    return min(-(-late // WAIT_STEP) * WAIT_PAY, WAIT_PAY_MOST)
+
+
+def _was_at_the_shop(delivery: Delivery) -> bool:
+    return delivery.pickup_distance_m is not None and delivery.pickup_distance_m <= ARRIVED_WITHIN_M
+
+
+def _odos_rider(db: Session, delivery: Delivery) -> Courier | None:
+    courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    return courier if courier is not None and courier.vendor_id is None and delivery.fleet == FLEET_ODOS else None
+
+
+def credit_waiting_time(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
+    """Only when the phone really was at the shop, and once per stop: one wait
+    for three packages is one wait."""
+    courier = _odos_rider(db, delivery)
+    amount = waiting_pay(delivery.arrived_at_pickup_at, datetime.now(UTC))
+    if courier is None or amount <= 0 or not _was_at_the_shop(delivery):
+        return None
+    if delivery.trip_id is not None and db.scalar(
+        select(CourierWalletTransaction.id)
+        .join(Delivery, Delivery.id == CourierWalletTransaction.delivery_id)
+        .where(
+            Delivery.trip_id == delivery.trip_id, Delivery.vendor_id == delivery.vendor_id,
+            CourierWalletTransaction.kind == KIND_WAITING,
+        )
+        .limit(1)
+    ):
+        return None
+    return _credit(
+        db, delivery, courier, amount, kind=KIND_WAITING, title="Waiting time", event="rider_credited_waiting"
+    )
+
+
+def credit_wasted_trip(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
+    """The rider was standing in the shop when it was called off."""
+    courier = _odos_rider(db, delivery)
+    if courier is None or delivery.rider_pay_amount is None or not _was_at_the_shop(delivery):
+        return None
+    amount = round_money(float(delivery.rider_pay_amount) * settings.failed_trip_pay_percent / 100)
+    if amount <= 0:
+        return None
+    return _credit(
+        db, delivery, courier, amount, kind=KIND_WASTED, title="Called off at the shop",
+        event="rider_credited_wasted_trip",
+    )
+
+
+def note_shop_arrival(delivery: Delivery, courier: Courier) -> None:
+    delivery.pickup_distance_m = _metres_away(courier, delivery.pickup_latitude, delivery.pickup_longitude)
+
+
+def mark_delivered(db: Session, delivery: Delivery, *, counts: bool = True) -> None:
     """Book-keeping every path to DELIVERED shares (once per delivery: the
     transition into DELIVERED can only happen once)."""
     from app.services import delivery_codes
 
     delivery_codes.end_dropoff_attempt(db, delivery, outcome="succeeded")
-    if delivery.courier_id:
+    if delivery.courier_id and counts:
         courier = db.get(Courier, delivery.courier_id)
         if courier is not None:
             courier.total_deliveries = int(courier.total_deliveries or 0) + 1
@@ -428,6 +515,11 @@ def on_package_completed(
             mark_delivered(db, delivery)
         with db.begin_nested():
             credit_courier_for_delivery(db, delivery)
+        if delivery.trip_id is not None and actor_role != "courier":
+            from app.services import trip_service
+
+            tell_rider_earned(db, [delivery])
+            trip_service.close_if_over(db, trip_service.trip_of(db, delivery))
         from app.services.delivery_notifications import tell_vendor_delivered
 
         tell_vendor_delivered(db, delivery)

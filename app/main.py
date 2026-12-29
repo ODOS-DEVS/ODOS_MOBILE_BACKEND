@@ -32,6 +32,7 @@ from app.routes import (
     catalog,
     chat,
     courier,
+    courier_day,
     customer_segmentation,
     customer_wallet,
     delivery,
@@ -255,6 +256,19 @@ async def _delivery_watch_loop() -> None:
         await asyncio.sleep(120)
 
 
+async def _day_run_loop() -> None:
+    """Draws up riders' day runs, passes on unanswered ones, and keeps orders
+    from several shops moving."""
+    from app.services.day_run_service import process_day_runs
+
+    while True:
+        try:
+            await asyncio.to_thread(process_day_runs)
+        except Exception:
+            logger.exception("Day run loop failed")
+        await asyncio.sleep(60)
+
+
 async def _promo_reminder_loop() -> None:
     while True:
         try:
@@ -416,6 +430,7 @@ async def on_startup() -> None:
     asyncio.create_task(_delivery_sla_monitor_loop())
     asyncio.create_task(_delivery_offer_expiry_loop())
     asyncio.create_task(_delivery_watch_loop())
+    asyncio.create_task(_day_run_loop())
     asyncio.create_task(_promo_reminder_loop())
     asyncio.create_task(_negotiation_reminder_loop())
     asyncio.create_task(_order_lifecycle_loop())
@@ -492,6 +507,7 @@ app.include_router(safety.admin_router, prefix="/api")
 app.include_router(vouchers.router, prefix="/api")
 app.include_router(vendor.router, prefix="/api")
 app.include_router(courier.router, prefix="/api")
+app.include_router(courier_day.router, prefix="/api")
 app.include_router(vendor_analytics.router, prefix="/api")
 app.include_router(vendor_campaigns.router, prefix="/api")
 app.include_router(vendor_inventory.router, prefix="/api")

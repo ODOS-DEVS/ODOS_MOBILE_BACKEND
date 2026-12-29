@@ -1,5 +1,8 @@
 """Creating deliveries and putting them in front of riders.
 
+A delivery is one shop's package. Several may form one trip (trip_service); they
+are then offered, taken and handed back together.
+
 Before this existed, nothing in the codebase ever constructed a DeliveryOffer
 row -- `grep -rn "DeliveryOffer("` returned only the class definition -- so the
 rider app's pool was guaranteed to be empty in production no matter how well
@@ -33,11 +36,12 @@ from app.models import (
     DeliveryOffer,
     DeliveryStatus,
     Order,
-    OrderItem,
+    OrderPackage,
     Store,
     User,
 )
 from app.models.courier import COURIER_ACTIVE
+from app.services import trip_service as trips
 from app.services.delivery_state_machine import apply_transition, can_apply
 from app.services.delivery_zone_service import dropoff_pin_for_order, freeze_rider_pay
 from app.services.rider_matching import candidates, next_round
@@ -59,25 +63,6 @@ OFFER_SECONDS = 60
 #: How long that goes on before the offer is retired: the shop's own riders give
 #: way to the ODOS pool, and a pool search ends with the shop and dispatch told.
 OFFER_SLA_MINUTES = 15
-
-
-def _order_store(db: Session, order: Order) -> Store | None:
-    """The store this order is collected from.
-
-    ODOS orders can in principle span vendors; a delivery leg belongs to one
-    store, so this takes the first item's store. Multi-store orders become
-    multiple deliveries later -- the model already allows it (one delivery row
-    per leg), this function is simply where that decision will be made.
-    """
-    store_id = db.scalar(
-        select(OrderItem.store_id)
-        .where(OrderItem.order_id == order.id, OrderItem.store_id.is_not(None))
-        .order_by(OrderItem.created_at.asc())
-        .limit(1)
-    )
-    if not store_id:
-        return None
-    return db.get(Store, store_id)
 
 
 def active_delivery_for_order(
@@ -113,7 +98,10 @@ def withdraw_unclaimed_delivery(db: Session, delivery: Delivery) -> None:
     # The caller holds the order, which a claim takes first too: whoever locks it first wins.
     offers = db.scalars(
         select(DeliveryOffer)
-        .where(DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open")
+        .where(
+            DeliveryOffer.delivery_id.in_([d.id for d in trips.job_of(db, delivery)]),
+            DeliveryOffer.status == "open",
+        )
         .with_for_update()
     ).all()
     db.refresh(delivery, with_for_update=True)
@@ -128,15 +116,38 @@ def withdraw_unclaimed_delivery(db: Session, delivery: Delivery) -> None:
         offer.closed_reason = "shop_dispatched"
         offer.closed_at = now
     if can_apply("cancel", delivery.status):
+        trip_id = delivery.trip_id
+        trips.leave_trip(db, delivery)
         apply_transition(
             db, delivery, "cancel", actor_type="system", context={"reason": "the shop dispatched it"}
         )
+        db.flush()
+        trips.reoffer_rest(db, trip_id)
+
+
+def _only_package(db: Session, order: Order) -> OrderPackage:
+    from app.services.order_package_service import ensure_packages
+
+    live = [p for p in ensure_packages(db, order) if p.vendor_status != "cancelled"]
+    if len(live) != 1:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="This order comes from more than one shop. Choose which shop's part to send.",
+        )
+    return live[0]
 
 
 def create_delivery_for_order(
-    db: Session, order: Order, *, actor: User, actor_type: str = "vendor"
+    db: Session, order: Order, *, actor: User | None, actor_type: str = "vendor"
 ) -> Delivery:
-    """Create the fulfilment record for an order, or return the live one.
+    """create_delivery_for_package for an order with a single shop."""
+    return create_delivery_for_package(db, order, _only_package(db, order), actor=actor, actor_type=actor_type)
+
+
+def create_delivery_for_package(
+    db: Session, order: Order, package: OrderPackage, *, actor: User | None, actor_type: str = "vendor"
+) -> Delivery:
+    """Create the fulfilment record for one shop's package, or return the live one.
 
     Snapshots both addresses at creation. `dropoff_area` (city, region) is what
     a rider may see before claiming; `dropoff_address` (full street) is
@@ -157,17 +168,22 @@ def create_delivery_for_order(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="This order hasn't been paid for yet.",
         )
+    if order.delivery_method == "collect":
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="The customer is collecting this order from the shop, so it needs no rider.",
+        )
 
-    existing = active_delivery_for_order(db, order.id)
+    existing = active_delivery_for_order(db, order.id, store_id=package.store_id)
     if existing:
         return existing
-    if order.delivery_status == "delivered" or order.status == "delivered":
+    if package.delivery_status == "delivered" or order.status == "delivered":
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="This order has already been delivered.",
         )
 
-    store = _order_store(db, order)
+    store = db.get(Store, package.store_id) if package.store_id else None
     dropoff_latitude, dropoff_longitude = dropoff_pin_for_order(db, order)
     delivery = Delivery(
         order_id=order.id,
@@ -189,6 +205,8 @@ def create_delivery_for_order(
             if part
         )
         or None,
+        service="day" if order.deliver_on and order.delivery_method == "economy" else "fast",
+        deliver_on=order.deliver_on,
     )
     # Rider pay is priced now and frozen: a later zone edit must never move
     # what a rider was promised for this run.
@@ -201,7 +219,7 @@ def create_delivery_for_order(
             delivery,
             event="created",
             actor_type=actor_type,
-            actor_user_id=actor.id,
+            actor_user_id=actor.id if actor else None,
             context={"order_number": order.order_number},
         )
     )
@@ -272,10 +290,14 @@ def open_offer(
     don't take it, the rounds follow.
     """
     now = datetime.now(UTC)
+    # A trip is offered whole, through the delivery collected first.
+    job = trips.job_of(db, delivery)
+    if len(job) > 1:
+        delivery, force_open_pool = job[0], True
 
     stale = db.scalars(
         select(DeliveryOffer).where(
-            DeliveryOffer.delivery_id == delivery.id, DeliveryOffer.status == "open"
+            DeliveryOffer.delivery_id.in_([d.id for d in job]), DeliveryOffer.status == "open"
         )
     ).all()
     for offer in stale:
@@ -283,14 +305,15 @@ def open_offer(
         offer.closed_reason = "superseded"
         offer.closed_at = now
 
-    if delivery.status == DeliveryStatus.PENDING_ASSIGNMENT.value:
-        apply_transition(
-            db,
-            delivery,
-            "offer",
-            actor_type=actor_type,
-            actor_user_id=actor.id if actor else None,
-        )
+    for each in job:
+        if each.status == DeliveryStatus.PENDING_ASSIGNMENT.value:
+            apply_transition(
+                db,
+                each,
+                "offer",
+                actor_type=actor_type,
+                actor_user_id=actor.id if actor else None,
+            )
 
     # Who gets first refusal follows the shop's delivery mode:
     #   odos    ODOS riders only, always.
@@ -321,8 +344,9 @@ def open_offer(
         # Nearest first (rider_matching). A shop's own few riders are all asked at once.
         offer.round, offer.invited_courier_ids = next_round(db, delivery, now=now)
     db.add(offer)
-    if delivery.courier_id is None:
-        delivery.fleet = FLEET_VENDOR if scope_to_vendor else FLEET_ODOS
+    for each in job:
+        if each.courier_id is None:
+            each.fleet = FLEET_VENDOR if scope_to_vendor else FLEET_ODOS
     db.flush()
     if force_open_pool:
         _keep_hidden_from_who_handed_back(db, delivery, offer)
@@ -361,6 +385,14 @@ def _keep_hidden_from_who_handed_back(db: Session, delivery: Delivery, offer: De
     db.flush()
 
 
+def package_of(db: Session, order: Order, vendor: User) -> OrderPackage:
+    from app.services.order_package_service import ensure_packages, package_for_vendor
+
+    ensure_packages(db, order)
+    package = package_for_vendor(db, order, vendor.id)
+    return package if package is not None else _only_package(db, order)
+
+
 def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Delivery:
     """Vendor-facing entry point: 'ODOS, please deliver this one.'
 
@@ -368,86 +400,78 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
     packed. If it isn't yet, the offer is created the moment the vendor marks
     it ready -- see offer_ready_order.
     """
-    refuse_if_it_spans_shops(db, order)
-    delivery = create_delivery_for_order(db, order, actor=actor)
+    package = package_of(db, order, actor)
+    refuse_if_odos_collects_it_anyway(order, package)
+    delivery = create_delivery_for_package(db, order, package, actor=actor)
 
     if (
-        order.vendor_status in {"ready", "out_for_delivery"}
+        package.vendor_status in {"ready", "out_for_delivery"}
         and delivery.status == DeliveryStatus.PENDING_ASSIGNMENT.value
+        and not waits_for_run(db, delivery)
     ):
-        open_offer(db, delivery, actor=actor, actor_type="vendor")
+        open_offer(db, delivery, actor=actor, actor_type="vendor", force_open_pool=True)
 
     return delivery
 
 
-def refuse_if_it_spans_shops(db: Session, order: Order) -> None:
-    stores = db.scalars(
-        select(OrderItem.store_id).where(OrderItem.order_id == order.id, OrderItem.store_id.is_not(None)).distinct()
-    ).all()
-    owners = {item.vendor_user_id for item in order.items if item.vendor_user_id}
-    if len(stores) > 1 or len(owners) > 1:
-        # One delivery collects from one place. The first shop asking used to send
-        # the rider to whichever shop's item was added first.
+def refuse_if_odos_collects_it_anyway(order: Order, package: OrderPackage) -> None:
+    if trips.travels_together(order, package):
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
             detail=(
-                "This order has items from more than one shop, and a rider on the ODOS app can only "
-                "collect from one. Please send your part out yourself."
+                "One ODOS rider collects this order from every shop on it. Pack your items and mark "
+                "them ready, and the rider comes to you."
             ),
         )
 
 
-def _single_store_for_order(db: Session, order: Order) -> Store | None:
-    """The order's store when every item comes from one store, else None.
+def waits_for_run(db: Session, delivery: Delivery, *, now: datetime | None = None) -> bool:
+    """A day delivery is held for that day's runs until they are drawn up."""
+    from app.services.day_run_service import lists_closed
 
-    A delivery collects from one place. An order spanning shops stays on the
-    shops' own dispatch until multi-leg deliveries exist, rather than sending
-    one rider to the first shop and stranding the rest.
-    """
-    store_ids = set(
-        db.scalars(
-            select(OrderItem.store_id).where(
-                OrderItem.order_id == order.id, OrderItem.store_id.is_not(None)
-            )
-        ).all()
-    )
-    if len(store_ids) != 1:
-        return None
-    return db.get(Store, next(iter(store_ids)))
+    if delivery.service != "day" or delivery.deliver_on is None:
+        return False
+    zone = trips.zone_of(db, delivery)
+    return zone is not None and zone.day_runs_enabled and not lists_closed(db, delivery.deliver_on, now=now)
 
 
 def offer_ready_order(db: Session, order: Order, *, actor: User) -> DeliveryOffer | None:
-    """Called when a vendor moves an order to `ready`.
+    """Called when a vendor moves their package to `ready`.
 
-    For a shop in `own` mode this does nothing unless the vendor already asked
-    ODOS to deliver this order -- the existing vendor-dispatch flow stays
-    byte-for-byte unchanged. For `odos` and `hybrid` shops it creates the
-    delivery (if there isn't a live one) and opens the offer, scoped by mode in
-    open_offer.
+    A package that travels with other shops' goes to one ODOS rider for all of
+    them (trip_service). On its own, a shop in `own` mode is left to send it out
+    itself unless it already asked ODOS; for `odos` and `hybrid` shops this
+    creates the delivery (if there isn't a live one) and opens the offer, scoped
+    by mode in open_offer.
 
     Idempotent: a live delivery that is already offered or held is left alone,
     so marking ready twice never produces a second open offer.
     """
-    delivery = active_delivery_for_order(db, order.id)
+    package = package_of(db, order, actor)
+    if (
+        order.payment_status != "paid"
+        or order.status in {"cancelled", "refunded", "expired", "payment_failed"}
+        or order.delivery_method == "collect"
+    ):
+        # Never fail the vendor's "ready" action over a delivery that
+        # cannot exist; the order stays on the shop's own flow.
+        return None
+    if trips.travels_together(order, package) and settings.courier_dispatch_enabled:
+        return trips.package_ready(db, order, package, actor=actor)
+    delivery = active_delivery_for_order(db, order.id, store_id=package.store_id)
     if delivery is None:
-        store = _single_store_for_order(db, order)
-        if store_delivery_mode(store) == MODE_OWN:
+        store = db.get(Store, package.store_id) if package.store_id else None
+        # Once grouped with others and now alone, it was always ODOS's to carry.
+        if store_delivery_mode(store) == MODE_OWN and package.trip_group is None:
             return None
         if not settings.courier_dispatch_enabled:
             return None
-        if order.payment_status != "paid" or order.status in {
-            "cancelled",
-            "refunded",
-            "expired",
-            "payment_failed",
-        }:
-            # Never fail the vendor's "ready" action over a delivery that
-            # cannot exist yet; the order stays on the shop's own flow.
-            return None
-        delivery = create_delivery_for_order(db, order, actor=actor, actor_type="vendor")
-    if delivery.status != DeliveryStatus.PENDING_ASSIGNMENT.value:
+        delivery = create_delivery_for_package(db, order, package, actor=actor, actor_type="vendor")
+    if delivery.status != DeliveryStatus.PENDING_ASSIGNMENT.value or waits_for_run(db, delivery):
         return None
-    return open_offer(db, delivery, actor=actor, actor_type="vendor")
+    return open_offer(
+        db, delivery, actor=actor, actor_type="vendor", force_open_pool=package.trip_group is not None
+    )
 
 
 def widen_hybrid_offers(db: Session, *, now: datetime | None = None) -> int:
@@ -532,6 +556,71 @@ def ask_more_riders(db: Session, offer: DeliveryOffer, *, now: datetime | None =
     return True
 
 
+#: Requests in a row a rider may let ring out before they are taken offline.
+MISSED_BEFORE_OFFLINE = 3
+
+
+def count_missed(db: Session, offer: DeliveryOffer) -> None:
+    """The minute is up. Whoever was asked and said nothing missed it, once per
+    request; three in a row and their phone is probably in a pocket."""
+    if offer.invited_courier_ids is None or offer.vendor_id is not None:
+        return
+    from app.services.delivery_notifications import notify_user
+    from app.services.rider_matching import busy_couriers, who_said_no
+
+    delivery = db.get(Delivery, offer.delivery_id)
+    if delivery is None:
+        return
+    said_no, busy = who_said_no(db, delivery), set(db.scalars(busy_couriers(db)))
+    for courier_id in offer.invited_courier_ids:
+        courier = db.get(Courier, uuid.UUID(courier_id))
+        if (
+            courier is None or not courier.is_online or courier.user_id in said_no or courier.id in busy
+            or courier_id in offer.missed_courier_ids or _asked_before(db, courier, offer)
+        ):
+            continue
+        offer.missed_courier_ids = [*offer.missed_courier_ids, courier_id]
+        courier.missed_offers = (courier.missed_offers or 0) + 1
+        if courier.missed_offers < MISSED_BEFORE_OFFLINE:
+            continue
+        courier.is_online, courier.missed_offers = False, 0
+        notify_user(
+            db, courier.user, kind="courier_offline", title="You're offline now",
+            body="Three requests went by without an answer, so we've stopped sending them. Tap to go back online.",
+            accent="neutral", action_label="Go online", route_type="courier_home", route_target_id=str(courier.id),
+        )
+
+
+def _asked_before(db: Session, courier: Courier, offer: DeliveryOffer) -> bool:
+    """An older request was on their screen, so they never saw this one."""
+    return bool(
+        db.scalar(
+            select(DeliveryOffer.id).where(
+                DeliveryOffer.status == "open", DeliveryOffer.id != offer.id, DeliveryOffer.vendor_id.is_(None),
+                DeliveryOffer.created_at < offer.created_at,
+                DeliveryOffer.invited_courier_ids.contains([str(courier.id)]),
+            ).limit(1)
+        )
+    )
+
+
+def give_rider_time_for_the_next(db: Session, courier: Courier) -> None:
+    """They just answered one request. If another was waiting behind it, its
+    minute starts now rather than when it was sent."""
+    from app.services.delivery_realtime import queue_offered
+
+    now = datetime.now(UTC)
+    waiting = db.scalars(
+        select(DeliveryOffer).where(
+            DeliveryOffer.status == "open", DeliveryOffer.vendor_id.is_(None),
+            DeliveryOffer.invited_courier_ids.contains([str(courier.id)]),
+        ).order_by(DeliveryOffer.created_at).limit(1).with_for_update(skip_locked=True)
+    ).first()
+    if waiting is not None and now < _search_ends(db, waiting):
+        waiting.sla_deadline = now + timedelta(seconds=OFFER_SECONDS)
+        queue_offered(db, waiting, again=True)
+
+
 def widen_if_all_said_no(db: Session, offer: DeliveryOffer) -> None:
     """Nobody left who might say yes: don't make the shop wait out the minute."""
     if offer.status != "open" or offer.invited_courier_ids is None:
@@ -573,6 +662,7 @@ def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
 
     retired = 0
     for offer in stale:
+        count_missed(db, offer)
         if now < _search_ends(db, offer):
             if ask_more_riders(db, offer, now=now):
                 continue
@@ -585,17 +675,21 @@ def expire_stale_offers(db: Session, *, now: datetime | None = None) -> int:
         offer.closed_at = now
         delivery = db.get(Delivery, offer.delivery_id) if offer.delivery_id else None
         if delivery and delivery.status == DeliveryStatus.OFFERED.value:
-            apply_transition(
-                db,
-                delivery,
-                "expire_offer",
-                actor_type="system",
-                context={"offer_id": str(offer.id)},
-            )
+            for each in trips.job_of(db, delivery):
+                if each.status == DeliveryStatus.OFFERED.value:
+                    apply_transition(
+                        db,
+                        each,
+                        "expire_offer",
+                        actor_type="system",
+                        context={"offer_id": str(offer.id)},
+                    )
             if offer.vendor_id is not None:
                 # A vendor's own riders had first refusal and didn't take it.
                 # Escalate to the open pool instead of leaving it to stall --
-                # an order must not sit unclaimed.
+                # an order must not sit unclaimed. Flushed first, or the new
+                # offer would find this one still open and close it.
+                db.flush()
                 open_offer(db, delivery, actor_type="system", force_open_pool=True)
             else:
                 # Nothing offers it again on its own, so someone has to know.

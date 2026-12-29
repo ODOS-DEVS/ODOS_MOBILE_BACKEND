@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -248,6 +249,26 @@ class Delivery(Base):
         DateTime(timezone=True), nullable=True
     )
 
+    # --- Part of a longer trip (app/models/delivery_trip.py) ---------------
+    trip_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("delivery_trips.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    #: Place in the trip, counted separately for collecting and for delivering.
+    pickup_stop: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    dropoff_stop: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: 'fast' looks for a rider as soon as it is ready; 'day' waits for the run
+    #: of `deliver_on`.
+    service: Mapped[str] = mapped_column(String(8), nullable=False, default="fast", server_default="fast")
+    deliver_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+
+    # --- Being fair to the rider -------------------------------------------
+    #: Phone's distance from the shop when the rider said they had arrived.
+    pickup_distance_m: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: The rider's two taps about the shop, and a hint for whoever comes next.
+    shop_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    shop_rating_tags: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    place_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -270,13 +291,14 @@ class Delivery(Base):
     )
 
     __table_args__ = (
-        # One live delivery per order. Re-attempts reuse the row; a second row
-        # would let an order be carried by two riders at once. Terminal rows
+        # One live delivery per shop's package. Re-attempts reuse the row; a second
+        # row would let one package be carried by two riders at once. Terminal rows
         # are excluded so an order that failed and was re-created is still
         # possible later without dropping this guarantee.
         Index(
-            "uq_deliveries_active_order",
+            "uq_deliveries_active_order_shop",
             "order_id",
+            text("coalesce(vendor_id, '')"),
             unique=True,
             postgresql_where=text(
                 "status NOT IN ('delivered', 'returned', 'cancelled', 'disputed')"

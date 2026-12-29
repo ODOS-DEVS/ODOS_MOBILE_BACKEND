@@ -38,6 +38,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from app.models.catalog import Store
 from app.services.delivery_service import (
@@ -48,6 +49,9 @@ from app.services.delivery_service import (
     is_same_day_eligible_location,
     is_same_day_order_window_open,
 )
+
+if TYPE_CHECKING:
+    from app.services.distance_pricing import DistanceTerms
 
 #: A vendor cannot price delivery above this. Not an economic judgement -- a
 #: guard against a typo turning GH₵15 into GH₵1500 at checkout, and against a
@@ -414,9 +418,10 @@ def _in_accra(now: datetime | None) -> datetime:
 def annotate_store_delivery(
     stores: list[Store] | Store | None,
     config: DeliveryConfig = DEFAULT_DELIVERY_CONFIG,
+    terms: DistanceTerms | None = None,
 ) -> None:
     """Attach `delivery_badge` and `delivery_fee_from` to store rows for
-    serialization.
+    serialization. With `terms`, by the distance prices checkout then uses.
 
     Computed here rather than as model properties because the fallback half of
     every price is the *platform* config, which lives in the database and is
@@ -431,6 +436,10 @@ def annotate_store_delivery(
         return
     rows = stores if isinstance(stores, list) else [stores]
     for store in rows:
+        if terms is not None:
+            store.delivery_badge = terms.badge(store)
+            store.delivery_fee_from = terms.lowest_fee(store)
+            continue
         pricing = vendor_delivery_pricing(store, config)
         store.delivery_badge = store_delivery_badge(store, config)
         # A shop that always delivers free charges nothing, whatever fee is stored

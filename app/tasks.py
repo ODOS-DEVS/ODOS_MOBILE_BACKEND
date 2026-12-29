@@ -70,6 +70,14 @@ def delivery_watch() -> str:
     return _run("delivery_watch", process_delivery_watch)
 
 
+@celery_app.task(name="app.tasks.day_runs")
+def day_runs() -> str:
+    """Draw up riders' day runs, pass on unanswered ones, and keep orders from several shops moving."""
+    from app.services.day_run_service import process_day_runs
+
+    return _run("day_runs", process_day_runs)
+
+
 @celery_app.task(name="app.tasks.promo_expiry_reminders")
 def promo_expiry_reminders() -> str:
     """Remind shoppers and vendors before a saved voucher expires."""

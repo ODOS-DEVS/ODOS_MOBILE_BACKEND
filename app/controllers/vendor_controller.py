@@ -68,6 +68,7 @@ from app.services.delivery_service import (
     tracking_eta_for_vendor_status,
 )
 from app.services.delivery_settlement_service import returned_delivery
+from app.services.distance_pricing import distance_terms
 from app.services.email_service import (
     send_admin_vendor_application_email,
     send_vendor_application_approved_email,
@@ -98,6 +99,7 @@ from app.services.order_package_service import (
 )
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
+from app.services.package_handover_service import give_shopper_a_code, hand_over_with_code, is_waiting
 from app.services.package_pricing_service import (
     MAX_FREE_DELIVERY_THRESHOLD,
     MAX_VENDOR_DELIVERY_FEE,
@@ -111,6 +113,7 @@ from app.services.push_service import (
 from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms
 from app.services.store_verification_service import submit_certificate
+from app.services.trip_service import offer_when_all_nearly_ready, travels_together
 from app.services.vendor_category_service import (
     activate_business_category,
     canonical_category_title,
@@ -462,6 +465,7 @@ def serialize_vendor_product(
         size_options=product.size_options,
         specifications=product.specifications,
         is_returnable=product.is_returnable,
+        package_size=product.package_size or "small",
         is_negotiable=bool(product.is_negotiable),
         min_acceptable_price=product.min_acceptable_price,
         negotiation_max_quantity=product.negotiation_max_quantity,
@@ -702,8 +706,14 @@ def _serialize_vendor_order(
             delivery_map if delivery_map is not None
             else vendor_delivery_summaries(db, user, [order.id])
         ).get(order.id),
+        deliver_on=order.deliver_on,
+        ready_by=package.ready_by if package else None,
+        ready_at=package.ready_at if package else None,
+        odos_collects=bool(package and travels_together(order, package)),
+        needs_customer_code=bool(package and is_waiting(order, package)),
+        receiver_name=order.receiver_name,
         timeline=[
-            OrderStatusEventRead.model_validate(event) for event in order.timeline
+            OrderStatusEventRead.model_validate(event) for event in order.timeline if _is_ours(event, package)
         ],
         items=[
             VendorOrderItemRead(
@@ -1353,6 +1363,7 @@ async def create_vendor_product(
         size_options=normalize_list(payload.size_options),
         specifications=normalize_list(payload.specifications),
         is_returnable=payload.is_returnable,
+        package_size=payload.package_size,
         is_negotiable=bool(payload.is_negotiable),
         min_acceptable_price=payload.min_acceptable_price if payload.is_negotiable else None,
         negotiation_max_quantity=payload.negotiation_max_quantity if payload.is_negotiable else None,
@@ -2333,6 +2344,12 @@ def confirm_vendor_order_return(db: Session, user: User, order_id: uuid.UUID) ->
     return get_vendor_order(db, user, str(order_id))
 
 
+def _is_ours(event, package) -> bool:
+    """Another shop's part of the order is between it and the shopper."""
+    about = (event.event_metadata or {}).get("package_id")
+    return about is None or package is None or about == str(package.id)
+
+
 def _package_status_note(order: Order, package, phrase: str) -> str:
     """Timeline copy that names the shop only when there is more than one.
 
@@ -2454,6 +2471,17 @@ def update_vendor_order_status(
             detail="That order was not found for this vendor.",
         )
 
+    if next_status == "out_for_delivery":
+        if order.delivery_method == "collect":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The customer is collecting this order. Type their code when they come for it.",
+            )
+        if travels_together(order, package):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="One ODOS rider collects this order from every shop on it, so you don't send it yourself.",
+            )
     current_status = package.vendor_status
     if next_status == current_status == "cancelled":
         # A second tap. The refund and the stock went back the first time.
@@ -2546,7 +2574,8 @@ def update_vendor_order_status(
         # scheduling, SMS, the DISPATCHED/REDISPATCHED audit event) is fully
         # owned by delivery_lifecycle_service — this only owns the vendor's
         # own fulfillment-view fields.
-        dispatch_package(db, order, package, actor=user)
+        if dispatch_package(db, order, package, actor=user):
+            give_shopper_a_code(db, order, package)
     else:
         record_order_status_event(
             db,
@@ -2557,7 +2586,15 @@ def update_vendor_order_status(
             note=_package_status_note(order, package, next_status.replace("_", " ")),
             event_metadata={"package_id": str(package.id)},
         )
+        if payload.ready_in_minutes and next_status != "ready":
+            package.ready_by = datetime.now(UTC) + timedelta(minutes=payload.ready_in_minutes)
+            if package.trip_group is not None:
+                # Perhaps the last of several shops: a rider can set off for that time.
+                offer_when_all_nearly_ready(db, order, package)
         if next_status == "ready":
+            package.ready_at = datetime.now(UTC)
+            if order.delivery_method == "collect" and order.payment_status == "paid":
+                give_shopper_a_code(db, order, package)
             # No-op unless this vendor asked ODOS to deliver this order. Every
             # order that stays on the vendor's own dispatch flow is unaffected.
             offer_ready_order(db, order, actor=user)
@@ -2634,6 +2671,19 @@ def update_vendor_order_status(
         dashboard.model_dump(mode="json"),
     )
     return vendor_order
+
+
+def hand_over_vendor_order(db: Session, user: User, order_id: uuid.UUID, code: str) -> VendorOrderRead:
+    """The customer read out their code, at the counter or at their door."""
+    require_vendor_access(user)
+    order = _require_owned_vendor_order(db, user, str(order_id))
+    for vendor_user_id in hand_over_with_code(db, user, order.id, code):
+        publish_vendor_wallet_updates(vendor_user_id)
+    db.refresh(order)
+    realtime_manager.publish_user_event_sync(
+        str(order.user_id), "order.updated", OrderRead.model_validate(order).model_dump(mode="json")
+    )
+    return _serialize_vendor_order(db, user, order)
 
 
 def _require_owned_vendor_order(db: Session, user: User, order_id: str) -> Order:
@@ -3413,6 +3463,7 @@ async def upload_vendor_business_certificate(
 
 def _delivery_settings_read(store, config, db: Session | None = None) -> VendorDeliverySettingsRead:
     pricing = vendor_delivery_pricing(store, config)
+    terms = distance_terms(db) if db is not None else None
     return VendorDeliverySettingsRead(
         economy_fee=store.delivery_fee_economy,
         express_fee=store.delivery_fee_express,
@@ -3424,7 +3475,7 @@ def _delivery_settings_read(store, config, db: Session | None = None) -> VendorD
         default_express_fee=config.express_fee,
         default_same_day_fee=config.same_day_fee,
         default_free_delivery_threshold=config.free_shipping_threshold,
-        badge=store_delivery_badge(store, config),
+        badge=terms.badge(store) if terms else store_delivery_badge(store, config),
         max_fee=MAX_VENDOR_DELIVERY_FEE,
         max_free_delivery_threshold=MAX_FREE_DELIVERY_THRESHOLD,
         is_custom=pricing.is_custom,

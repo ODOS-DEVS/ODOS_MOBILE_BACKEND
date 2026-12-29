@@ -32,6 +32,7 @@ from app.schemas.order import (
     OrderDeliveryRatingUpdate,
     OrderLocationUpdate,
     OrderRead,
+    OrderReceiverUpdate,
     OrderRescheduleRequest,
     ReturnRequestCreate,
     ReturnRequestRead,
@@ -95,6 +96,34 @@ def put_order_location(
     order = get_order(db, current_user, str(order_id))
     attach_shopper_deliveries(db, order, current_user)
     return order
+
+
+@router.put("/{order_id}/receiver", response_model=OrderRead)
+def put_order_receiver(
+    order_id: UUID,
+    payload: OrderReceiverUpdate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Tell the rider who else may take the order at the door."""
+    from app.services.order_location_service import set_receiver
+
+    set_receiver(db, current_user, order_id, payload.name)
+    return get_order_by_id(str(order_id), current_user, db)
+
+
+@router.post("/{order_id}/packages/{package_id}/new-code", response_model=OrderRead)
+def post_new_handover_code(
+    order_id: UUID,
+    package_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """A fresh code after the shop typed five wrong ones."""
+    from app.services.package_handover_service import new_code_for_shopper
+
+    new_code_for_shopper(db, current_user, order_id, package_id)
+    return get_order_by_id(str(order_id), current_user, db)
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)

@@ -61,6 +61,8 @@ class Product(Base):
     __tablename__ = "products"
 
     id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    #: small | medium | large. Large needs a car or van.
+    package_size: Mapped[str] = mapped_column(String(8), nullable=False, default="small", server_default="small")
     audience_slug: Mapped[str | None] = mapped_column(String(50), index=True, nullable=True)
     section: Mapped[str | None] = mapped_column(String(50), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)

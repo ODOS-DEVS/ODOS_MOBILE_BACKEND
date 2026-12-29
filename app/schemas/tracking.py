@@ -72,6 +72,8 @@ class TrackRead(BaseModel):
     step_label: str
     is_live: bool
     is_stale: bool
+    #: On a rider's day run: doors before this one. Null when it doesn't apply.
+    stops_before: int | None = None
     rider: TrackRiderRead | None
     pickup: TrackPickupRead
     dropoff: TrackDropoffRead

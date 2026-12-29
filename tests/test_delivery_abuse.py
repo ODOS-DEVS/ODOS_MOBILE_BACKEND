@@ -198,6 +198,7 @@ def test_a_pin_in_another_country_does_not_set_the_pay(db, make_vendor, make_pai
 
 def test_a_trip_nobody_saw_waits_for_a_person(db, live, client_as, rbac_admin):
     live.delivery.rider_pay_amount = 15
+    db.flush()
     _verify_pickup(db, live)
     rider = client_as(live.rider_user)
     _ping(rider, SHOP)  # never left
@@ -220,6 +221,7 @@ def test_a_trip_nobody_saw_waits_for_a_person(db, live, client_as, rbac_admin):
 
 def test_a_second_failed_trip_on_one_order_waits_too(db, live, client_as, make_rider):
     live.delivery.rider_pay_amount = 15
+    db.flush()
     _missed(db, live, client_as)
     assert _wallet(db, live.courier) == 7.5
     client_as(live.vendor_user).post(f"/api/vendor/orders/{live.order.id}/request-courier")
@@ -230,6 +232,7 @@ def test_a_second_failed_trip_on_one_order_waits_too(db, live, client_as, make_r
     assert client_as(live.rider_user).post(f"/api/courier/pool/{offer.id}/claim").status_code == 200
     again.created_at = datetime.now(UTC)
     again.dropoff_latitude, again.dropoff_longitude, again.rider_pay_amount = *HOME, 15
+    db.flush()
     live.delivery = again
     _missed(db, live, client_as)
     assert _wallet(db, live.courier) == 7.5 and again.failed_trip_review == "pending"
@@ -393,9 +396,11 @@ def test_a_shop_cannot_call_a_rider_for_what_already_left(db, make_vendor, make_
     assert client_as(vendor_user).post(f"/api/vendor/orders/{order.id}/request-courier").status_code == 409
 
 
-def test_a_two_shop_order_never_sends_a_rider_to_the_wrong_shop(two_shops, client_as):
+def test_a_two_shop_order_never_sends_a_rider_to_the_wrong_shop(db, two_shops, client_as):
     _, order, (_, (second, _)) = two_shops()
-    assert client_as(second).post(f"/api/vendor/orders/{order.id}/request-courier").status_code == 409
+    asked = client_as(second).post(f"/api/vendor/orders/{order.id}/request-courier")
+    assert asked.status_code == 200
+    assert order.packages[1].store_id == db.get(Delivery, uuid.UUID(asked.json()["delivery_id"])).vendor_id
 
 
 def test_a_rider_turns_a_shops_invite_down(db, client_as, make_vendor, make_user, rbac_admin):

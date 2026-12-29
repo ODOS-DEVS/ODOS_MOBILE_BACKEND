@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -628,6 +628,7 @@ class VendorProductCreate(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool = True
+    package_size: Literal["small", "medium", "large"] = "small"
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     is_negotiable: bool = False
@@ -690,6 +691,7 @@ class VendorProductUpdate(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool | None = None
+    package_size: Literal["small", "medium", "large"] | None = None
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     #:
@@ -750,6 +752,12 @@ class VendorProductUpdate(BaseModel):
 
 class VendorOrderStatusUpdate(BaseModel):
     status: str = Field(min_length=1, max_length=30)
+    #: "It will be packed in 30 minutes": a rider is sent for that time.
+    ready_in_minutes: int | None = Field(default=None, ge=5, le=2880)
+
+
+class VendorHandoverCode(BaseModel):
+    code: str = Field(pattern=r"^\s*\d{4}\s*$")
 
 
 class VendorProductStatusUpdate(BaseModel):
@@ -831,6 +839,7 @@ class VendorProductRead(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool
+    package_size: str = "small"
     #: Price negotiation. The floor appears here because this schema is only
     #: ever returned to the vendor who owns the product.
     is_negotiable: bool = False
@@ -938,6 +947,18 @@ class VendorOrderRead(BaseModel):
     refund_status: str = "not_applicable"
     #: The ODOS delivery for this shop's package, if one exists.
     delivery: VendorOrderDeliveryRead | None = None
+    #: The day it was promised for; null for orders with flat delivery fees.
+    deliver_on: date | None = None
+    ready_by: datetime | None = None
+    ready_at: datetime | None = None
+    #: One ODOS rider collects this order from every shop on it, so this shop
+    #: packs its part and sends nothing itself.
+    odos_collects: bool = False
+    #: The shop types the shopper's code to finish the order: at the counter for
+    #: `delivery_method` "collect", at the door for the shop's own person.
+    needs_customer_code: bool = False
+    #: Whom the shopper named to take it in, when it isn't them.
+    receiver_name: str | None = None
     items: list[VendorOrderItemRead]
     timeline: list[OrderStatusEventRead] = []
 

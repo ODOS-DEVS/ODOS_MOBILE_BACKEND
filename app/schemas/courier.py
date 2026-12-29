@@ -75,6 +75,11 @@ class CourierLocationUpdate(BaseModel):
         return None if value is None else value % 360
 
 
+class OfferStopRead(BaseModel):
+    name: str | None
+    item_count: int
+
+
 class DeliveryOfferRead(BaseModel):
     """Pre-claim. Deliberately thin."""
 
@@ -97,6 +102,9 @@ class DeliveryOfferRead(BaseModel):
     paid_km: float | None = None
     #: The shop picked this rider; nobody else is being asked.
     asked_for_you: bool = False
+    #: The shops to collect from, in order. One for an ordinary delivery.
+    stops: list[OfferStopRead] = []
+    needs_car: bool = False
     status: str
     sla_deadline: datetime
     created_at: datetime
@@ -129,6 +137,46 @@ class RiderPackageRead(BaseModel):
     item_count: int
     #: small | medium | large -- from the item count until items carry sizes.
     size_hint: str
+    #: To count at the counter: [{title, quantity, detail}].
+    items: list[dict] = []
+
+
+class TripPartRead(BaseModel):
+    """One package at a stop, for acting on it alone."""
+
+    delivery_id: uuid.UUID
+    number: int
+    shop: str | None
+
+
+class TripStopRead(BaseModel):
+    kind: Literal["shop", "door"]
+    #: Open this delivery to act on the stop.
+    delivery_id: uuid.UUID
+    name: str | None
+    area: str | None
+    latitude: float | None = None
+    longitude: float | None = None
+    #: The numbers written on the packages here.
+    packages: list[int]
+    parts: list[TripPartRead] = []
+    item_count: int
+    #: next | todo | done | retry (nobody home, try again last) | failed
+    state: str
+    #: What the packages handed over here have paid so far.
+    earned: float = 0
+
+
+class TripRead(BaseModel):
+    id: uuid.UUID
+    kind: Literal["combined", "day"]
+    status: str
+    rider_pay_amount: OptionalPriceOut = None
+    distance_km: float | None = None
+    stops: list[TripStopRead]
+    earned: float = 0
+    done: int
+    total: int
 
 
 class RiderStepRead(BaseModel):
@@ -198,6 +246,15 @@ class DeliveryRead(BaseModel):
     #: What the rider may do next: intent names (start_pickup, ...) plus
     #: verify_pickup, verify_dropoff and dropoff_photo.
     allowed_intents: list[str] = []
+    #: Set when this is one stop of several. Null for an ordinary delivery.
+    trip: TripRead | None = None
+    receiver_name: str | None = None
+    #: How a rider before them found the door.
+    place_note: str | None = None
+    #: Standing at the shop since; paid for after ten minutes.
+    waiting_since: datetime | None = None
+    can_leave_behind: bool = False
+    can_rate_shop: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -223,6 +280,8 @@ class DeliveryIntentRequest(BaseModel):
 
     reason: str | None = Field(default=None, max_length=160)
     note: str | None = Field(default=None, max_length=500)
+    #: fail_delivery: the shopper refused this one package and takes the rest.
+    only_this: bool = False
 
 
 # --------------------------------------------------------------------------
@@ -425,6 +484,40 @@ class HomeNotice(BaseModel):
     action: str | None
 
 
+class RunOfferRead(BaseModel):
+    """A day's run waiting for this rider's yes or no. Doors are areas only."""
+
+    trip: TripRead
+    area: str
+    respond_by: datetime | None
+    orders: int
+    shops: int
+    pay_breakdown: dict | None
+
+
+class RiderLevel(BaseModel):
+    #: new | trusted | star
+    level: str
+    next_level: str | None
+    deliveries_to_next: int | None
+    #: The most in goods they may carry on one run, in GH₵.
+    goods_limit: float
+
+
+class HelpRead(BaseModel):
+    """A breakdown being sorted out, seen by either rider."""
+
+    id: uuid.UUID
+    #: waiting (mine broke down) | helping (I'm taking over)
+    role: str
+    other_name: str | None
+    other_phone: str | None
+    #: Read this out to the rider who comes. Only the waiting rider gets it.
+    code: str | None
+    latitude: float | None
+    longitude: float | None
+
+
 class CourierHomeRead(BaseModel):
     is_online: bool
     today: HomeToday
@@ -432,3 +525,13 @@ class CourierHomeRead(BaseModel):
     active_delivery_id: uuid.UUID | None
     open_offers_count: int
     notices: list[HomeNotice]
+    #: Already accepted, starting after the one in hand: the shop's name.
+    next_job: str | None = None
+    #: A day's run is waiting for an answer (GET /courier/days/run).
+    run_waiting: bool = False
+    help: HelpRead | None = None
+    level: RiderLevel | None = None
+    heading_home_until: datetime | None = None
+    auto_cashout: bool = False
+    #: Works only once they have been paid to a MoMo number before.
+    can_auto_cashout: bool = False

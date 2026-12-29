@@ -64,6 +64,17 @@ def live_position(delivery: Delivery, courier: Courier | None) -> routing_servic
     return courier.current_latitude, courier.current_longitude
 
 
+def shown_position(db: Session, delivery: Delivery, courier: Courier | None) -> routing_service.Point | None:
+    """live_position for a shopper or shop. On a day run the rider is on their way
+    to other people's homes, so each shopper sees them only on the last stretch."""
+    from app.services.trip_service import trip_of
+
+    trip = trip_of(db, delivery)
+    if trip is not None and trip.kind == "day" and delivery.status == S.PICKED_UP.value:
+        return None
+    return live_position(delivery, courier)
+
+
 def _pin(latitude: float | None, longitude: float | None) -> routing_service.Point | None:
     return None if latitude is None or longitude is None else (latitude, longitude)
 
@@ -189,9 +200,11 @@ def _timeline(events: list[DeliveryEvent], label) -> list[dict]:
 
 def _read_track(db: Session, delivery: Delivery, package_id, label) -> dict:
     """Everything the database knows, as plain values."""
+    from app.services.trip_service import stops_before
+
     courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
     rider = db.get(User, courier.user_id) if courier else None
-    here = live_position(delivery, courier)
+    here = shown_position(db, delivery, courier)
     events = db.scalars(select(DeliveryEvent).where(DeliveryEvent.delivery_id == delivery.id)).all()
     return {
         "package_id": package_id,
@@ -199,6 +212,7 @@ def _read_track(db: Session, delivery: Delivery, package_id, label) -> dict:
         "status": delivery.status,
         "step_label": label(delivery.status),
         "is_live": here is not None,
+        "stops_before": stops_before(db, delivery),
         "rider": (
             {
                 "first_name": (rider.full_name or "").strip().split(" ")[0] or None if rider else None,

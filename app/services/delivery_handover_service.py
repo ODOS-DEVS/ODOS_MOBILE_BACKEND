@@ -30,8 +30,10 @@ from sqlalchemy.orm import Session
 from app.core.rate_limit import RateLimitRule, enforce_rate_limits_with_memory_fallback
 from app.models import Courier, Delivery, DeliveryEvent, DeliveryStatus, Order, Store, User
 from app.services import delivery_codes as codes
+from app.services import trip_service as trips
 from app.services.delivery_notifications import notify_user
 from app.services.delivery_state_machine import apply_transition, can_apply
+from app.services.notification_audience import DELIVERY_CODE
 
 logger = logging.getLogger(__name__)
 
@@ -70,24 +72,15 @@ def _walk(db: Session, delivery: Delivery, intents: list[str], user: User) -> No
 
 def _lock_held_delivery(db: Session, courier: Courier, delivery_id: uuid.UUID) -> tuple[Order, Delivery]:
     """Order first, then delivery -- the same order the shopper's
-    confirm-received path takes, so the two can't deadlock."""
-    found = db.scalar(
-        select(Delivery.order_id).where(Delivery.id == delivery_id, Delivery.courier_id == courier.id)
+    confirm-received path takes, so the two can't deadlock. A trip locks every
+    order and package on it."""
+    held = db.scalar(
+        select(Delivery.id).where(Delivery.id == delivery_id, Delivery.courier_id == courier.id)
     )
-    if found is None:
+    job = trips.lock_job(db, delivery_id) if held else []
+    if not job or job[0].courier_id != courier.id or job[0].order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found.")
-    from app.services.delivery_lifecycle_service import _lock_order_by_id
-
-    order = _lock_order_by_id(db, found)
-    delivery = db.scalar(
-        select(Delivery)
-        .where(Delivery.id == delivery_id, Delivery.courier_id == courier.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if order is None or delivery is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found.")
-    return order, delivery
+    return job[0].order, job[0]
 
 
 def _refuse(db: Session, delivery: Delivery, which: str, failed: int, *, user: User) -> None:
@@ -161,6 +154,21 @@ def verify_pickup(db: Session, user: User, courier: Courier, delivery_id: uuid.U
             delivery.pickup_code_locked_at = datetime.now(UTC)
         _refuse(db, delivery, codes.PICKUP, delivery.pickup_code_failed_attempts, user=user)
 
+    collected = trips.same_shop(db, delivery)
+    for each in collected:
+        _collect(db, each, user)
+    # Each shopper gets their one code when the last of their packages is on the bike.
+    waiting = {d.order_id for d in trips.uncollected(db, delivery)}
+    for each in {d.order_id: d for d in collected if d.order_id not in waiting}.values():
+        code = codes.door_code(db, [each])
+        if code is not None:
+            _send_dropoff_code(db, each.order, each, code, rider=user)
+    db.commit()
+    db.refresh(delivery)
+    return delivery
+
+
+def _collect(db: Session, delivery: Delivery, user: User) -> None:
     now = datetime.now(UTC)
     _walk(db, delivery, ["arrive_at_pickup", "begin_pickup_verification"], user)
     apply_transition(
@@ -171,20 +179,19 @@ def verify_pickup(db: Session, user: User, courier: Courier, delivery_id: uuid.U
     delivery.arrived_at_pickup_at = delivery.arrived_at_pickup_at or now
     # The code has done its job; nobody should be able to read it again.
     delivery.pickup_code_cipher = None
+    order = delivery.order
     order.courier_picked_up_at = now
 
     from app.services.delivery_lifecycle_service import dispatch_package_with_courier
-    from app.services.delivery_settlement_service import package_for_delivery
+    from app.services.delivery_settlement_service import credit_waiting_time, package_for_delivery
 
     package = package_for_delivery(db, delivery)
     if package is not None:
         dispatch_package_with_courier(db, order, package, rider_user_id=user.id)
-
-    _, dropoff_code = codes.start_dropoff_attempt(db, delivery)
-    _send_dropoff_code(db, order, delivery, dropoff_code, rider=user)
-    db.commit()
-    db.refresh(delivery)
-    return delivery
+    credit_waiting_time(db, delivery)
+    together = trips.same_door(db, delivery, trips.ON_BOARD)
+    codes.start_dropoff_attempt(db, delivery, codes.door_code(db, together[1:]))
+    db.flush()
 
 
 def _send_dropoff_code(db: Session, order: Order, delivery: Delivery, code: str, *, rider: User | None, again: bool = False) -> None:
@@ -210,7 +217,7 @@ def _send_dropoff_code(db: Session, order: Order, delivery: Delivery, code: str,
         event = create_notification_event(
             db,
             shopper,
-            kind="delivery_code",
+            kind=DELIVERY_CODE,
             title=title,
             body=body,
             icon="key-outline",
@@ -262,43 +269,58 @@ def verify_dropoff(
     if not codes.codes_match(expected, code):
         attempt.code_failed_attempts = int(attempt.code_failed_attempts or 0) + 1
         # Counted over every attempt: going away and coming back brings a new
-        # code, not five new guesses.
+        # code, not five new guesses. Flushed, or this one would not count.
+        db.flush()
         failed = codes.dropoff_failures(db, delivery)
         if failed >= codes.MAX_CODE_ATTEMPTS:
-            attempt.code_locked_at = datetime.now(UTC)
+            for each in trips.same_door(db, delivery):
+                if (open_attempt := codes.current_attempt(db, each)) is not None:
+                    open_attempt.code_locked_at = datetime.now(UTC)
         _refuse(db, delivery, codes.DROPOFF, failed, user=user)
 
-    now = datetime.now(UTC)
-    _walk(db, delivery, ["arrive_at_customer", "begin_delivery_verification"], user)
-    apply_transition(
-        db, delivery, "complete_delivery", actor_type="courier", actor_user_id=user.id,
-        context={"verified_by": "dropoff_code", "attempt": attempt.attempt_number},
-    )
-    delivery.dropoff_verified_at = now
-    delivery.arrived_at_customer_at = delivery.arrived_at_customer_at or now
-    attempt.verified_at = now
-    attempt.dropoff_code_cipher = None
+    together = trips.same_door(db, delivery, codes.DROPOFF_VERIFIABLE)
+    changed: set[uuid.UUID] = set()
+    for index, each in enumerate(together):
+        changed |= _hand_over(db, each, user, last=index == len(together) - 1)
+    from app.services.delivery_settlement_service import tell_rider_earned
 
+    tell_rider_earned(db, together)
+    if (trip := trips.trip_of(db, delivery)) is not None:
+        trips.close_if_over(db, trip)
+    db.commit()
+    db.refresh(delivery)
+    return delivery, changed
+
+
+def _hand_over(db: Session, delivery: Delivery, user: User, *, last: bool) -> set[uuid.UUID]:
+    from app.services.delivery_lifecycle_service import complete_package_by_courier_code
     from app.services.delivery_settlement_service import (
         credit_courier_for_delivery,
         mark_delivered,
         package_for_delivery,
     )
 
-    mark_delivered(db, delivery)
-    changed: set[uuid.UUID] = set()
+    now = datetime.now(UTC)
+    attempt = codes.current_attempt(db, delivery)
+    _walk(db, delivery, ["arrive_at_customer", "begin_delivery_verification"], user)
+    apply_transition(
+        db, delivery, "complete_delivery", actor_type="courier", actor_user_id=user.id,
+        context={"verified_by": "dropoff_code", "attempt": attempt.attempt_number if attempt else None},
+    )
+    delivery.dropoff_verified_at = now
+    delivery.arrived_at_customer_at = delivery.arrived_at_customer_at or now
+    if attempt is not None:
+        attempt.verified_at = now
+        attempt.dropoff_code_cipher = None
+    # Three packages at one door are one delivery on the rider's record.
+    mark_delivered(db, delivery, counts=last)
     package = package_for_delivery(db, delivery)
     if package is not None:
-        from app.services.delivery_lifecycle_service import complete_package_by_courier_code
-
         # Completes the package through the one completion path; that path
         # (on_package_completed) also credits the rider.
-        changed = complete_package_by_courier_code(db, order, package, rider_user_id=user.id)
-    else:
-        credit_courier_for_delivery(db, delivery)
-    db.commit()
-    db.refresh(delivery)
-    return delivery, changed
+        return complete_package_by_courier_code(db, delivery.order, package, rider_user_id=user.id, tell=last)
+    credit_courier_for_delivery(db, delivery)
+    return set()
 
 
 def record_dropoff_photo(
@@ -322,17 +344,20 @@ def record_dropoff_photo(
     context = {"proof": "photo"}
     if note:
         context["note"] = note[:500]
-    apply_transition(
-        db, delivery, "report_customer_unavailable", actor_type="courier",
-        actor_user_id=user.id, context=context,
-    )
     now = datetime.now(UTC)
-    delivery.dropoff_photo_key = photo_key
-    delivery.dropoff_photo_at = now
-    delivery.failure_reason = "customer_unavailable"
-    delivery.failure_note = (note or "Photo taken at the address")[:500]
-    delivery.attempt_count = (delivery.attempt_count or 0) + 1
-    codes.end_dropoff_attempt(db, delivery, outcome="failed", reason="customer_unavailable")
+    for each in trips.same_door(db, delivery, codes.DROPOFF_VERIFIABLE):
+        _walk(db, each, ["arrive_at_customer"], user)
+        apply_transition(
+            db, each, "report_customer_unavailable", actor_type="courier",
+            actor_user_id=user.id, context=context,
+        )
+        each.arrival_distance_m = delivery.arrival_distance_m
+        each.dropoff_photo_key = photo_key
+        each.dropoff_photo_at = now
+        each.failure_reason = "customer_unavailable"
+        each.failure_note = (note or "Photo taken at the address")[:500]
+        each.attempt_count = (each.attempt_count or 0) + 1
+        codes.end_dropoff_attempt(db, each, outcome="failed", reason="customer_unavailable")
 
     shopper = order.user or db.get(User, order.user_id)
     notify_user(
@@ -379,7 +404,10 @@ def start_new_attempt(db: Session, delivery: Delivery, *, rider: User | None) ->
     """A rider heading back out after the customer was unavailable gets a new
     attempt, and the shopper a new code -- the old one is dead."""
     order = delivery.order or db.get(Order, delivery.order_id)
+    together = trips.same_door(db, delivery, trips.ON_BOARD)
     _, code = codes.start_dropoff_attempt(db, delivery)
+    for each in together[1:]:
+        codes.start_dropoff_attempt(db, each, code)
     if order is not None:
         _send_dropoff_code(db, order, delivery, code, rider=rider, again=True)
 

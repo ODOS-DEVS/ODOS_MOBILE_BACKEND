@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -41,7 +41,9 @@ class OrderCreate(BaseModel):
     items: list[OrderItemCreate] = Field(min_length=1)
     subtotal_amount: float = Field(ge=0)
     shipping_amount: float = Field(default=0, ge=0)
-    delivery_method: Literal["economy", "express", "same_day"] = "economy"
+    delivery_method: Literal["economy", "express", "same_day", "collect"] = "economy"
+    #: Must match the quote the shopper was shown (DeliveryQuoteRequest.pricing).
+    delivery_pricing: Literal["flat", "distance"] = "flat"
     discount_amount: float = Field(default=0, ge=0)
     total_amount: float = Field(ge=0)
     voucher_code: str | None = Field(default=None, min_length=2, max_length=40)
@@ -97,6 +99,17 @@ class OrderCreate(BaseModel):
         if self.address_latitude is not None:
             require_pin_in_ghana(self.address_latitude, self.address_longitude)
         return self
+
+
+class OrderReceiverUpdate(BaseModel):
+    """Someone else will be at the door. Null: the shopper takes it themselves."""
+
+    name: str | None = Field(default=None, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def tidy(cls, value: str | None) -> str | None:
+        return " ".join((value or "").split()) or None
 
 
 class OrderLocationUpdate(BaseModel):
@@ -305,6 +318,13 @@ class OrderPackageRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     item_ids: list[uuid.UUID] = []
+    #: Packages with the same number come in one visit, with one code.
+    trip_group: int | None = None
+    ready_by: datetime | None = None
+    #: The shopper's code when the shop hands it over itself, at the counter or
+    #: the door. Only on the owner's own GET /orders/{id}.
+    handover_code: str | None = None
+    handover_code_locked: bool = False
     #: Set on GET /orders/{id} when an ODOS rider is (or was) carrying it.
     delivery: ShopperPackageDeliveryRead | None = None
 
@@ -339,6 +359,9 @@ class OrderRead(BaseModel):
     refund_status: str = "not_applicable"
     refunds: list["OrderRefundRead"] = []
     delivery_instructions: str | None
+    #: The day promised at checkout. Null on orders with flat delivery fees.
+    deliver_on: date | None = None
+    receiver_name: str | None = None
     #: A rider can be guided straight there, not just told the written address.
     has_map_pin: bool = False
     delivery_rating: int | None

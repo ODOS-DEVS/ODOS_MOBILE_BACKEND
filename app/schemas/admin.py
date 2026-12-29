@@ -1083,6 +1083,9 @@ class AdminNotificationRead(BaseModel):
     title: str
     message: str
     read: bool
+    #: Written to a shopper, shop or rider about their own delivery.
+    for_someone_else: bool = False
+    route_type: str | None = None
     created_at: datetime
 
 

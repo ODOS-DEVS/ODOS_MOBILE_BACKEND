@@ -319,7 +319,7 @@ def dispatch_package_with_courier(
 
 
 def complete_package_by_courier_code(
-    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None
+    db: Session, order: Order, package: OrderPackage, *, rider_user_id: uuid.UUID | None, tell: bool = True
 ) -> set[uuid.UUID]:
     """The rider typed the shopper's drop-off code: the package is delivered
     through the one completion path, so vendor settlement (and the rider's
@@ -337,6 +337,8 @@ def complete_package_by_courier_code(
         note=_package_note(order, package, "handed over · delivery code confirmed"),
         event_type="COURIER_CODE_VERIFIED",
     )
+    if not tell:
+        return changed
     remaining = [
         p for p in order.packages if p.vendor_status != "cancelled" and p.delivery_status != DELIVERED
     ]

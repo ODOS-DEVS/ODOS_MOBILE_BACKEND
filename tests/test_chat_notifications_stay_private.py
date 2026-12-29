@@ -1,4 +1,4 @@
-"""A chat alert quotes a private message, so it goes to its reader and nobody else."""
+"""A chat alert or a delivery code goes to the person it was sent to and nobody else."""
 
 import uuid
 
@@ -16,7 +16,7 @@ from app.services.notification_audience import PRIVATE_KINDS, SHOPPER, VENDOR, a
 def db():
     connection = engine.connect()
     outer = connection.begin()
-    session = Session(bind=connection, join_transaction_mode="create_savepoint")
+    session = Session(bind=connection, join_transaction_mode="create_savepoint", autoflush=False)
     try:
         yield session
     finally:
@@ -37,7 +37,7 @@ def _tell(db, user, kind):
 
 
 @pytest.mark.parametrize("kind", sorted(PRIVATE_KINDS))
-def test_the_admin_feed_never_quotes_a_private_chat(db, kind):
+def test_the_admin_feed_never_shows_a_private_message(db, kind):
     admin, person = _person(db, role="admin", admin_permission="super_admin"), _person(db)
     private, ordinary = _tell(db, person, kind), _tell(db, person, "order_status_update")
     ids = {str(item.id) for item in list_admin_notifications(db, admin, limit=100).items}
@@ -55,3 +55,14 @@ def test_a_shopper_sees_that_somebody_replied(db, kind):
 
 def test_a_message_to_a_shop_stays_shop_business():
     assert audience_for("vendor_chat_message") == VENDOR
+
+
+def test_staff_are_told_apart_from_the_people_a_delivery_message_is_for(db):
+    admin, shopper = _person(db, role="admin", admin_permission="super_admin"), _person(db)
+    theirs, staff, order = (
+        _tell(db, shopper, "delivery_rider_arrived"),
+        _tell(db, admin, "delivery_unclaimed"),
+        _tell(db, shopper, "order_status_update"),
+    )
+    marked = {str(item.id): item.for_someone_else for item in list_admin_notifications(db, admin, limit=100).items}
+    assert (marked[str(theirs.id)], marked[str(staff.id)], marked[str(order.id)]) == (True, False, False)

@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Delivery, DeliveryStatus, Order, User
+from app.services import trip_service as trips
 from app.services.delivery_notifications import (
     tell_rider_return_confirmed,
     tell_shopper_back_at_shop,
@@ -87,6 +88,9 @@ def confirm_return(db: Session, delivery_id, *, actor: User, actor_type: str, no
 
     credit = credit_courier_for_failed_trip(db, delivery)
     tell_rider_return_confirmed(db, delivery, earned=credit.amount if credit else None)
+    if (trip := trips.trip_of(db, delivery)) is not None:
+        # The last package of the trip may be the one that came back.
+        trips.close_if_over(db, trip)
     db.flush()
     return delivery
 
@@ -111,6 +115,9 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
         or package.delivery_status not in (OUT_FOR_DELIVERY, CUSTOMER_PROBLEM)
     ):
         return
+    if any(p.delivery_status == "delivered" for p in trips.group_of(order, package)):
+        # The shopper kept the rest, so this one goes out again by itself.
+        trips.on_its_own(order, package)
     package.delivery_status = RESCHEDULED
     package.auto_release_at = None
     package.tracking_eta = None

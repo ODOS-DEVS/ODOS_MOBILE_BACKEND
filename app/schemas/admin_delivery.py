@@ -116,6 +116,9 @@ class DeliveryListItem(BaseModel):
     dropoff_area: str | None
     distance_km: float | None
     rider_pay_amount: OptionalPriceOut = None
+    #: Set when it is one of several packages a rider carries together.
+    trip_id: uuid.UUID | None = None
+    trip_kind: str | None = None
     created_at: datetime
     accepted_at: datetime | None
     picked_up_at: datetime | None
@@ -214,6 +217,64 @@ class DeliveryDetail(DeliveryListItem):
     settlement: DeliverySettlement | None = None
 
 
+class TripPackage(BaseModel):
+    delivery_id: uuid.UUID
+    order_number: str | None
+    shop: str | None
+    area: str | None
+    status: str
+    pickup_stop: int
+    dropoff_stop: int
+
+
+class TripItem(BaseModel):
+    id: uuid.UUID
+    #: combined (one order, several shops) | day (a rider's day)
+    kind: str
+    status: str
+    zone: Ref | None
+    rider: RiderRef | None
+    run_date: date | None
+    respond_by: datetime | None
+    distance_km: float | None
+    rider_pay_amount: OptionalPriceOut = None
+    created_at: datetime
+    packages: list[TripPackage]
+
+
+class DayBookingItem(BaseModel):
+    id: uuid.UUID
+    run_date: date
+    status: str
+    zone: Ref | None
+    rider: RiderRef
+
+
+class TripBoard(BaseModel):
+    trips: list[TripItem]
+    bookings: list[DayBookingItem]
+    #: Paid day orders by area and day, before the runs are drawn up.
+    waiting: list[dict]
+
+
+class RiderAlertItem(BaseModel):
+    id: uuid.UUID
+    kind: Literal["danger", "breakdown"]
+    status: str
+    rider: RiderRef
+    delivery_id: uuid.UUID | None
+    note: str | None
+    latitude: float | None
+    longitude: float | None
+    rescuer: RiderRef | None
+    created_at: datetime
+    closed_at: datetime | None
+
+
+class RescueRequest(BaseModel):
+    courier_id: uuid.UUID
+
+
 class ResetCodeRequest(BaseModel):
     which: Literal["pickup", "dropoff"]
 
@@ -295,6 +356,8 @@ class RiderListItem(BaseModel):
     status: str
     is_online: bool
     location_updated_at: datetime | None
+    current_latitude: float | None
+    current_longitude: float | None
     total_deliveries: int
     rating: float | None
     active_delivery_id: uuid.UUID | None
@@ -314,8 +377,6 @@ class RiderStats(BaseModel):
 
 class RiderDetail(RiderListItem):
     stats_30d: RiderStats
-    current_latitude: float | None
-    current_longitude: float | None
     suspended_reason: str | None
     suspended_at: datetime | None
     licence_expires_at: date | None
@@ -418,6 +479,14 @@ class ZoneRead(BaseModel):
     rider_min_pay: PriceOut
     busy_bonus: PriceOut
     busy_active: bool
+    extra_shop_pay: PriceOut
+    day_runs_enabled: bool
+    day_start_pay: PriceOut
+    day_per_order: PriceOut
+    day_min_pay: PriceOut
+    day_min_orders: int
+    fast_paused: bool
+    pause_reason: str | None
     #: Active riders whose approved application is for this zone's city.
     active_rider_count: int
     created_at: datetime
@@ -425,7 +494,7 @@ class ZoneRead(BaseModel):
 
 
 class _ZoneFields(BaseModel):
-    @field_validator("name", "region", "city", mode="before", check_fields=False)
+    @field_validator("name", "region", "city", "pause_reason", mode="before", check_fields=False)
     @classmethod
     def _strip(cls, value):
         if isinstance(value, str):
@@ -448,6 +517,14 @@ class ZoneCreate(_ZoneFields):
     rider_min_pay: RateIn
     busy_bonus: RateIn = 0
     busy_active: bool = False
+    extra_shop_pay: RateIn = 3
+    day_runs_enabled: bool = True
+    day_start_pay: RateIn = 20
+    day_per_order: RateIn = 5
+    day_min_pay: RateIn = 70
+    day_min_orders: int = Field(default=4, ge=1, le=14)
+    fast_paused: bool = False
+    pause_reason: str | None = Field(default=None, max_length=160)
 
 
 class ZoneUpdate(_ZoneFields):
@@ -464,6 +541,14 @@ class ZoneUpdate(_ZoneFields):
     rider_min_pay: OptionalRateIn = None
     busy_bonus: OptionalRateIn = None
     busy_active: bool | None = None
+    extra_shop_pay: OptionalRateIn = None
+    day_runs_enabled: bool | None = None
+    day_start_pay: OptionalRateIn = None
+    day_per_order: OptionalRateIn = None
+    day_min_pay: OptionalRateIn = None
+    day_min_orders: int | None = Field(default=None, ge=1, le=14)
+    fast_paused: bool | None = None
+    pause_reason: str | None = Field(default=None, max_length=160)
 
 
 class QuoteRequest(BaseModel):
