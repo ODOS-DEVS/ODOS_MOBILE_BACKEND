@@ -1000,6 +1000,8 @@ class VendorReturnRequestRead(BaseModel):
     evidence_image_urls: list[str] | None = None
     admin_note: str | None = None
     refund_amount: float | None = None
+    #: The refund is above what a shop may pay back itself.
+    odos_settles: bool = False
     created_at: datetime
     updated_at: datetime
 

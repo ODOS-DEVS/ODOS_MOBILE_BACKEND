@@ -588,7 +588,7 @@ def record_refund_adjustments(
     account = get_or_create_platform_treasury_account(db)
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
-    from app.services.return_request_service import units_refunded_before
+    from app.services.return_request_service import refunded_share, units_refunded_before
 
     breakdown = return_reversal_breakdown(
         order,
@@ -596,6 +596,7 @@ def record_refund_adjustments(
         request.quantity,
         voucher_store_id=voucher_store_id_for(db, order),
         units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
+        share=refunded_share(db, request),
     )
     refund_amount = round_money(request.refund_amount or 0)
     # One writer for every refund's treasury side (D26).
