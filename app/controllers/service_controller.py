@@ -688,10 +688,10 @@ def _provider_store(db: Session, user: User, store_id: str | None = None) -> Sto
         stmt = stmt.where(Store.id == store_id)
     store = db.scalar(stmt)
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
     if not (store.offerings or []) or "services" not in (store.offerings or []):
         raise _forbidden(
-            "Turn on services for your store before publishing a service."
+            "Turn on services for your shop before publishing a service."
         )
     return store
 
@@ -832,7 +832,7 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
 
     offerings = list(store.offerings or [])
     if "services" not in offerings:
@@ -862,7 +862,7 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
 
     if "services" not in (store.offerings or []):
         raise _bad_request("Switch services on for your shop before applying.")

@@ -32,6 +32,7 @@ from app.schemas.service import (
     AvailabilityRuleWrite,
     BookingCreate,
     BookingTransitionRequest,
+    ProjectWrite,
     QuotationAcceptWrite,
     QuotationOfferWrite,
     QuotationRequestWrite,
@@ -277,6 +278,8 @@ def test_forms_refuse_blank_names_and_prices_nobody_can_pay():
         lambda: ServicePackageWrite(title="Basic", price=1e200),
         lambda: ServicePackageWrite(title="Basic", price=0.005),
         lambda: QuotationRequestWrite(brief=" " * 20),
+        lambda: ProjectWrite(title="  "),
+        lambda: ProjectWrite(title="Hall curtains", completed_on=date.today() + timedelta(days=9)),
         lambda: AvailabilityExceptionWrite(exception_date=date.today(), is_available=True, start_time=time(15)),
         lambda: AvailabilityExceptionWrite(exception_date=date.today(), is_available=True, start_time=time(15), end_time=time(9)),
     ):

@@ -7,7 +7,7 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 """
 
 import uuid
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from enum import Enum
 from typing import Annotated
 
@@ -343,7 +343,7 @@ class ProjectRead(BaseModel):
 class ProjectWrite(BaseModel):
     """What a provider sends to add or change a project. Photographs go separately."""
 
-    title: str = Field(min_length=2, max_length=160)
+    title: Words = Field(min_length=2, max_length=160)
     summary: str | None = Field(default=None, max_length=300)
     description: str | None = Field(default=None, max_length=5000)
     location: str | None = Field(default=None, max_length=160)
@@ -353,14 +353,21 @@ class ProjectWrite(BaseModel):
     #: The listing this shows off; null shows it on every listing of the store.
     service_id: str | None = None
     is_published: bool = True
-    sort_order: int = 0
+    sort_order: int = Field(default=0, ge=0, le=9_999)
 
-    @field_validator("title", "summary", "description", "location", "duration_label", mode="before")
+    @field_validator("summary", "description", "location", "duration_label", mode="before")
     @classmethod
     def _strip(cls, value):
         if isinstance(value, str):
             value = value.strip()
             return value or None
+        return value
+
+    @field_validator("completed_on")
+    @classmethod
+    def _already_done(cls, value: date | None) -> date | None:
+        if value and value > datetime.now(UTC).date():
+            raise ValueError("Past work can't have a day that hasn't come yet.")
         return value
 
     @field_validator("tags")
