@@ -43,6 +43,7 @@ from app.schemas.admin import (
     AdminStoreUpsert,
 )
 from app.schemas.pagination import AdminPageRead
+from app.services.delivery_realtime import tell_account_changed
 from app.services.media_service import fetch_private_document, remove_media_file, save_image_upload
 from app.services.realtime_service import realtime_manager
 from app.services.store_lifecycle_service import (
@@ -274,6 +275,7 @@ def update_admin_store_status(
     # An admin's own suspension is recorded as such so a later vendor
     # reinstatement leaves it alone; any other status clears the cause.
     store.suspension_cause = "admin" if payload.status == "suspended" else None
+    tell_account_changed(db, store.vendor_user_id)
     db.commit()
     db.refresh(store)
     broadcast_catalog_store_change(store)

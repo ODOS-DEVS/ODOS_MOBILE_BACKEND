@@ -69,6 +69,7 @@ from app.services.delivery_dispatch_service import (
     request_courier_for_order,
 )
 from app.services.delivery_lifecycle_service import dispatch_package
+from app.services.delivery_realtime import tell_account_changed
 from app.services.delivery_service import (
     get_delivery_config,
     tracking_eta_for_vendor_status,
@@ -3573,6 +3574,7 @@ def approve_vendor_application(
         route_target_id=str(applicant.id),
         image_key="bag",
     )
+    tell_account_changed(db, applicant.id)
     db.commit()
     db.refresh(application)
     if store:
@@ -3661,6 +3663,7 @@ def reject_vendor_application(
         route_target_id=str(application.user.id),
         image_key="bag",
     )
+    tell_account_changed(db, application.user.id)
     db.commit()
     db.refresh(application)
 
