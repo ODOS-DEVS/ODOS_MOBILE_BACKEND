@@ -210,18 +210,19 @@ def create_vendor_flash_sale_nomination(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="That flash sale has ended. Choose another one.",
             )
-        waiting = db.scalar(
-            select(FlashSaleNomination.id).where(
-                FlashSaleNomination.event_id == event.id,
-                FlashSaleNomination.product_id == product.id,
-                FlashSaleNomination.status == "pending",
-            )
+
+    waiting = db.scalar(
+        select(FlashSaleNomination.id).where(
+            FlashSaleNomination.event_id == payload.event_id,
+            FlashSaleNomination.product_id == product.id,
+            FlashSaleNomination.status == "pending",
         )
-        if waiting:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="You have already put this product forward for this sale. It is waiting for review.",
-            )
+    )
+    if waiting:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You have already put this product forward for this sale. It is waiting for review.",
+        )
 
     if payload.proposed_price is not None and payload.proposed_price >= product.price:
         raise HTTPException(

@@ -160,7 +160,7 @@ def _get_vendor_voucher(db: Session, user: User, voucher_id: str) -> Voucher:
     except (TypeError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That store promotion was not found.",
+            detail="That voucher is no longer in your shop.",
         ) from exc
 
     voucher = db.scalar(
@@ -175,7 +175,7 @@ def _get_vendor_voucher(db: Session, user: User, voucher_id: str) -> Voucher:
     if not voucher:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That store promotion was not found.",
+            detail="That voucher is no longer in your shop.",
         )
     return voucher
 

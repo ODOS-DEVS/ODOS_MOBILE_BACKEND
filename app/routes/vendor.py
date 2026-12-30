@@ -33,6 +33,7 @@ from app.controllers.store_section_controller import (
     set_section_cover,
     update_vendor_section,
 )
+from app.controllers.vendor.campaigns import _serialize_vendor_voucher as serialize_vendor_voucher
 from app.controllers.vendor.insights import fetch_vendor_insights, fetch_vendor_order_summary
 from app.controllers.vendor.refunds import list_vendor_refunds
 from app.controllers.vendor_controller import (
@@ -86,16 +87,18 @@ from app.controllers.vendor_fleet_controller import (
     revoke_vendor_rider_invite,
 )
 from app.controllers.wallet_controller import (
+    _serialize_vendor_withdrawal_request as serialize_withdrawal_request,
     create_vendor_withdrawal_request,
     fetch_vendor_wallet,
     list_vendor_payout_institutions,
     update_vendor_payout_details,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import limit_voucher_gift
 from app.helpers.request_models import validated
-from app.models import User
+from app.models import User, VendorWithdrawalRequest, Voucher
 from app.models.inventory import MAX_STOCK
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
 from app.schemas.catalog import (
@@ -499,8 +502,13 @@ def post_vendor_wallet_withdrawal(
     payload: VendorWithdrawalCreate,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_vendor_withdrawal_request(db, current_user, payload)
+    made = idempotency.create_once(
+        db, VendorWithdrawalRequest, "vendor-withdrawal", current_user.id, idempotency_key,
+        lambda: create_vendor_withdrawal_request(db, current_user, payload),
+    )
+    return serialize_withdrawal_request(db.get(VendorWithdrawalRequest, made.id))
 
 
 @router.get("/products", response_model=list[VendorProductRead])
@@ -555,8 +563,6 @@ async def add_vendor_product(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     # A retried create returns the product the first attempt made (A5-R6).
-    from app.core import idempotency
-
     # Kept apart from `current_user`, which can't be read once a save has failed.
     seller_id = current_user.id
     earlier = idempotency.claim("vendor-product", seller_id, idempotency_key)
@@ -812,8 +818,13 @@ def post_vendor_voucher(
     payload: VendorVoucherUpsert,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_vendor_voucher(db, current_user, payload)
+    made = idempotency.create_once(
+        db, Voucher, "vendor-voucher", current_user.id, idempotency_key,
+        lambda: create_vendor_voucher(db, current_user, payload),
+    )
+    return serialize_vendor_voucher(db.get(Voucher, made.id))
 
 
 @router.patch("/vouchers/{voucher_id}", response_model=VendorVoucherRead)
