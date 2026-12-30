@@ -1163,6 +1163,9 @@ def create_return_request(
             detail="Return quantity cannot be greater than the delivered quantity.",
         )
 
+    # One request at a time for this line, so a double tap can't ask for it twice.
+    db.execute(select(OrderItem.id).where(OrderItem.id == order_item.id).with_for_update())
+
     # A rejected request never consumed any of the item's returnable quantity,
     # but a completed refund/exchange did — without this, a customer could
     # get qty=2 of a qty=3 item refunded, then request qty=3 all over again.

@@ -1,8 +1,10 @@
 """Loyalty rewards service for managing points and tiers."""
 
+import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models import LoyaltyAccount, LoyaltyTransaction, Order, User
@@ -48,23 +50,21 @@ MIN_REDEEMABLE_POINTS = POINTS_PER_GHS_REDEEMED
 
 
 def get_or_create_loyalty_account(db: Session, user: User) -> LoyaltyAccount:
-    """Get or create a loyalty account for a user."""
-    account = db.scalar(
-        select(LoyaltyAccount).where(LoyaltyAccount.user_id == user.id)
+    """Get or create a loyalty account for a user.
+
+    Never commits: a delivery being settled holds its order locked while it
+    comes through here, and a commit would let go of it half way.
+    """
+    find = select(LoyaltyAccount).where(LoyaltyAccount.user_id == user.id)
+    account = db.scalar(find)
+    if account:
+        return account
+    db.execute(
+        pg_insert(LoyaltyAccount)
+        .values(id=uuid.uuid4(), user_id=user.id, tier_level="bronze", total_points=0, lifetime_spend=0.0)
+        .on_conflict_do_nothing(index_elements=["user_id"])
     )
-
-    if not account:
-        account = LoyaltyAccount(
-            user_id=user.id,
-            tier_level="bronze",
-            total_points=0,
-            lifetime_spend=0.0,
-        )
-        db.add(account)
-        db.commit()
-        db.refresh(account)
-
-    return account
+    return db.scalar(find)
 
 
 def _lock_loyalty_account(db: Session, user_id) -> LoyaltyAccount | None:

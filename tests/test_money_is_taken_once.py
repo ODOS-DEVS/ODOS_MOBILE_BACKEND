@@ -463,3 +463,34 @@ def test_a_topup_already_in_the_wallet_is_only_marked_paid(db, topup, monkeypatc
     assert wallets._reconcile_wallet_topup(db, row) == "paid"
     db.refresh(wallet)
     assert wallet.available_balance == 100.0
+
+
+def test_cancelling_the_rest_refunds_only_the_rest(db, make_user):
+    from app.models.order import OrderPackage
+    from app.services.refund_service import quote_refund
+
+    first, second = make_user(role="vendor"), make_user(role="vendor")
+    order = Order(
+        order_number=f"ORD-{uuid.uuid4().hex[:8]}", user_id=make_user().id, subtotal_amount=300, shipping_amount=34,
+        total_amount=334, address_full_name="T", address_phone="0244000001", address_street="1", address_city="Accra",
+        address_region="Greater Accra", payment_type="wallet", payment_label="Wallet", payment_status="paid",
+    )
+    for vendor, price, fee, number in ((first, 100, 15, 1), (second, 200, 19, 2)):
+        order.items.append(OrderItem(
+            product_id="p", title="P", quantity=1, unit_price=price, line_total=price, vendor_user_id=vendor.id,
+        ))
+        order.packages.append(OrderPackage(vendor_user_id=vendor.id, package_number=number, delivery_fee=fee))
+    db.add(order)
+    db.flush()
+    db.add(OrderRefund(reference=f"R-{uuid.uuid4().hex[:8]}", order_id=order.id, vendor_user_id=first.id, amount=115,
+                       items_amount=100, delivery_amount=15, status="successful"))
+    db.flush()
+    quote = quote_refund(db, order)
+    assert (quote.items_amount, quote.delivery_amount, quote.amount) == (200, 19, 219)
+
+
+def test_a_first_loyalty_account_does_not_end_the_delivery_half_way(db, make_user, monkeypatch):
+    from app.services.loyalty_service import get_or_create_loyalty_account
+
+    monkeypatch.setattr(db, "commit", lambda: pytest.fail("committed"))
+    assert get_or_create_loyalty_account(db, make_user()).total_points == 0
