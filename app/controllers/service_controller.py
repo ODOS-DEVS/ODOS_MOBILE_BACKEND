@@ -45,6 +45,7 @@ from app.models.service import (
     ServiceQuotationAttachment,
     ServiceReview,
 )
+from app.services.image_host_policy import own_picture
 from app.services.media_service import (
     remove_media_file,
     save_chat_attachment_upload,
@@ -859,7 +860,7 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
     store.provider_service_areas = payload.service_areas
     store.provider_location_modes = payload.location_modes
     store.provider_credentials = payload.credentials
-    store.provider_portfolio_urls = payload.portfolio_urls
+    store.provider_portfolio_urls = [url for url in payload.portfolio_urls if own_picture(url)]
 
     store.provider_applied_at = datetime.now(UTC)
     store.provider_rejection_reason = None
@@ -2244,7 +2245,7 @@ def create_team_member(db: Session, payload, user: User) -> ProviderTeamMember:
         role_title=payload.role_title,
         phone_number=payload.phone_number,
         email=payload.email,
-        avatar_url=payload.avatar_url,
+        avatar_url=own_picture(payload.avatar_url),
         specialties=payload.specialties or None,
         is_public=payload.is_public,
         is_active=payload.is_active,
@@ -2262,7 +2263,7 @@ def update_team_member(db: Session, member_id: str, payload, user: User) -> Prov
     member.role_title = payload.role_title
     member.phone_number = payload.phone_number
     member.email = payload.email
-    member.avatar_url = payload.avatar_url
+    member.avatar_url = own_picture(payload.avatar_url)
     member.specialties = payload.specialties or None
     member.is_public = payload.is_public
     member.is_active = payload.is_active

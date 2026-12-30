@@ -376,6 +376,13 @@ def limit_voucher_code(user: User) -> None:
     )
 
 
+def limit_voucher_gift(user: User) -> None:
+    """The answer says whether an email address has an account."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("vouchers:gift:user", str(user.id), 30, 3600)]
+    )
+
+
 def limit_profile_photo(user: User) -> None:
     enforce_rate_limits_with_memory_fallback(
         [RateLimitRule("auth:photo:user", str(user.id), 20, 3600)]

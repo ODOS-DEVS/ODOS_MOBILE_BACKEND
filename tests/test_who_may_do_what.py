@@ -17,6 +17,7 @@ from app.models import MerchandisingCampaign, MerchandisingCampaignStore, Store,
 from app.models.admin_rbac import AdminPermissionOverride, AdminRole, AdminRolePermission
 from app.models.user import VendorStatus
 from app.services.admin_rbac_seed import sync_permission_catalogue
+from app.services.image_host_policy import own_picture
 from app.services.realtime_service import realtime_manager
 
 
@@ -164,6 +165,20 @@ def test_a_deactivated_administrator_is_signed_out_everywhere(db, desk, monkeypa
     assert closed == [str(target.id)]
 
 
+def test_a_restart_does_not_hand_access_back(db, desk):
+    """With the last role on the platform removed, the next start gave it back."""
+    from sqlalchemy import delete, func, select
+
+    from app.models.admin_rbac import AdminUserRole
+    from app.services.admin_rbac_bootstrap import bootstrap_admin_rbac
+
+    _, stripped = desk
+    db.execute(delete(AdminUserRole))
+    bootstrap_admin_rbac(db, wait=True)
+    given = db.scalar(select(func.count()).where(AdminUserRole.user_id == stripped.id))
+    assert given == 0
+
+
 # --- uploads and links -----------------------------------------------------
 
 
@@ -209,6 +224,26 @@ def test_a_chat_does_not_load_a_strangers_picture(db, client, make_user):
     )
     assert answer.status_code < 300
     assert answer.json()["product"]["image_url"] is None
+
+
+def test_a_team_photo_is_only_ever_one_of_ours():
+    assert own_picture("https://evil.example/track.gif") is None
+    ours = "https://res.cloudinary.com/odos/image/upload/v1/a.jpg"
+    assert own_picture(ours) == ours
+
+
+def test_gifting_vouchers_cannot_be_used_to_look_up_accounts(monkeypatch):
+    from app.core import rate_limit
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(rate_limit, "enforce_rate_limits", lambda rules: False)
+    seller = SimpleNamespace(id=uuid.uuid4())
+    for _ in range(30):
+        rate_limit.limit_voucher_gift(seller)
+    with pytest.raises(HTTPException) as caught:
+        rate_limit.limit_voucher_gift(seller)
+    assert caught.value.status_code == 429
 
 
 @pytest.mark.parametrize(

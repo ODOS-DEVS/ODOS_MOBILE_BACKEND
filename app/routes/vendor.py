@@ -93,6 +93,7 @@ from app.controllers.wallet_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import limit_voucher_gift
 from app.helpers.request_models import validated
 from app.models import User
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
@@ -823,6 +824,7 @@ def post_vendor_voucher_gift(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    limit_voucher_gift(current_user)
     return gift_vendor_voucher(db, current_user, voucher_id, payload)
 
 
