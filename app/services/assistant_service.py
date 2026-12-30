@@ -109,8 +109,9 @@ Deep links — use suggested_actions with optional params for one-tap navigation
 - Returns: route "/screens/profileScreens/Account/Returns"
 - Deals: route "/screens/deals"
 - Search: route "/screens/search"
+- Services to book (home, beauty, repairs and more): route "/screens/services"
 - Store page: route "/screens/stores/[id]", params {"id": "<store_id>", "title": "<store_name>"}
-- Store chat: route "/screens/productDetails/chat/[vendorId]", params {"vendorId": "<uuid>", "vendorName": "Store name"}
+- Store chat: route "/screens/productDetails/chat/[vendorId]", params {"vendorId": "<store_id>", "vendorName": "Store name"}
 - Human support: route "/screens/support/chat", params {"subject": "short summary"}
 - Vendor dashboard: route "/vendor/dashboard"
 - Sign in: route "/(root)/(auth)/signin"
@@ -419,12 +420,12 @@ def _fallback_reply(
                 ),
                 AssistantActionRead(label="All orders", route="/screens/profileScreens/orders"),
             ]
-            if snapshot.latest_vendor_user_id:
+            if snapshot.latest_store_id:
                 actions.append(
                     AssistantActionRead(
                         label="Message the shop",
                         route="/screens/productDetails/chat/[vendorId]",
-                        params={"vendorId": snapshot.latest_vendor_user_id},
+                        params={"vendorId": snapshot.latest_store_id},
                     )
                 )
         else:
@@ -486,10 +487,20 @@ def _fallback_reply(
             escalated=True,
         )
 
+    if re.search(r"\b(book|bookings?|appointments?|services)\b", text):
+        return _build_chat_response(
+            reply=(
+                "Open Services, choose one and pick a time. You pay in the app, and ODOS holds the money "
+                "until you confirm the work is done. What you have booked is in your account under Bookings."
+            ),
+            actions=[AssistantActionRead(label="Browse services", route="/screens/services")],
+        )
+
+    log_in = " Log in first for anything about your account." if user is None else ""
     return _build_chat_response(
         reply=(
             "I'm the ODOS Assistant. Ask me about orders, checkout, delivery, vouchers, returns, "
-            "shops, or how to use any part of the app. Log in first for anything about your account."
+            f"shops, or how to use any part of the app.{log_in}"
         ),
         actions=[
             AssistantActionRead(label="FAQ", route="/screens/profileScreens/helpAndSupport/FAQ"),
