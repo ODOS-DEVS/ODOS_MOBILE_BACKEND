@@ -209,20 +209,40 @@ def _format_gateway_response(gateway_response: str | None) -> str | None:
     return f"{cleaned}."
 
 
+#: What a provider's bare status word means to the person who was paying. KutanaPay
+#: answers with nothing but the word, and "failed." is not an explanation.
+_STATUS_WORD_MESSAGES = {
+    **dict.fromkeys(
+        ("failed", "rejected", "declined", "reversed"),
+        "Your payment didn't go through, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("cancelled", "canceled", "abandoned"),
+        "The payment was cancelled, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("expired", "timeout"),
+        "The payment wasn't approved in time, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("pending", "processing", "created", "ongoing", "queued"),
+        "We're still waiting for this payment to be confirmed.",
+    ),
+}
+
+
 def _unsuccessful_payment_message(
     *,
     payment_status: str,
     gateway_response: str | None,
 ) -> str:
-    formatted_gateway_response = _format_gateway_response(gateway_response)
-    if payment_status == "cancelled":
-        return formatted_gateway_response or "Payment was cancelled before completion."
-    if payment_status == "pending":
-        return (
-            formatted_gateway_response
-            or "We're still waiting for Paystack to finish confirming this payment."
-        )
-    return formatted_gateway_response or "This payment did not complete successfully."
+    """The provider's own explanation when it gave one, otherwise ours."""
+    said = _format_gateway_response(gateway_response)
+    if said:
+        return _STATUS_WORD_MESSAGES.get(said.rstrip(".").strip().lower(), said)
+    if payment_status in {"cancelled", "pending"}:
+        return _STATUS_WORD_MESSAGES[payment_status]
+    return _STATUS_WORD_MESSAGES["failed"]
 
 
 #: An order in one of these states was closed before its payment landed.
