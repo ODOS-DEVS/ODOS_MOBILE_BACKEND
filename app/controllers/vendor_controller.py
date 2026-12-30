@@ -541,7 +541,19 @@ def _matching_vendor_items(db: Session, user: User, order: Order) -> list:
     return matching_items
 
 
-def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, float | bool | str | None]:
+def _settled_order_ids(db: Session, user: User, order_ids: list) -> set:
+    return set(
+        db.scalars(
+            select(VendorWalletTransaction.order_id).where(
+                VendorWalletTransaction.vendor_user_id == user.id,
+                VendorWalletTransaction.order_id.in_(order_ids),
+                VendorWalletTransaction.kind == "sale_settlement",
+            )
+        )
+    )
+
+
+def _order_earnings_fields(user: User, order: Order, settled_ids: set) -> dict[str, float | bool | str | None]:
     allocation = vendor_allocation_map(order, vendor_scope={user.id}).get(user.id)
     if not allocation:
         return {
@@ -552,20 +564,11 @@ def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, f
             "currency": "GHS",
         }
 
-    is_settled = bool(
-        db.scalar(
-            select(VendorWalletTransaction.id).where(
-                VendorWalletTransaction.vendor_user_id == user.id,
-                VendorWalletTransaction.order_id == order.id,
-                VendorWalletTransaction.kind == "sale_settlement",
-            )
-        )
-    )
     return {
         "gross_amount": allocation["gross_amount"],
         "commission_amount": allocation["commission_amount"],
         "net_amount": allocation["net_amount"],
-        "is_settled": is_settled,
+        "is_settled": order.id in settled_ids,
         "currency": "GHS",
     }
 
@@ -643,13 +646,15 @@ def vendor_delivery_summaries(
 
 
 def _serialize_vendor_order(
-    db: Session, user: User, order: Order, delivery_map: dict | None = None
+    db: Session, user: User, order: Order, delivery_map: dict | None = None, settled_ids: set | None = None
 ) -> VendorOrderRead | None:
     matching_items = _matching_vendor_items(db, user, order)
     if not matching_items:
         return None
 
-    earnings = _order_earnings_fields(db, user, order)
+    if settled_ids is None:
+        settled_ids = _settled_order_ids(db, user, [order.id])
+    earnings = _order_earnings_fields(user, order, settled_ids)
 
     # A vendor sees their own package's state, never the order roll-up. On a
     # shared order the roll-up reports the *slowest* shop, so showing it here
@@ -784,8 +789,9 @@ def list_vendor_orders_payloads(
     )
 
     payloads: list[VendorOrderRead] = []
-    # Batched: one lookup for every order's delivery, not one per order.
-    delivery_map = vendor_delivery_summaries(db, user, [order.id for order in orders])
+    # Batched: one lookup for every order's delivery and payout, not one per order.
+    delivery_map = vendor_delivery_summaries(db, user, order_ids)
+    settled_ids = _settled_order_ids(db, user, order_ids)
     for order in orders:
         if (
             not include_unfulfillable
@@ -794,7 +800,7 @@ def list_vendor_orders_payloads(
             and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
         ):
             continue
-        payload = _serialize_vendor_order(db, user, order, delivery_map)
+        payload = _serialize_vendor_order(db, user, order, delivery_map, settled_ids)
         if payload:
             payloads.append(payload)
 
