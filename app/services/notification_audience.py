@@ -70,6 +70,7 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "booking_request",
         "booking_earning",
         "booking_released",
+        "booking_review",
     }
 )
 

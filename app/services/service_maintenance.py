@@ -24,7 +24,8 @@ def process_services_maintenance() -> None:
     """Entry point for the scheduler. Owns its session."""
 
     from app.core.database import SessionLocal
-    from app.services.service_booking_service import expire_stale_bookings
+    from app.services.service_booking_service import expire_overdue_bookings
+    from app.services.service_notifications import notify_booking_expired
     from app.services.service_quotation_service import expire_stale_quotations
 
     db = SessionLocal()
@@ -32,10 +33,13 @@ def process_services_maintenance() -> None:
         now = datetime.now(UTC)
 
         try:
-            expired_bookings = expire_stale_bookings(db, now=now)
+            expired_bookings = expire_overdue_bookings(db, now=now)
+            db.commit()
+            for booking in expired_bookings:
+                notify_booking_expired(db, booking)
             db.commit()
             if expired_bookings:
-                logger.info("Expired %s unpaid bookings", expired_bookings)
+                logger.info("Expired %s bookings", len(expired_bookings))
         except Exception:
             db.rollback()
             logger.exception("Failed expiring stale bookings")

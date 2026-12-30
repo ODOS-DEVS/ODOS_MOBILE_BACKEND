@@ -9,8 +9,17 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 import uuid
 from datetime import date, datetime, time
 from enum import Enum
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app.models.service import (
     BOOKING_TYPES,
@@ -19,12 +28,24 @@ from app.models.service import (
     PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
 )
-from app.schemas.money import PriceIn
+from app.schemas.money import PriceIn, parse_price
 from app.services.finance_math import MAX_AMOUNT
 from app.services.service_disputes import (
     DISPUTE_OUTCOMES_SOUGHT,
     DISPUTE_REASONS,
 )
+
+
+def _cedis_or_free(value: float) -> float:
+    return parse_price(value) or 0.0 if value else 0.0
+
+
+#: A listing's own price: whole pesewas up to what a payment can hold. Nothing is allowed, for free work.
+ListPrice = Annotated[float, Field(ge=0), AfterValidator(_cedis_or_free)]
+#: One line someone typed. Spaces around it don't count towards its length.
+Words = Annotated[str, StringConstraints(strip_whitespace=True)]
+Line = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
+TWO_WEEKS = 60 * 24 * 14
 
 # --------------------------------------------------------------------------
 # Categories
@@ -112,14 +133,14 @@ class ServicePackageWrite(BaseModel):
     a price and an offer.
     """
 
-    title: str = Field(min_length=2, max_length=140)
+    title: Words = Field(min_length=2, max_length=140)
     description: str | None = Field(default=None, max_length=1000)
-    price: float = Field(ge=0)
+    price: ListPrice
     #: Stored in minutes, written by the UI as "half a day". Optional: plenty
     #: of work has no predictable length.
-    duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 14)
+    duration_minutes: int | None = Field(default=None, gt=0, le=TWO_WEEKS)
     #: What the customer gets, one line each.
-    inclusions: list[str] = Field(default_factory=list, max_length=20)
+    inclusions: list[Line] = Field(default_factory=list, max_length=20)
     #: Smallest order: fifty plates, ten shirts.
     min_quantity: int = Field(default=1, ge=1, le=10_000)
     is_active: bool = True
@@ -133,9 +154,9 @@ class ServiceAddonWrite(BaseModel):
     taken more than once, and adds its own time to the job.
     """
 
-    title: str = Field(min_length=2, max_length=140)
+    title: Words = Field(min_length=2, max_length=140)
     description: str | None = Field(default=None, max_length=1000)
-    price: float = Field(ge=0)
+    price: ListPrice
     duration_minutes: int = Field(default=0, ge=0, le=60 * 24)
     max_quantity: int = Field(default=1, ge=1, le=100)
     is_active: bool = True
@@ -381,19 +402,19 @@ class ServiceWrite(BaseModel):
     public catalogue by setting a field.
     """
 
-    title: str = Field(min_length=3, max_length=255)
+    title: Words = Field(min_length=3, max_length=255)
     summary: str | None = Field(default=None, max_length=300)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=10_000)
     category_id: str | None = None
     subcategory_id: str | None = None
     pricing_model: str = "fixed"
     booking_type: str = "request"
     payment_timing: str = "upfront"
-    base_price: float = Field(default=0.0, ge=0)
-    duration_minutes: int | None = Field(default=None, gt=0)
+    base_price: ListPrice = 0.0
+    duration_minutes: int | None = Field(default=None, gt=0, le=TWO_WEEKS)
     buffer_minutes: int = Field(default=0, ge=0, le=240)
     location_modes: list[str] | None = None
-    service_areas: list[str] | None = None
+    service_areas: list[Line] | None = Field(default=None, max_length=40)
     lead_time_hours: int = Field(default=2, ge=0, le=720)
     max_advance_days: int = Field(default=60, ge=1, le=365)
     requirements_note: str | None = None
@@ -468,6 +489,16 @@ class AvailabilityExceptionWrite(BaseModel):
     note: str | None = Field(default=None, max_length=255)
     #: Null closes the date for every service the store runs.
     service_id: str | None = None
+
+    @model_validator(mode="after")
+    def hours_make_sense(self) -> "AvailabilityExceptionWrite":
+        if not self.is_available:
+            return self
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Give both an opening and a closing time.")
+        if self.start_time and self.end_time and self.end_time <= self.start_time:
+            raise ValueError("Closing time must be after opening time.")
+        return self
 
     @field_validator("service_id")
     @classmethod
@@ -587,7 +618,7 @@ class BookingStatusEventRead(BaseModel):
 class TeamMemberWrite(BaseModel):
     """What a provider sends when adding or editing someone on their team."""
 
-    full_name: str = Field(min_length=2, max_length=160)
+    full_name: Words = Field(min_length=2, max_length=160)
     role_title: str | None = Field(default=None, max_length=120)
     phone_number: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=255)
@@ -597,7 +628,7 @@ class TeamMemberWrite(BaseModel):
     #: provider's decision, not a side effect of adding them to a rota.
     is_public: bool = False
     is_active: bool = True
-    sort_order: int = 0
+    sort_order: int = Field(default=0, ge=0, le=9_999)
 
     @field_validator("role_title", "phone_number", "email", "avatar_url", mode="before")
     @classmethod
@@ -1121,13 +1152,13 @@ class ServiceReviewRead(BaseModel):
 class QuotationRequestWrite(BaseModel):
     """A customer describing a job. No price — that is what they are asking."""
 
-    brief: str = Field(min_length=10, max_length=4000)
+    brief: Words = Field(min_length=10, max_length=4000)
     preferred_date: date | None = None
     location_mode: str | None = None
     location_city: str | None = Field(default=None, max_length=120)
     #: Optional, and deliberately not a cap on the quote. A provider who knows
     #: the budget can propose the job that fits it instead of guessing high.
-    budget_amount: float | None = Field(default=None, ge=0)
+    budget_amount: float | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     #: The tier the customer was looking at when they asked. "Like your
     #: Standard but for two rooms" is the commonest shape of enquiry there is.
     package_id: uuid.UUID | None = None
@@ -1151,11 +1182,13 @@ class QuotationSendWrite(BaseModel):
     # rounded to 0.00 after the > 0 check and could never be accepted (BIZ-043).
     amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
-    estimated_duration_minutes: int | None = Field(default=None, gt=0)
+    estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
     validity_days: int | None = Field(default=None, ge=1, le=90)
 
 
 class QuotationAcceptWrite(BaseModel):
+    #: The price on the accepting side's screen. Refused if it has moved since.
+    amount: float | None = None
     start_at: datetime | None = None
     location_address: str | None = Field(default=None, max_length=500)
     customer_note: str | None = Field(default=None, max_length=2000)

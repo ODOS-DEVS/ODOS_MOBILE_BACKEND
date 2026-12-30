@@ -45,6 +45,10 @@ class AvailabilityError(ValueError):
     """The requested time cannot be offered."""
 
 
+class TimeTakenError(AvailabilityError):
+    """Somebody else holds it. Another time will do, unlike the other refusals."""
+
+
 @dataclass(frozen=True)
 class Slot:
     start_at: datetime
@@ -104,13 +108,17 @@ def _windows_for_day(
         )
     ).all()
 
-    return [
-        (
-            datetime.combine(day, rule.start_time, tzinfo=tz),
-            datetime.combine(day, rule.end_time, tzinfo=tz),
-        )
+    # Hours that touch or overlap are one opening, or the same time is offered twice.
+    windows: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(
+        (datetime.combine(day, rule.start_time, tzinfo=tz), datetime.combine(day, rule.end_time, tzinfo=tz))
         for rule in rules
-    ]
+    ):
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+    return windows
 
 
 def _busy_periods(
@@ -254,6 +262,6 @@ def assert_slot_bookable(
     candidate = Slot(start_local, end_local)
     for busy_start, busy_end in _busy_periods(db, service, start_local, end_local):
         if candidate.overlaps(busy_start, busy_end):
-            raise AvailabilityError("That time has just been taken.")
+            raise TimeTakenError("That time has just been taken.")
 
     return end_local

@@ -13,11 +13,12 @@ inbound.
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -29,6 +30,7 @@ from app.models.service import (
 )
 from app.services.service_availability import (
     AvailabilityError,
+    TimeTakenError,
     assert_lead_time_respected,
     assert_slot_bookable,
 )
@@ -150,6 +152,32 @@ def _requires_payment_before_confirming(booking: Booking) -> bool:
     return (booking.amount_paid or 0) <= 0
 
 
+#: How long before the agreed time a provider may say the work has begun.
+EARLIEST_START = timedelta(hours=12)
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _assert_timely(booking: Booking, to_status: str, now: datetime) -> None:
+    """A provider can't accept a time that has gone, or start work days early.
+
+    Starting takes the customer's own cancellation away, so it can't be done
+    the moment they pay for a job next week.
+    """
+    start = booking.scheduled_start_at
+    if start is None:
+        return
+    start = _aware(start)
+    if booking.status == "pending_provider" and to_status in ("pending_payment", "confirmed") and start <= now:
+        raise BookingTransitionError(
+            "The time they asked for has passed. Decline this request and agree a new time with them."
+        )
+    if to_status == "in_progress" and start - now > EARLIEST_START:
+        raise BookingTransitionError("It's too early to start this one. You can start it on the day.")
+
+
 def record_status_change(
     db: Session,
     booking: Booking,
@@ -186,6 +214,9 @@ def record_status_change(
             "This booking has not been paid for. Accept it and ask the customer "
             "to pay, and it confirms itself once the payment lands."
         )
+
+    if actor_role == "provider":
+        _assert_timely(booking, to_status, datetime.now(UTC))
 
     # Work cannot be finished before it was due to start (BIZ-011, D6).
     # Completion starts the escrow's grace clock, so a provider marking a
@@ -228,7 +259,9 @@ def record_status_change(
         # An accepted request now holds its slot against a payment, so it gets
         # the same payment window as an instant booking. Without one it was
         # never expired and held the slot for good (BIZ-031, D15).
-        booking.payment_deadline_at = payment_deadline_from(now, customer_present=False)
+        booking.payment_deadline_at = payment_deadline_from(
+            now, customer_present=False, start_at=booking.scheduled_start_at
+        )
     elif to_status == "confirmed":
         booking.confirmed_at = now
         # The slot is held on its own merit now, not by a payment timer.
@@ -300,6 +333,8 @@ def validate_booking_start(
                 duration_minutes=duration_minutes,
                 now=now,
             )
+        except TimeTakenError as exc:
+            raise SlotTakenError(str(exc)) from exc
         except AvailabilityError as exc:
             raise BookingError(str(exc)) from exc
     elif start_at is not None:
@@ -322,6 +357,12 @@ def validate_booking_start(
     return scheduled_end
 
 
+def lock_pair(db: Session, what: str, one: object, other: object) -> None:
+    """Hold everyone else doing the same thing for the same two until this commits."""
+    digest = hashlib.blake2b(f"{what}:{one}:{other}".encode(), digest_size=8).digest()
+    db.execute(select(func.pg_advisory_xact_lock(int.from_bytes(digest, "big", signed=True))))
+
+
 def assert_unpaid_hold_cap(
     db: Session,
     *,
@@ -341,13 +382,7 @@ def assert_unpaid_hold_cap(
     zero and three got through (BIZ-012 reopen). The lock is held until the
     caller commits.
     """
-    import hashlib
-
-    digest = hashlib.blake2b(
-        f"booking-hold:{customer_user_id}:{provider_user_id}".encode(), digest_size=8
-    ).digest()
-    key = int.from_bytes(digest, "big", signed=True)
-    db.execute(select(func.pg_advisory_xact_lock(key)))
+    lock_pair(db, "booking-hold", customer_user_id, provider_user_id)
 
     open_holds = int(
         db.scalar(
@@ -377,18 +412,22 @@ def assert_unpaid_hold_cap(
 ACCEPTED_BY_PROVIDER_PAYMENT_WINDOW = timedelta(hours=24)
 
 
-def payment_deadline_from(now: datetime | None = None, *, customer_present: bool = True) -> datetime:
+def payment_deadline_from(
+    now: datetime | None = None, *, customer_present: bool = True, start_at: datetime | None = None
+) -> datetime:
     """When an unpaid booking lets go of its slot.
 
     20 minutes when the customer has just booked and is at checkout; 24 hours
-    when the provider's acceptance is what made it payable.
+    when the provider's acceptance is what made it payable. Never later than
+    the work itself, which can't be paid for once its time has passed.
     """
     window = (
         timedelta(minutes=PAYMENT_WINDOW_MINUTES)
         if customer_present
         else ACCEPTED_BY_PROVIDER_PAYMENT_WINDOW
     )
-    return (now or datetime.now(UTC)) + window
+    deadline = (now or datetime.now(UTC)) + window
+    return min(deadline, _aware(start_at)) if start_at else deadline
 
 
 def create_booking(
@@ -509,7 +548,7 @@ def create_booking(
         commission_amount=quote.commission_amount,
         provider_net_amount=quote.provider_net_amount,
         pricing_breakdown=quote.breakdown,
-        payment_deadline_at=payment_deadline_from(now) if status == "pending_payment" else None,
+        payment_deadline_at=payment_deadline_from(now, start_at=request.start_at) if status == "pending_payment" else None,
     )
     db.add(booking)
     db.flush()  # surface the overlap constraint here, not at commit
@@ -691,21 +730,44 @@ def mark_paid(
 
 
 def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
-    """Release slots held by unpaid bookings past their deadline.
+    """How many bookings `expire_overdue_bookings` closed."""
+    return len(expire_overdue_bookings(db, now=now))
+
+
+def expire_overdue_bookings(db: Session, *, now: datetime | None = None) -> list[Booking]:
+    """Close unpaid bookings past their deadline, and requests nobody answered in time.
 
     Opening a booking screen must not reserve a slot indefinitely; this is
-    what makes `payment_deadline_at` mean anything. Returns how many were
-    expired so a scheduled task can log it.
+    what makes `payment_deadline_at` mean anything. A request whose time has
+    come and gone would otherwise wait on the provider for good.
+
+    Rows someone is paying for or answering right now are left for the next
+    round, and re-read once locked.
     """
 
     moment = now or datetime.now(UTC)
     stale = db.scalars(
-        select(Booking).where(
-            Booking.status == "pending_payment",
-            Booking.payment_deadline_at.is_not(None),
-            Booking.payment_deadline_at < moment,
+        select(Booking)
+        .where(
+            or_(
+                and_(Booking.status == "pending_payment", Booking.payment_deadline_at < moment),
+                and_(
+                    Booking.status == "pending_provider",
+                    or_(
+                        Booking.scheduled_start_at < moment,
+                        and_(
+                            Booking.scheduled_start_at.is_(None),
+                            # Accra keeps UTC all year.
+                            Booking.preferred_date < moment.astimezone(UTC).date(),
+                        ),
+                    ),
+                ),
+            )
         )
+        .with_for_update(of=Booking, skip_locked=True)
+        .execution_options(populate_existing=True)
     ).all()
+    expired: list[Booking] = []
 
     from sqlalchemy import update
 
@@ -721,8 +783,9 @@ def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
             booking,
             to_status="expired",
             actor_role="system",
-            note="Payment window elapsed",
+            note="Payment window elapsed" if booking.status == "pending_payment" else "Not answered in time",
         )
+        expired.append(booking)
         # Like orders (D13): the open checkout is closed with the booking. If
         # the money lands anyway, payment confirmation refunds it (BIZ-030).
         db.execute(
@@ -734,4 +797,4 @@ def expire_stale_bookings(db: Session, *, now: datetime | None = None) -> int:
             .values(status="expired", gateway_response="Payment window closed; the booking expired.")
         )
 
-    return len(stale)
+    return expired
