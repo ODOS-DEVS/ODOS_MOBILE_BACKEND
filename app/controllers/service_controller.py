@@ -624,6 +624,9 @@ def transition_booking(
             actor_user_id=current_user.id,
             note=payload.note,
         )
+    except SlotTakenError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except BookingTransitionError as exc:
         raise _bad_request(str(exc)) from exc
 
@@ -1407,6 +1410,18 @@ def list_provider_bookings(
     if status_filter:
         stmt = stmt.where(Booking.status == status_filter)
     return list(db.scalars(stmt))
+
+
+def get_working_style(db: Session, current_user: User) -> Store:
+    return _provider_store(db, current_user)
+
+
+def set_working_style(db: Session, works_alone: bool, current_user: User) -> Store:
+    """One person, or a team. Bookings already made stay as they are."""
+    store = _provider_store(db, current_user)
+    store.works_alone = works_alone
+    db.commit()
+    return store
 
 
 def list_availability_rules(

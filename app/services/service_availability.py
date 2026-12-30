@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from app.models.catalog import Store
 from app.models.service import (
     BLOCKING_BOOKING_STATUSES,
     Booking,
@@ -121,14 +122,24 @@ def _windows_for_day(
     return windows
 
 
+def works_alone(db: Session, store_id: str) -> bool:
+    return bool(db.scalar(select(Store.works_alone).where(Store.id == store_id)))
+
+
 def _busy_periods(
     db: Session, service: Service, window_start: datetime, window_end: datetime
 ) -> list[tuple[datetime, datetime]]:
-    """Time already held by bookings that block the calendar."""
+    """Time already held by bookings that block the calendar: this service's,
+    or every service's when one person does them all."""
 
+    whose = (
+        Booking.store_id == service.store_id
+        if works_alone(db, service.store_id)
+        else Booking.service_id == service.id
+    )
     rows = db.execute(
         select(Booking.scheduled_start_at, Booking.scheduled_end_at).where(
-            Booking.service_id == service.id,
+            whose,
             Booking.status.in_(BLOCKING_BOOKING_STATUSES),
             Booking.scheduled_start_at.is_not(None),
             Booking.scheduled_end_at.is_not(None),

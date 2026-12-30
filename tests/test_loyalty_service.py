@@ -97,8 +97,8 @@ def test_points_are_not_awarded_twice_for_one_order():
 def test_bronze_earns_one_point_per_cedi_of_goods():
     db = MagicMock()
     account = _account()
-    # First scalar: the idempotency probe (None). Second: the account.
-    db.scalar.side_effect = [None, account]
+    # In turn: already earned (None), refunded so far, the account.
+    db.scalar.side_effect = [None, 0, account]
     order = _order(subtotal=250.0)
 
     earned = award_order_loyalty_points(db, order)
@@ -111,7 +111,7 @@ def test_bronze_earns_one_point_per_cedi_of_goods():
 def test_gold_multiplier_applies():
     db = MagicMock()
     account = _account(tier="gold")
-    db.scalar.side_effect = [None, account]
+    db.scalar.side_effect = [None, 0, account]
 
     earned = award_order_loyalty_points(db, _order(subtotal=100.0))
 
@@ -121,7 +121,7 @@ def test_gold_multiplier_applies():
 def test_crossing_the_threshold_upgrades_the_tier():
     db = MagicMock()
     account = _account(spend=900.0)
-    db.scalar.side_effect = [None, account]
+    db.scalar.side_effect = [None, 0, account]
 
     award_order_loyalty_points(db, _order(subtotal=200.0))
 
@@ -131,7 +131,7 @@ def test_crossing_the_threshold_upgrades_the_tier():
 
 def test_zero_value_order_earns_nothing():
     db = MagicMock()
-    db.scalar.side_effect = [None, _account()]
+    db.scalar.side_effect = [None, 0, _account()]
 
     assert award_order_loyalty_points(db, _order(subtotal=0.0)) == 0
 
@@ -148,7 +148,7 @@ def test_full_refund_reverses_all_points():
     """Buy, earn, return, keep the rewards — closed."""
     order = _order(subtotal=200.0)
     account = _account(points=200, spend=200.0)
-    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id)
+    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id, metadata_json=None)
 
     db = MagicMock()
     db.scalar.return_value = earn_row
@@ -163,7 +163,7 @@ def test_full_refund_reverses_all_points():
 def test_partial_refund_reverses_proportionally():
     order = _order(subtotal=200.0)
     account = _account(points=200, spend=200.0)
-    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id)
+    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id, metadata_json=None)
 
     db = MagicMock()
     db.scalar.return_value = earn_row
@@ -177,7 +177,7 @@ def test_reversal_never_drives_the_points_negative(monkeypatch):
     """What was already redeemed comes back as money, not as a debt in points."""
     order = _order(subtotal=200.0)
     account = _account(points=30, spend=200.0)  # already redeemed most
-    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id)
+    earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id, metadata_json=None)
     redeemed = []
     monkeypatch.setattr(
         "app.services.loyalty_service._take_back_redeemed_points", lambda _db, _order, points: redeemed.append(points)
@@ -196,7 +196,7 @@ def test_a_returned_order_takes_its_level_back():
     order = _order(subtotal=1000.0)
     account = _account(points=1000, spend=1000.0, tier="silver")
     db = MagicMock()
-    db.scalar.return_value = types.SimpleNamespace(points_amount=1000, account_id=account.id)
+    db.scalar.return_value = types.SimpleNamespace(points_amount=1000, account_id=account.id, metadata_json=None)
     db.get.return_value = account
 
     reverse_order_loyalty_points(db, order, 1000.0)

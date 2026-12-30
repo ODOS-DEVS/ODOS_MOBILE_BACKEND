@@ -3,12 +3,12 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models import LoyaltyAccount, LoyaltyTransaction, Order, User
+from app.models import LoyaltyAccount, LoyaltyTransaction, Order, ReturnRequest, User
 from app.services.money_text import cedis
 
 # Tier configuration (can be moved to database later)
@@ -98,11 +98,12 @@ def _order_goods_subtotal(order: Order) -> float:
     not a base to pay rewards on either. Nor is a part that was cancelled and
     refunded before the order was finished.
     """
-    refunded = sum(
-        float(package.items_subtotal or 0) - float(package.discount_share or 0)
+    cancelled = {
+        package.vendor_user_id: package
         for package in (order.packages or [])
         if package.vendor_status == "cancelled"
-    )
+    }
+    refunded = sum(float(package.items_subtotal or 0) - _discount_on(order, package) for package in cancelled.values())
     subtotal = float(order.subtotal_amount or 0)
     if subtotal > 0:
         return max(0.0, subtotal - float(order.discount_amount or 0) - refunded)
@@ -111,6 +112,28 @@ def _order_goods_subtotal(order: Order) -> float:
     # line items rather than paying out on a zero.
     line_total = sum(float(item.line_total or 0) for item in (order.items or []))
     return max(0.0, line_total - float(order.discount_amount or 0))
+
+
+def _discount_on(order: Order, package) -> float:
+    """What came off this shop's part, whoever paid for it. `discount_share` is only the shop's own."""
+    shares = [
+        item.discount_allocated for item in (order.items or []) if item.vendor_user_id == package.vendor_user_id
+    ]
+    if not shares or None in shares:
+        return float(package.discount_share or 0)
+    return sum(float(share) for share in shares)
+
+
+def _returned_before_finishing(db: Session, order: Order) -> float:
+    """Refunds for goods sent back while another shop's part was still to come."""
+    return float(
+        db.scalar(
+            select(func.coalesce(func.sum(ReturnRequest.refund_amount), 0)).where(
+                ReturnRequest.order_id == order.id, ReturnRequest.status == "refunded"
+            )
+        )
+        or 0
+    )
 
 
 def has_earned_points_for_order(db: Session, order_id) -> bool:
@@ -159,7 +182,7 @@ def award_order_loyalty_points(db: Session, order: Order) -> int:
     if has_earned_points_for_order(db, order.id):
         return 0
 
-    goods = _order_goods_subtotal(order)
+    goods = _order_goods_subtotal(order) - _returned_before_finishing(db, order)
     if goods <= 0:
         return 0
 
@@ -232,7 +255,8 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     if not earn_row:
         return 0
 
-    goods = _order_goods_subtotal(order)
+    # The goods the points were given for, which leaves out anything returned before then.
+    goods = float((earn_row.metadata_json or {}).get("goods_subtotal") or _order_goods_subtotal(order))
     if goods <= 0:
         return 0
 

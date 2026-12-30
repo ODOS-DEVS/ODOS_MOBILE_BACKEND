@@ -45,6 +45,7 @@ from app.controllers.service_controller import (
     get_owned_service,
     get_public_service_detail,
     get_service_slots,
+    get_working_style,
     list_availability_exceptions,
     list_availability_rules,
     list_categories,
@@ -70,6 +71,7 @@ from app.controllers.service_controller import (
     search_services,
     send_provider_quotation,
     set_service_status,
+    set_working_style,
     submit_provider_application,
     transition_booking,
     update_provider_service,
@@ -125,6 +127,7 @@ from app.schemas.service import (
     SlotRead,
     TeamMemberRead,
     TeamMemberWrite,
+    WorkingStyle,
 )
 from app.services.service_quotation_service import can_accept
 
@@ -560,6 +563,23 @@ def post_service(
         raise
     idempotency.remember("vendor-service", seller_id, idempotency_key, created.id)
     return created
+
+
+@vendor_router.get("/working-style", response_model=WorkingStyle)
+def read_working_style(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return get_working_style(db, current_user)
+
+
+@vendor_router.put("/working-style", response_model=WorkingStyle)
+def put_working_style(
+    payload: WorkingStyle,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return set_working_style(db, payload.works_alone, current_user)
 
 
 @vendor_router.get("/{service_id}", response_model=OwnServiceRead)

@@ -476,6 +476,14 @@ class ServiceWrite(BaseModel):
 # Availability
 # --------------------------------------------------------------------------
 
+class WorkingStyle(BaseModel):
+    """Whether one person does every service, so one booking takes the time for all."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    works_alone: bool
+
+
 class AvailabilityRuleWrite(BaseModel):
     weekday: int = Field(ge=0, le=6)
     start_time: ClockTime

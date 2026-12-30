@@ -240,10 +240,7 @@ def _line_is_eligible(
     if eligible_stores and store_id not in eligible_stores:
         return False
 
-    owner_type = getattr(voucher, "owner_type", None) or (
-        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
-    )
-    if owner_type == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
+    if voucher_owner(voucher) == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
         # Vendor vouchers may never discount another store's products.
         if not voucher.store_id or store_id != voucher.store_id:
             return False
@@ -518,6 +515,13 @@ def is_voucher_publicly_listable(voucher: Voucher) -> bool:
     if voucher.availability not in PUBLIC_VOUCHER_AVAILABILITY:
         return False
     return getattr(voucher, "approval_status", APPROVED_VOUCHER_STATUS) == APPROVED_VOUCHER_STATUS
+
+
+def voucher_owner(voucher: Voucher) -> str:
+    """Who made the offer, and so who pays for it: "vendor" or "platform"."""
+    return getattr(voucher, "owner_type", None) or (
+        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
+    )
 
 
 def resolve_voucher_owner_type(

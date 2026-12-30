@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.service import (
+    BLOCKING_BOOKING_STATUSES,
     Booking,
     BookingAddon,
     BookingStatusEvent,
@@ -33,6 +34,7 @@ from app.services.service_availability import (
     TimeTakenError,
     assert_lead_time_respected,
     assert_slot_bookable,
+    works_alone,
 )
 from app.services.service_booking_state import (
     BookingTransitionError,
@@ -217,6 +219,8 @@ def record_status_change(
 
     if actor_role == "provider":
         _assert_timely(booking, to_status, datetime.now(UTC))
+    if booking.status == "pending_provider" and to_status in BLOCKING_BOOKING_STATUSES:
+        _assert_solo_time_free(db, booking)
 
     # Work cannot be finished before it was due to start (BIZ-011, D6).
     # Completion starts the escrow's grace clock, so a provider marking a
@@ -325,6 +329,7 @@ def validate_booking_start(
     if duration_minutes > 0:
         if start_at is None:
             raise BookingError("Choose a date and time.")
+        _hold_solo_calendar(db, service.store_id)
         try:
             scheduled_end = assert_slot_bookable(
                 db,
@@ -355,6 +360,37 @@ def validate_booking_start(
         except AvailabilityError as exc:
             raise BookingError(str(exc)) from exc
     return scheduled_end
+
+
+def _hold_solo_calendar(db: Session, store_id: str) -> bool:
+    """Whether one person does every service here. If so, nobody else can take
+    their time until this commits: the database's own overlap rule only sees
+    one service at a time."""
+    if not works_alone(db, store_id):
+        return False
+    lock_pair(db, "solo-calendar", store_id, "")
+    return True
+
+
+def _assert_solo_time_free(db: Session, booking: Booking) -> None:
+    """A person working alone can't accept two jobs for the same time."""
+    start, end = booking.scheduled_start_at, booking.scheduled_end_at
+    if start is None or end is None or not _hold_solo_calendar(db, booking.store_id):
+        return
+    if db.scalar(
+        select(Booking.id)
+        .where(
+            Booking.store_id == booking.store_id,
+            Booking.id != booking.id,
+            Booking.status.in_(BLOCKING_BOOKING_STATUSES),
+            Booking.scheduled_start_at < end,
+            Booking.scheduled_end_at > start,
+        )
+        .limit(1)
+    ):
+        raise SlotTakenError(
+            "You already have another booking at that time. Decline this one and agree a new time with them."
+        )
 
 
 def lock_pair(db: Session, what: str, one: object, other: object) -> None:

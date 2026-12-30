@@ -1119,6 +1119,13 @@ def get_order(db: Session, user: User, order_id: str) -> Order:
     return order
 
 
+def _part_has_arrived(order: Order, item: OrderItem) -> bool:
+    return order.status not in ("cancelled", "expired", "payment_failed") and any(
+        package.vendor_user_id == item.vendor_user_id and package.delivery_status == "delivered"
+        for package in order.packages
+    )
+
+
 def create_return_request(
     db: Session,
     user: User,
@@ -1127,18 +1134,29 @@ def create_return_request(
 ) -> ReturnRequestRead:
     order = get_order(db, user, order_id)
 
-    if order.status != "delivered":
+    order_item = next(
+        (item for item in order.items if item.id == payload.order_item_id), None
+    )
+    if not order_item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That order item was not found.",
+        )
+
+    # Each shop's part can go back as soon as it is here, whatever the others are doing.
+    if order.status != "delivered" and not _part_has_arrived(order, order_item):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Returns can only be requested after an order has been delivered.",
+            detail="You can return this once it has been delivered.",
         )
 
     # Without a deadline a request can arrive a year later, by which point the
-    # goods, the vendor's settlement and any evidence are long gone. Measured
-    # from delivery, falling back to when the order was placed if a legacy row
-    # has no delivery timestamp.
+    # goods, the vendor's settlement and any evidence are long gone. It runs from
+    # the order's last delivery, as the hold on the shop's earnings does (D14), so
+    # it hasn't started while another shop's part is still to come. A legacy row
+    # with no delivery timestamp counts from when the order was placed.
     window_days = int(settings.return_window_days)
-    if window_days > 0:
+    if window_days > 0 and order.status == "delivered":
         delivered_at = order.delivered_at or order.placed_at or order.created_at
         if delivered_at is not None:
             reference = (
@@ -1154,15 +1172,6 @@ def create_return_request(
                         "window has passed for this order."
                     ),
                 )
-
-    order_item = next(
-        (item for item in order.items if item.id == payload.order_item_id), None
-    )
-    if not order_item:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="That order item was not found.",
-        )
 
     if not order_item.is_returnable:
         raise HTTPException(

@@ -97,10 +97,10 @@ def _apportion_discount(
 def vendor_funded_discount(order: Order) -> float:
     """The part of the order's discount that comes off vendor gross.
 
-    Vouchers are vendor-funded under the standing policy. Platform-funded
-    lines -- today only the loyalty tier discount -- are ODOS's own cost:
-    the customer pays less, the vendor is settled as if the line did not
-    exist, and the difference comes out of ODOS's side of the ledger.
+    A shop pays for its own vouchers. Platform-funded lines -- ODOS's
+    vouchers and the loyalty tier discount -- are ODOS's own cost: the
+    customer pays less, the vendor is settled as if the line did not exist,
+    and the difference comes out of ODOS's side of the ledger.
 
     Derived from the promotion breakdown stored on the order at creation,
     so settlement months later cannot drift from what checkout computed.
