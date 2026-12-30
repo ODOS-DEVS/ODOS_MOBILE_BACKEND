@@ -33,7 +33,6 @@ from app.schemas.chat import (
     SupportChatThreadEnsurePayload,
 )
 from app.services.admin_rbac import has_permission
-from app.services.image_host_policy import own_picture
 from app.services.inventory_service import PLATFORM_STORE_SLUG
 from app.services.media_service import save_chat_attachment_upload
 from app.services.push_service import (
@@ -213,7 +212,7 @@ def _get_store_or_404(db: Session, store_id: str) -> Store:
     if not store:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That store was not found.",
+            detail="That shop was not found.",
         )
     return store
 
@@ -269,7 +268,7 @@ def _get_product_for_store(
     if product.store_id != store.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That product does not belong to the selected store.",
+            detail="That product isn't sold by this shop.",
         )
 
     return product
@@ -300,7 +299,7 @@ def _get_service_for_store(
     if service.store_id != store.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That service does not belong to the selected store.",
+            detail="That service isn't offered by this shop.",
         )
 
     return service
@@ -527,25 +526,24 @@ def ensure_store_chat_thread(
     if not store.vendor_user_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This store is not ready for chat yet.",
+            detail="This shop can't take messages yet.",
         )
 
     if store.vendor_user_id == user.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="You cannot open a shopper chat with your own store.",
+            detail="This is your own shop, so there is nobody to message.",
         )
 
     product = _get_product_for_store(db, store, payload.product_id)
     service = _get_service_for_store(db, store, payload.service_id)
 
-    thread = db.scalar(
-        select(ChatThread).where(
-            ChatThread.customer_user_id == user.id,
-            ChatThread.store_id == store.id,
-            ChatThread.thread_type == ChatThreadType.STORE,
-        )
+    existing = select(ChatThread).where(
+        ChatThread.customer_user_id == user.id,
+        ChatThread.store_id == store.id,
+        ChatThread.thread_type == ChatThreadType.STORE,
     )
+    thread = db.scalar(existing)
 
     block = block_state(db, user.id, store.vendor_user_id)
     if not block.can_message:
@@ -569,25 +567,27 @@ def ensure_store_chat_thread(
     # One thread per customer per store, so the subject is whatever they most
     # recently asked about. Naming one clears the other: a conversation
     # showing both a toaster and a plumbing job tells the vendor neither.
+    # Title and picture come from the listing, never from what was sent, or a
+    # shop could be shown a subject somebody made up.
     if product is not None:
         thread.product_id = product.id
         thread.product_title = product.title
         thread.product_image_url = product.image_url
         thread.service_id = thread.service_title = thread.service_image_url = None
-    elif payload.product_title or payload.product_image_url:
-        thread.product_id = payload.product_id
-        thread.product_title = payload.product_title
-        thread.product_image_url = own_picture(payload.product_image_url)
-        thread.service_id = thread.service_title = thread.service_image_url = None
     elif service is not None:
-        # Title and image taken from the listing, never from the payload: the
-        # client supplies the id and the server says what it is called.
         thread.service_id = service.id
         thread.service_title = service.title
         thread.service_image_url = service.image_url
         thread.product_id = thread.product_title = thread.product_image_url = None
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Opened twice at once: the other one won, and it is the same conversation.
+        db.rollback()
+        thread = db.scalar(existing)
+        if thread is None:
+            raise
 
     created_thread = _load_thread(db, thread.id)
     if not created_thread:
@@ -745,14 +745,14 @@ def _notify_vendor_shopper_message(
     if not vendor or thread.thread_type != ChatThreadType.STORE:
         return
 
-    customer_name = (customer.full_name or customer.email or "A shopper").strip()
+    customer_name = (customer.full_name or "A shopper").strip()
     preview = (message.body or "").strip() or _attachment_preview_text(
         message.attachment_type, message.attachment_name
     )
     if len(preview) > 140:
         preview = f"{preview[:137]}..."
 
-    store_title = thread.store.title if thread.store else "your store"
+    store_title = thread.store.title if thread.store else "your shop"
     notification_event = create_notification_event(
         db,
         vendor,
@@ -767,7 +767,7 @@ def _notify_vendor_shopper_message(
     )
     send_vendor_chat_push(
         user=vendor,
-        title=f"{customer_name} · {store_title}",
+        title=f"Message from {customer_name}",
         body=preview or "New shopper message waiting for your reply.",
         data=build_push_data(
             push_type="vendor_chat_message",
@@ -796,14 +796,14 @@ def _notify_customer_store_reply(
     if not customer or thread.thread_type != ChatThreadType.STORE:
         return
 
-    vendor_name = (vendor.full_name or vendor.email or "The store").strip()
+    vendor_name = (vendor.full_name or "The shop").strip()
     preview = (message.body or "").strip() or _attachment_preview_text(
         message.attachment_type, message.attachment_name
     )
     if len(preview) > 140:
         preview = f"{preview[:137]}..."
 
-    store_title = thread.store.title if thread.store else "Store"
+    store_title = thread.store.title if thread.store else "Shop"
     notification_event = create_notification_event(
         db,
         customer,
@@ -945,7 +945,7 @@ async def post_chat_message(
         attachment_url=attachment_url,
         attachment_type=attachment_type,
         attachment_name=attachment_name,
-        attachment_duration_seconds=attachment_duration_seconds,
+        attachment_duration_seconds=attachment_duration_seconds if attachment_type == "audio" else None,
     )
     db.add(message)
 
