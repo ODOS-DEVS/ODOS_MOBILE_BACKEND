@@ -67,6 +67,17 @@ def get_or_create_loyalty_account(db: Session, user: User) -> LoyaltyAccount:
     return account
 
 
+def _lock_loyalty_account(db: Session, user_id) -> LoyaltyAccount | None:
+    """The account with its row held, so two requests can't both spend the same points."""
+    db.flush()
+    return db.scalar(
+        select(LoyaltyAccount)
+        .where(LoyaltyAccount.user_id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 def calculate_tier(lifetime_spend: float) -> str:
     """Calculate tier based on lifetime spend."""
     if lifetime_spend >= LOYALTY_TIERS["gold"]["min_spend"]:
@@ -145,7 +156,7 @@ def award_order_loyalty_points(db: Session, order: Order) -> int:
     if goods <= 0:
         return 0
 
-    account = db.scalar(select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id))
+    account = _lock_loyalty_account(db, user_id)
     if not account:
         user = db.scalar(select(User).where(User.id == user_id))
         if not user:
@@ -223,7 +234,7 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     if points_to_reverse <= 0:
         return 0
 
-    account = db.get(LoyaltyAccount, earn_row.account_id)
+    account = db.get(LoyaltyAccount, earn_row.account_id, with_for_update=True, populate_existing=True)
     if not account:
         return 0
 
@@ -294,7 +305,7 @@ def redeem_points_to_wallet(
             "message": f"Redeem in multiples of {POINTS_PER_GHS_REDEEMED} points.",
         }
 
-    account = db.scalar(select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id))
+    account = _lock_loyalty_account(db, user_id)
     if not account or account.total_points < points_to_redeem:
         return {"success": False, "message": "Insufficient loyalty points."}
 
@@ -347,9 +358,7 @@ def award_bonus_points(
     reason: str,
 ) -> bool:
     """Award bonus points (admin/system function)."""
-    account = db.scalar(
-        select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id)
-    )
+    account = _lock_loyalty_account(db, user_id)
 
     if not account:
         user = db.scalar(select(User).where(User.id == user_id))

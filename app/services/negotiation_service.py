@@ -11,7 +11,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -23,6 +23,7 @@ from app.models.negotiation import (
     OfferStatus,
     PriceNegotiation,
 )
+from app.services.order_state_service import SETTLED_PAYMENT_STATUSES
 
 #: References a human can read down the phone during a dispute.
 _REFERENCE_ALPHABET = "0123456789"
@@ -206,10 +207,8 @@ def release_agreements_for_unpaid_order(db: Session, order) -> int:
     question, not a cleanup. Guarded on `order_id` as well as status so a
     release can only ever return an agreement this order actually spent.
     """
-    if getattr(order, "payment_status", None) == "paid":
+    if getattr(order, "payment_status", None) in SETTLED_PAYMENT_STATUSES:
         return 0
-
-    from sqlalchemy import update
 
     result = db.execute(
         update(NegotiationAgreement)
@@ -225,3 +224,72 @@ def release_agreements_for_unpaid_order(db: Session, order) -> int:
         )
     )
     return int(result.rowcount or 0)
+
+
+def give_back_agreements(db: Session, order) -> int:
+    """Release what an unpaid order was holding, and reopen those deals for checkout."""
+    if order.payment_status in SETTLED_PAYMENT_STATUSES:
+        return 0
+    db.execute(
+        update(PriceNegotiation)
+        .where(
+            PriceNegotiation.id.in_(
+                select(NegotiationAgreement.negotiation_id).where(NegotiationAgreement.order_id == str(order.id))
+            ),
+            PriceNegotiation.status == NegotiationStatus.COMPLETED.value,
+        )
+        .values(status=NegotiationStatus.AGREED.value)
+        .execution_options(synchronize_session=False)
+    )
+    return release_agreements_for_unpaid_order(db, order)
+
+
+def take_agreement(db: Session, order, agreement_id, *, honour_lapsed: bool = False) -> bool:
+    """Spend one agreement on this order. False when another order already has it.
+
+    The update only matches while the agreement is unspent, so of two orders
+    racing for it exactly one wins.
+    """
+    unspent = [AgreementStatus.ACCEPTED.value]
+    if honour_lapsed:
+        unspent.append(AgreementStatus.EXPIRED.value)
+    negotiation_id = db.scalar(
+        update(NegotiationAgreement)
+        .where(
+            NegotiationAgreement.id == agreement_id,
+            NegotiationAgreement.status.in_(unspent),
+            NegotiationAgreement.order_id.is_(None),
+        )
+        .values(
+            status=AgreementStatus.USED.value,
+            order_id=str(order.id),
+            order_number=order.order_number,
+            used_at=datetime.now(UTC),
+        )
+        .returning(NegotiationAgreement.negotiation_id)
+    )
+    if negotiation_id is None:
+        return False
+    negotiation = db.get(PriceNegotiation, negotiation_id)
+    if negotiation:
+        negotiation.status = NegotiationStatus.COMPLETED.value
+    return True
+
+
+def retake_agreements_for_paid_order(db: Session, order) -> bool:
+    """Spend again what a failed payment gave back, now that the money has arrived.
+
+    The shopper paid the price they checked out with, so a deal that lapsed in
+    the meantime still counts. One that has paid for another order does not.
+    """
+    wanted = {item.negotiated_agreement_id for item in order.items if item.negotiated_agreement_id}
+    if not wanted:
+        return True
+    held = set(
+        db.scalars(
+            select(NegotiationAgreement.id).where(
+                NegotiationAgreement.id.in_(wanted), NegotiationAgreement.order_id == str(order.id)
+            )
+        ).all()
+    )
+    return all([take_agreement(db, order, one, honour_lapsed=True) for one in sorted(wanted - held)])

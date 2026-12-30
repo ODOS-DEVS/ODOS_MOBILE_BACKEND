@@ -43,6 +43,8 @@ PAYMENT_PENDING = "pending"
 PAYMENT_PAID = "paid"
 PAYMENT_FAILED = "failed"
 PAYMENT_EXPIRED = "expired"
+#: ODOS took this order's money once, whatever has gone back since.
+SETTLED_PAYMENT_STATUSES = frozenset({PAYMENT_PAID, "partially_refunded", "refunded"})
 
 #: Cancellation status, independent of whether the order died.
 CANCEL_NONE = "none"

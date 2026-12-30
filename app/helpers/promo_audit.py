@@ -14,6 +14,7 @@ def log_promo_applied(
     user: User,
     order: Order | None,
     result: PromotionCalculationResult,
+    commit: bool = True,
 ) -> None:
     if not result.applied_promotions:
         return
@@ -30,6 +31,7 @@ def log_promo_applied(
             "applied_promotions": result.to_breakdown_json().get("applied_promotions", []),
             "voucher_code": result.primary_voucher.code if result.primary_voucher else None,
         },
+        commit=commit,
     )
 
 
@@ -39,6 +41,7 @@ def log_promo_rejections(
     user: User,
     rejections: list[RejectedPromotion],
     voucher_code: str | None = None,
+    commit: bool = True,
 ) -> None:
     for rejection in rejections:
         if voucher_code and rejection.code and rejection.code != voucher_code.strip().upper():
@@ -55,6 +58,7 @@ def log_promo_rejections(
                 "reason": rejection.reason,
                 "rejection_code": rejection.rejection_code,
             },
+            commit=commit,
         )
 
 

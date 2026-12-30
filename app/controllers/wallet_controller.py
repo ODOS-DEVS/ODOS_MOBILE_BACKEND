@@ -13,6 +13,7 @@ from app.controllers.finance_controller import (
     record_lost_package_compensation,
     record_odos_delivery_income,
     record_vendor_payout_paid,
+    record_vendor_payout_returned,
 )
 from app.controllers.notification_controller import (
     create_notification_event,
@@ -396,7 +397,14 @@ def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
     request racing a settlement) so `available_balance` can never be read,
     checked, and overwritten from two stale copies at once.
     """
-    lock = select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id).with_for_update()
+    # Flushed first, because reading the row again would drop unsaved changes.
+    db.flush()
+    lock = (
+        select(VendorWallet)
+        .where(VendorWallet.vendor_user_id == vendor_user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     wallet = db.scalar(lock)
     if wallet:
         return wallet
@@ -411,12 +419,16 @@ def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
         .values(id=uuid.uuid4(), vendor_user_id=vendor_user_id)
         .on_conflict_do_nothing(index_elements=["vendor_user_id"])
     )
-    return db.scalar(lock.execution_options(populate_existing=True))
+    return db.scalar(lock)
 
 
 def _lock_wallet_by_id(db: Session, wallet_id: uuid.UUID) -> VendorWallet:
+    db.flush()
     wallet = db.scalar(
-        select(VendorWallet).where(VendorWallet.id == wallet_id).with_for_update()
+        select(VendorWallet)
+        .where(VendorWallet.id == wallet_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not wallet:
         raise HTTPException(
@@ -1337,7 +1349,7 @@ def _mark_withdrawal_paid(
     else:
         _require_payout_is_earned(wallet, request.amount)
 
-    record_vendor_payout_paid(db, request, payout_channel=payout_channel)
+    record_vendor_payout_paid(db, request, payout_channel=payout_channel, already_sent=already_sent)
     wallet.pending_withdrawal_balance = _round_money(
         wallet.pending_withdrawal_balance - request.amount
     )
@@ -1464,6 +1476,44 @@ def _raise_paystack_payout_error(exc: HTTPException) -> None:
     raise exc
 
 
+def _take_back_returned_withdrawal(db: Session, request: VendorWithdrawalRequest) -> None:
+    """A payout marked failed, and handed back to the shop, went out after all."""
+    wallet = _lock_wallet_by_id(db, request.wallet_id)
+    wallet.available_balance = _round_money(wallet.available_balance - request.amount)
+    wallet.pending_withdrawal_balance = _round_money(wallet.pending_withdrawal_balance + request.amount)
+    db.add(
+        VendorWalletTransaction(
+            wallet_id=wallet.id,
+            vendor_user_id=request.vendor_user_id,
+            withdrawal_request_id=request.id,
+            kind="withdrawal_sent_after_all",
+            title="Withdrawal reached your account after all",
+            amount=-request.amount,
+            balance_after=wallet.available_balance,
+        )
+    )
+    logger.error("vendor_payout_sent_after_return withdrawal=%s amount=%.2f", request.id, request.amount)
+
+
+def _return_paid_withdrawal(db: Session, request: VendorWithdrawalRequest) -> None:
+    """The bank reversed a payout that had been recorded as paid."""
+    wallet = _lock_wallet_by_id(db, request.wallet_id)
+    record_vendor_payout_returned(db, request)
+    wallet.total_withdrawn = _round_money(wallet.total_withdrawn - request.amount)
+    wallet.available_balance = _round_money(wallet.available_balance + request.amount)
+    db.add(
+        VendorWalletTransaction(
+            wallet_id=wallet.id,
+            vendor_user_id=request.vendor_user_id,
+            withdrawal_request_id=request.id,
+            kind="withdrawal_reversed",
+            title="Withdrawal sent back by your bank",
+            amount=request.amount,
+            balance_after=wallet.available_balance,
+        )
+    )
+
+
 def reconcile_paystack_transfer_event(
     db: Session,
     *,
@@ -1480,11 +1530,27 @@ def reconcile_paystack_transfer_event(
         )
         .where(VendorWithdrawalRequest.paystack_transfer_reference == reference)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not request:
         return None
 
     event_status = str(transfer_payload.get("status") or "").strip().lower()
+    succeeded = event_type == "transfer.success"
+    returned = event_type == "transfer.reversed" or event_status == "reversed"
+    if succeeded:
+        nothing_new = request.status == "paid" or db.scalar(
+            select(VendorWalletTransaction.id).where(
+                VendorWalletTransaction.withdrawal_request_id == request.id,
+                VendorWalletTransaction.kind == "withdrawal_reversed",
+            )
+        )
+    else:
+        # A paid payout can only be undone by a reversal, and one already given
+        # back must not be given back again.
+        nothing_new = request.status in {"failed", "rejected"} or (request.status == "paid" and not returned)
+    if nothing_new:
+        return None
     request.paystack_transfer_code = (
         str(transfer_payload.get("transfer_code") or "").strip()
         or request.paystack_transfer_code
@@ -1495,7 +1561,9 @@ def reconcile_paystack_transfer_event(
         else request.paystack_transfer_id
     )
 
-    if event_type == "transfer.success" or event_status == "success":
+    if succeeded:
+        if request.status in {"failed", "rejected"}:
+            _take_back_returned_withdrawal(db, request)
         _mark_withdrawal_paid(db, request, already_sent=True)
         if vendor_wants_payout_notify(request.vendor_user):
             create_notification_event(
@@ -1513,10 +1581,8 @@ def reconcile_paystack_transfer_event(
                 route_type="vendor_wallet",
                 route_target_id=str(request.wallet.id),
             )
-    elif event_type in {"transfer.failed", "transfer.reversed"} or event_status in {
-        "failed",
-        "reversed",
-    }:
+    else:
+        was_paid = request.status == "paid"
         request.status = "failed"
         request.paid_at = None
         request.transfer_failure_reason = str(
@@ -1524,12 +1590,15 @@ def reconcile_paystack_transfer_event(
             or transfer_payload.get("failures")
             or "Paystack could not complete this transfer."
         )[:255]
-        _release_withdrawal_back_to_available_balance(
-            db,
-            request,
-            transaction_kind="withdrawal_failed",
-            transaction_title="Withdrawal returned after transfer failure",
-        )
+        if was_paid:
+            _return_paid_withdrawal(db, request)
+        else:
+            _release_withdrawal_back_to_available_balance(
+                db,
+                request,
+                transaction_kind="withdrawal_reversed" if returned else "withdrawal_failed",
+                transaction_title="Withdrawal returned after transfer failure",
+            )
         if vendor_wants_payout_notify(request.vendor_user):
             create_notification_event(
                 db,
@@ -1547,8 +1616,6 @@ def reconcile_paystack_transfer_event(
                 route_type="vendor_wallet",
                 route_target_id=str(request.wallet.id),
             )
-    else:
-        request.status = "processing"
 
     return request.vendor_user_id
 

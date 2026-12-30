@@ -378,6 +378,8 @@ class OrderItem(Base):
         ForeignKey("flash_sale_events.id", ondelete="SET NULL"),
         nullable=True,
     )
+    #: The agreement this line was priced with, kept even when the agreement is given back.
+    negotiated_agreement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -32,6 +32,7 @@ from app.services.delivery_settlement_service import (
 )
 from app.services.inventory_service import record_stock_change
 from app.services.money_text import cedis
+from app.services.negotiation_service import give_back_agreements
 from app.services.order_timeline_service import record_order_status_event
 from app.services.refund_service import (
     open_refund_for,
@@ -333,6 +334,7 @@ def _finalise_cancellation(
         order.refund_status = st.REFUND_PENDING
     else:
         order.refund_status = st.REFUND_NOT_APPLICABLE
+        give_back_agreements(db, order)
 
     record_order_status_event(
         db,

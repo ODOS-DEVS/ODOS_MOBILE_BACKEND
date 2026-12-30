@@ -139,7 +139,8 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
     """Row-lock + recount immediately before order persistence, closing the TOCTOU
     window between the unlocked check in validate_voucher_for_checkout and the
     locked recheck in activate_order_after_payment. No-ops for unlimited vouchers."""
-    if voucher.per_user_limit is None and voucher.usage_limit is None:
+    first_order_only = bool(getattr(voucher, "first_order_only", False))
+    if voucher.per_user_limit is None and voucher.usage_limit is None and not first_order_only:
         return
     try:
         db.execute(text("SET LOCAL lock_timeout = '3000ms'"))
@@ -159,6 +160,10 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
         _raise_voucher_error("This voucher is no longer available.")
     if locked.per_user_limit is not None and user_count >= locked.per_user_limit:
         _raise_voucher_error("This voucher has already been used.")
+    if first_order_only and user_count > 0:
+        _raise_voucher_error(
+            "This voucher is only valid on your first order, and an order you haven't paid for is holding it."
+        )
 
 
 def _assignment_for_user(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) -> VoucherAssignment | None:

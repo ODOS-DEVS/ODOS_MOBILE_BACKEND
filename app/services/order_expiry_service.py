@@ -23,6 +23,7 @@ from app.core.database import SessionLocal
 from app.models import Order, User
 from app.models.payment import PaymentTransaction
 from app.services import order_state_service as st
+from app.services.negotiation_service import give_back_agreements
 from app.services.order_timeline_service import record_order_status_event
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,41 @@ def _release_stock(db: Session, order: Order) -> None:
     release_order_inventory(db, order, note=f"Order #{order.order_number} expired unpaid")
 
 
+def lapse_unpaid_order(db: Session, order: Order, *, note: str) -> bool:
+    """Close one unpaid order and give back everything it held. False if it moved on first."""
+    # Conditional update: another worker, or a payment landing this instant,
+    # must not find the order swept out from under it.
+    moved = db.execute(
+        update(Order)
+        .where(Order.id == order.id, Order.status == st.ORDER_PENDING_PAYMENT)
+        .values(
+            status=st.ORDER_EXPIRED,
+            payment_status=st.PAYMENT_EXPIRED,
+            progress=0,
+            tracking_eta=None,
+        )
+    )
+    if moved.rowcount != 1:
+        return False
+
+    db.execute(
+        update(PaymentTransaction)
+        .where(
+            PaymentTransaction.order_id == order.id,
+            PaymentTransaction.status.in_(OPEN_ATTEMPT_STATUSES),
+        )
+        .values(
+            status=EXPIRED_ATTEMPT,
+            gateway_response="Payment window closed; the order expired.",
+        )
+    )
+    _release_stock(db, order)
+    give_back_agreements(db, order)
+    record_order_status_event(db, order, status="payment_expired", actor_role="system", note=note)
+    db.commit()
+    return True
+
+
 def expire_unpaid_orders(db: Session | None = None) -> int:
     """Lapse unpaid orders past the payment window. Returns how many moved.
 
@@ -107,41 +143,8 @@ def expire_unpaid_orders(db: Session | None = None) -> int:
 
         expired = 0
         for order in candidates:
-            # Conditional update: another worker, or a payment landing this
-            # instant, must not find the order swept out from under it.
-            moved = db.execute(
-                update(Order)
-                .where(Order.id == order.id, Order.status == st.ORDER_PENDING_PAYMENT)
-                .values(
-                    status=st.ORDER_EXPIRED,
-                    payment_status=st.PAYMENT_EXPIRED,
-                    progress=0,
-                    tracking_eta=None,
-                )
-            )
-            if moved.rowcount != 1:
+            if not lapse_unpaid_order(db, order, note="Payment was not completed within the allowed window"):
                 continue
-
-            db.execute(
-                update(PaymentTransaction)
-                .where(
-                    PaymentTransaction.order_id == order.id,
-                    PaymentTransaction.status.in_(OPEN_ATTEMPT_STATUSES),
-                )
-                .values(
-                    status=EXPIRED_ATTEMPT,
-                    gateway_response="Payment window closed; the order expired.",
-                )
-            )
-            _release_stock(db, order)
-            record_order_status_event(
-                db,
-                order,
-                status="payment_expired",
-                actor_role="system",
-                note="Payment was not completed within the allowed window",
-            )
-            db.commit()
 
             _notify(
                 db,

@@ -369,8 +369,13 @@ def _load_product_snapshot_map(
             "store_id": store_id,
             "image_url": image_url,
             "image_key": image_key,
+            "image_urls": image_urls,
+            "title": title,
+            "category": category,
         }
-        for product_id, is_returnable, vendor_user_id, store_id, image_url, image_key in db.execute(
+        for (
+            product_id, is_returnable, vendor_user_id, store_id, image_url, image_key, image_urls, title, category,
+        ) in db.execute(
             select(
                 Product.id,
                 Product.is_returnable,
@@ -378,6 +383,9 @@ def _load_product_snapshot_map(
                 Product.store_id,
                 Product.image_url,
                 Product.image_key,
+                Product.image_urls,
+                Product.title,
+                Product.category,
             ).where(Product.id.in_([item.product_id for item in payload.items]))
         ).all()
     }
@@ -584,15 +592,18 @@ def prepare_order_for_checkout(
         voucher_code=payload.voucher_code,
         include_auto_apply=True,
     )
+    # Neither note may commit: a wallet checkout holds the shopper's balance locked
+    # from before this point until the order is saved, and a commit lets go of it.
     if payload.voucher_code and promo_result.rejected_promotions:
         log_promo_rejections(
             db,
             user=user,
             rejections=promo_result.rejected_promotions,
             voucher_code=payload.voucher_code,
+            commit=False,
         )
     if promo_result.applied_promotions:
-        log_promo_applied(db, user=user, order=None, result=promo_result)
+        log_promo_applied(db, user=user, order=None, result=promo_result, commit=False)
 
     computed_discount = round(promo_result.discount_amount, 2)
     primary_voucher = promo_result.primary_voucher
@@ -649,17 +660,21 @@ def prepare_order_for_checkout(
     order.address_latitude, order.address_longitude = dropoff_pin_for_order(db, order)
 
     for item in payload.items:
-        line_total = round(item.unit_price * item.quantity, 2)
-        computed_subtotal += line_total
         product_snapshot = product_snapshot_map.get(item.product_id, {})
-        image_url = item.image_url or product_snapshot.get("image_url")
-        image_key = item.image_key or product_snapshot.get("image_key")
         item_pricing = resolved_prices.get(line_key(item))
+        # What was sold and for how much is ours to say. The request only picks.
+        unit_price = item_pricing.sale_price if item_pricing else item.unit_price
+        line_total = round(unit_price * item.quantity, 2)
+        computed_subtotal += line_total
+        own_images = {product_snapshot.get("image_url"), *(product_snapshot.get("image_urls") or [])}
+        image_url = item.image_url if item.image_url in own_images else None
+        image_url = image_url or product_snapshot.get("image_url")
+        image_key = product_snapshot.get("image_key") or item.image_key
         order.items.append(
             OrderItem(
                 product_id=item.product_id,
-                title=item.title,
-                category=item.category,
+                title=product_snapshot.get("title") or item.title,
+                category=product_snapshot.get("category") or item.category,
                 is_flash_sale=bool(item_pricing and item_pricing.is_flash_sale),
                 flash_sale_event_id=(
                     item_pricing.flash_event_id
@@ -669,8 +684,9 @@ def prepare_order_for_checkout(
                 image_url=image_url,
                 image_key=image_key,
                 quantity=item.quantity,
-                unit_price=item.unit_price,
+                unit_price=unit_price,
                 line_total=line_total,
+                negotiated_agreement_id=getattr(item_pricing, "negotiated_agreement_id", None),
                 is_returnable=product_snapshot_map.get(item.product_id, {}).get(
                     "is_returnable",
                     True,
@@ -770,21 +786,11 @@ def prepare_order_for_checkout(
 def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
     """Spend each agreement that priced a line of this order.
 
-    The update is conditional on the agreement still being `accepted`, and the
-    row count decides the outcome. Two checkouts racing for the same agreement
-    both reach this point, but only one update matches — the loser is told the
-    agreement is already spent rather than both orders quietly getting the
-    discount. The partial unique index on `order_id` is the second line of
-    defence if the condition itself were ever weakened.
+    Two checkouts racing for the same agreement both reach this point, but only
+    one update matches — the loser is told the agreement is already spent rather
+    than both orders quietly getting the discount.
     """
-    from sqlalchemy import update
-
-    from app.models.negotiation import (
-        AgreementStatus,
-        NegotiationAgreement,
-        NegotiationStatus,
-        PriceNegotiation,
-    )
+    from app.services.negotiation_service import take_agreement
 
     spent: set = set()
     for pricing in resolved_prices.values():
@@ -792,22 +798,7 @@ def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
         if not agreement_id or agreement_id in spent:
             continue
         spent.add(agreement_id)
-
-        result = db.execute(
-            update(NegotiationAgreement)
-            .where(
-                NegotiationAgreement.id == agreement_id,
-                NegotiationAgreement.status == AgreementStatus.ACCEPTED.value,
-                NegotiationAgreement.order_id.is_(None),
-            )
-            .values(
-                status=AgreementStatus.USED.value,
-                order_id=order.id,
-                order_number=order.order_number,
-                used_at=datetime.now(UTC),
-            )
-        )
-        if result.rowcount != 1:
+        if not take_agreement(db, order, agreement_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
@@ -815,12 +806,6 @@ def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
                     "Refresh your cart and try again."
                 ),
             )
-
-        agreement = db.get(NegotiationAgreement, agreement_id)
-        if agreement:
-            negotiation = db.get(PriceNegotiation, agreement.negotiation_id)
-            if negotiation:
-                negotiation.status = NegotiationStatus.COMPLETED.value
 
 
 def _maybe_send_order_payment_confirmation_sms(

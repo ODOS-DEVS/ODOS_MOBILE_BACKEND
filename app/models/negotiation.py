@@ -144,8 +144,8 @@ class NegotiationAgreement(Base):
 
     The only record checkout trusts. Separate from the accepted offer because an
     offer is a proposal and this is a commitment: it has its own expiry, its own
-    status, and it is consumed exactly once — enforced by a unique index on
-    `order_id` rather than by a check that two racing checkouts could both pass.
+    status, and it is consumed exactly once — enforced by an update that only
+    matches while it is unspent, not by a check two racing checkouts could both pass.
     """
 
     __tablename__ = "negotiation_agreements"
@@ -185,7 +185,7 @@ class NegotiationAgreement(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    order_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    order_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     order_number: Mapped[str | None] = mapped_column(String(50), nullable=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     #: Set once the "about to expire" nudge has gone out, so a job running every
