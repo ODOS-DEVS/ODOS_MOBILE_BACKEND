@@ -426,8 +426,10 @@ def get_account_with_benefits(
             next_threshold - current_threshold
         )
         progress_percent = min(max(progress * 100, 0), 100)
+        spend_to_next_level = round(max(next_threshold - account.lifetime_spend, 0), 2)
     else:
         progress_percent = 100
+        spend_to_next_level = None
 
     return {
         "account_id": str(account.id),
@@ -435,6 +437,8 @@ def get_account_with_benefits(
         "total_points": account.total_points,
         "tier_level": account.tier_level,
         "tier_progress_percent": progress_percent,
+        # What is still to be spent before the next level. None at the top one.
+        "spend_to_next_level": spend_to_next_level,
         "lifetime_spend": account.lifetime_spend,
         "tier_upgraded_at": account.tier_upgraded_at,
         # Only what ODOS really gives. Checkout takes the level's discount off when the

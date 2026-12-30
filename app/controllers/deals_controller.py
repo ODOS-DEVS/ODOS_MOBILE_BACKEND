@@ -27,7 +27,7 @@ def get_deals_hub(db: Session, user_id: str | None = None) -> DealsHubRead:
             DealsHubSectionRead(
                 key="merchandising-campaigns",
                 title="Campaigns",
-                subtitle="Seasonal offers and curated marketplace campaigns",
+                subtitle="Products picked around one idea",
                 kind="campaigns",
                 count=len(campaigns),
             )
@@ -60,7 +60,7 @@ def get_deals_hub(db: Session, user_id: str | None = None) -> DealsHubRead:
             DealsHubSectionRead(
                 key="promo-codes",
                 title="Promo codes",
-                subtitle="Save codes to your wallet and use them at checkout",
+                subtitle="Save a code and use it at checkout",
                 kind="vouchers",
                 count=len(promotions),
             )
@@ -71,7 +71,7 @@ def get_deals_hub(db: Session, user_id: str | None = None) -> DealsHubRead:
             DealsHubSectionRead(
                 key="todays-deals",
                 title="Today's deals",
-                subtitle="Products with active sale pricing",
+                subtitle="Prices shops have cut",
                 kind="products",
                 count=len(deal_products),
             )

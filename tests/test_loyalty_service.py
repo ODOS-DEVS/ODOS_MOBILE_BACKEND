@@ -24,6 +24,7 @@ from app.services.loyalty_service import (
     _order_goods_subtotal,
     award_order_loyalty_points,
     calculate_tier,
+    get_account_with_benefits,
     reverse_order_loyalty_points,
 )
 
@@ -219,3 +220,20 @@ def test_late_orders_notify_without_paying():
     # The payout does not.
     assert "credit_customer_wallet_for_delivery_delay" not in source
     assert "available_balance" not in source
+
+
+@pytest.mark.parametrize(
+    ("tier", "spend", "left"),
+    [
+        ("bronze", 0.0, LOYALTY_TIERS["silver"]["min_spend"]),
+        ("silver", LOYALTY_TIERS["gold"]["min_spend"] - 10.5, 10.5),
+        ("gold", LOYALTY_TIERS["gold"]["min_spend"] + 1, None),
+    ],
+)
+def test_account_says_what_is_left_to_spend_for_the_next_level(tier, spend, left):
+    account = _account(points=100, spend=spend, tier=tier)
+    account.user_id = uuid.uuid4()
+    db = MagicMock()
+    db.scalar.return_value = account
+
+    assert get_account_with_benefits(db, str(account.user_id))["spend_to_next_level"] == left
