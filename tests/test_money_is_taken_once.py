@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -494,3 +495,34 @@ def test_a_first_loyalty_account_does_not_end_the_delivery_half_way(db, make_use
 
     monkeypatch.setattr(db, "commit", lambda: pytest.fail("committed"))
     assert get_or_create_loyalty_account(db, make_user()).total_points == 0
+
+
+def test_an_order_is_finished_when_its_last_open_part_is_cancelled(db, make_user):
+    from app.controllers.order_cancellation_controller import VENDOR_REASONS, cancel_vendor_package
+    from app.models import LoyaltyTransaction
+    from app.models.order import OrderPackage
+
+    shopper, first, second = make_user(), make_user(role="vendor"), make_user(role="vendor")
+    order = Order(
+        order_number=f"ORD-{uuid.uuid4().hex[:8]}", user_id=shopper.id, subtotal_amount=300, shipping_amount=0,
+        total_amount=300, address_full_name="T", address_phone="0244000001", address_street="1", address_city="Accra",
+        address_region="Greater Accra", payment_type="momo", payment_label="MTN", payment_status="paid",
+        status="processing",
+    )
+    for vendor, price, number, stage, delivery in (
+        (first, 100, 1, "delivered", "delivered"), (second, 200, 2, "pending", "not_dispatched"),
+    ):
+        order.items.append(OrderItem(
+            product_id="p", title="P", quantity=1, unit_price=price, line_total=price, vendor_user_id=vendor.id,
+        ))
+        order.packages.append(OrderPackage(
+            vendor_user_id=vendor.id, package_number=number, items_subtotal=price, vendor_status=stage,
+            delivery_status=delivery, delivered_at=datetime.now(UTC) - timedelta(days=1) if number == 1 else None,
+        ))
+    db.add(order)
+    db.commit()
+    cancel_vendor_package(db, second, str(order.id), second.id, reason_code=sorted(VENDOR_REASONS)[0])
+    assert order.status == "delivered"
+    assert order.delivered_at is not None
+    earned = db.scalar(select(LoyaltyTransaction.points_amount).where(LoyaltyTransaction.order_id == order.id))
+    assert earned == 100

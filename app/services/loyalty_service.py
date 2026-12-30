@@ -94,11 +94,17 @@ def _order_goods_subtotal(order: Order) -> float:
     fee — so a shopper earned loyalty on the rider's wage. Delivery is a
     pass-through cost that ODOS does not profit from (see
     `vendor_allocation_map`, which likewise never commissions it), so it is
-    not a base to pay rewards on either.
+    not a base to pay rewards on either. Nor is a part that was cancelled and
+    refunded before the order was finished.
     """
+    refunded = sum(
+        float(package.items_subtotal or 0) - float(package.discount_share or 0)
+        for package in (order.packages or [])
+        if package.vendor_status == "cancelled"
+    )
     subtotal = float(order.subtotal_amount or 0)
     if subtotal > 0:
-        return max(0.0, subtotal - float(order.discount_amount or 0))
+        return max(0.0, subtotal - float(order.discount_amount or 0) - refunded)
 
     # Older orders predate subtotal_amount being populated; fall back to the
     # line items rather than paying out on a zero.

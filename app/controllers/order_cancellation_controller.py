@@ -884,6 +884,19 @@ def settle_cancelled_package(
         order.status = st.ORDER_CANCELLED
         order.cancellation_status = st.CANCEL_COMPLETED
         order.cancelled_at = datetime.now(UTC)
+    elif package is not None:
+        # When every other shop has already delivered, this was the last thing
+        # outstanding: the order is finished, and can be returned and reviewed.
+        from app.services.loyalty_service import award_order_loyalty_points
+        from app.services.order_package_service import recompute_order_rollup
+
+        recompute_order_rollup(order)
+        if order.status == st.ORDER_DELIVERED:
+            order.tracking_eta = None
+            try:
+                award_order_loyalty_points(db, order)
+            except Exception:
+                logger.exception("Failed to award loyalty points for order %s", order.id)
 
     return refund
 

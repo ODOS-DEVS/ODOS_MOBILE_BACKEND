@@ -406,7 +406,7 @@ def recompute_order_rollup(order: Order) -> None:
         cancel_times = [p.cancelled_at for p in packages if p.cancelled_at]
         order.cancelled_at = max(cancel_times) if cancel_times else datetime.now(UTC)
     elif order.status not in ("pending_payment", "refunded"):
-        order.status = "processing"
+        order.status = "delivered" if order.delivery_status == DELIVERED else "processing"
 
 
 def package_item_ids(order: Order, package: OrderPackage) -> list[uuid.UUID]:
