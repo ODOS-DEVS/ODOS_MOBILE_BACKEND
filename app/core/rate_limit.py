@@ -72,6 +72,9 @@ def enforce_rate_limits(rules: list[RateLimitRule]) -> bool:
 
             if count > rule.limit:
                 retry_after = client.ttl(key)
+                if retry_after is None or retry_after < 0:
+                    # Counted, but the time limit was never set. It would shut this person out for good.
+                    client.expire(key, rule.window_seconds)
                 if retry_after is None or retry_after < 1:
                     retry_after = rule.window_seconds
 
@@ -359,6 +362,13 @@ def limit_assistant_chat(request: Request, user: User | None) -> None:
                 window_seconds=3600,
             )
         ]
+    )
+
+
+def limit_assistant_probe(request: Request) -> None:
+    """Each check asks the paid AI service a question."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("assistant:probe:ip", client_ip(request), 6, 3600)]
     )
 
 
