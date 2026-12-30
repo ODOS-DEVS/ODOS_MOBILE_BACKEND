@@ -11,6 +11,7 @@ from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import settings
 from app.services import object_storage
+from app.services.image_privacy import without_hidden_details
 from app.services.image_validation import (
     ImageRejected,
     ensure_safe_image_dimensions,
@@ -74,6 +75,8 @@ CONCURRENT_IMAGE_UPLOADS = 4
 STORAGE_REQUEST_TIMEOUT_SECONDS = 90
 
 _READ_CHUNK_BYTES = 1024 * 1024
+
+UPLOAD_FAILED = "We couldn't store that file right now. Please try again."
 
 _AUDIO_SIGNATURES: tuple[tuple[int, bytes], ...] = (
     (4, b"ftyp"),  # m4a / mp4 / aac in an MP4 container
@@ -165,12 +168,10 @@ def _require_cloudinary_configuration() -> None:
     if settings.cloudinary_is_configured:
         return
 
+    logger.error("An upload was refused: neither object storage nor Cloudinary is configured.")
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=(
-            "Cloudinary is not configured yet. Add the Cloudinary credentials to the backend "
-            "environment before uploading images."
-        ),
+        detail="Photos and files can't be uploaded right now. Please try again later.",
     )
 
 
@@ -293,10 +294,9 @@ def _cloudinary_request_error(response: requests.Response) -> HTTPException:
     except ValueError:
         detail = response.text.strip() or "Cloudinary request failed."
 
-    return HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=f"Cloudinary upload failed: {detail}",
-    )
+    # Their words can quote the folder and the signed request, so they stay here.
+    logger.warning("Cloudinary refused an upload (%s): %s", response.status_code, str(detail)[:300])
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=UPLOAD_FAILED)
 
 
 async def save_image_upload(upload: UploadFile, folder: str) -> str:
@@ -336,6 +336,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
             detail=str(exc),
         ) from exc
 
+    file_bytes = await asyncio.to_thread(without_hidden_details, content_type, file_bytes)
     target = _resolve_target(folder)
 
     if settings.s3_is_configured:
@@ -386,7 +387,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
     if not secure_url:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a secure image URL.",
+            detail=UPLOAD_FAILED,
         )
 
     return str(secure_url)
@@ -490,7 +491,7 @@ async def _upload_raw_to_cloudinary(
     if not secure_url:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a secure file URL.",
+            detail=UPLOAD_FAILED,
         )
     return str(secure_url)
 
@@ -622,7 +623,7 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
     if not public_id:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a file reference.",
+            detail=UPLOAD_FAILED,
         )
     return f"cloudinary:{public_id}"
 

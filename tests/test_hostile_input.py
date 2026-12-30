@@ -1,0 +1,178 @@
+"""What the server does with input meant to hurt it, or that gives someone away."""
+
+from __future__ import annotations
+
+import io
+import uuid
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image
+from pydantic import ValidationError
+
+from app.core.auth import get_current_user, get_optional_current_user
+from app.core.database import get_db
+from app.core.security import create_access_token
+from app.main import app
+from app.middleware import body_limit
+from app.models import Product, Store, User
+from app.services.image_privacy import without_hidden_details
+
+GPS = 0x8825
+ORIENTATION = 0x0112
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+# --- Bodies too big to read -------------------------------------------------
+
+
+def test_a_huge_body_is_refused_before_it_is_read(client, monkeypatch):
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 1000)
+    answer = client.post("/api/auth/login", json={"email": "a@b.co", "password": "x", "more": "a" * 2000})
+    assert answer.status_code == 413
+    assert "too much" in answer.json()["detail"]
+
+
+def test_a_body_that_hides_its_size_is_cut_off(client, monkeypatch):
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 1000)
+    answer = client.post(
+        "/api/auth/login",
+        content=(b"a" * 400 for _ in range(10)),
+        headers={"Content-Type": "application/json"},
+    )
+    assert answer.status_code == 413
+
+
+def test_only_someone_logged_in_may_send_files(client, monkeypatch):
+    monkeypatch.setattr(body_limit, "MAX_BODY_BYTES", 1000)
+    photo = {"photo": ("a.png", b"a" * 5000, "image/png")}
+    for headers in ({}, {"Authorization": "Bearer made-up"}):
+        assert client.put("/api/auth/me/photo", files=photo, headers=headers).status_code == 413
+    signed = {"Authorization": f"Bearer {create_access_token(str(uuid.uuid4()))}"}
+    app.dependency_overrides[get_db] = lambda: None
+    app.dependency_overrides[get_current_user] = _nobody
+    try:
+        assert client.put("/api/auth/me/photo", files=photo, headers=signed).status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def _nobody():
+    raise HTTPException(status_code=401, detail="Log in.")
+
+
+# --- Values nothing can hold ------------------------------------------------
+
+
+@pytest.mark.parametrize("rating", ["1e400", '"Infinity"'])
+def test_an_endless_number_is_a_bad_request(client, rating):
+    app.dependency_overrides[get_db] = lambda: None
+    app.dependency_overrides[get_current_user] = lambda: User(id=uuid.uuid4(), email="a@b.co")
+    try:
+        answer = client.post(
+            "/api/reviews",
+            content=f'{{"order_id":"{uuid.uuid4()}","product_id":"p","rating":{rating},"comment":"Long enough"}}',
+            headers={"Content-Type": "application/json"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert answer.status_code == 400
+
+
+def test_a_cart_has_a_most_lines():
+    from app.schemas.delivery import DeliveryQuoteRequest
+    from app.schemas.voucher import PromotionCalculateRequest, VoucherSuggestionsRequest
+
+    lines = [{"product_id": f"p{n}", "title": "x", "quantity": 1, "unit_price": 1} for n in range(101)]
+    for schema in (VoucherSuggestionsRequest, PromotionCalculateRequest):
+        assert len(schema(items=lines[:100]).items) == 100
+        with pytest.raises(ValidationError):
+            schema(items=lines)
+    with pytest.raises(ValidationError):
+        DeliveryQuoteRequest(subtotal=1, items=lines)
+
+
+# --- The assistant ----------------------------------------------------------
+
+
+def test_an_absurd_price_does_not_break_the_assistant():
+    from app.services.assistant_catalog_search import parse_max_price_cedis
+
+    assert parse_max_price_cedis("shoes under GHS 150.50") == 150
+    assert isinstance(parse_max_price_cedis("under " + "1" * 1900), int)
+
+
+def test_the_assistant_does_not_describe_a_hidden_product(db, client):
+    store = Store(id=f"s-{uuid.uuid4().hex[:8]}", slug=uuid.uuid4().hex, title="Quiet shop", image_key="", status="active", is_active=True)
+    db.add(store)
+    db.flush()
+    product = Product(
+        id=f"p-{uuid.uuid4().hex[:8]}", title="Not launched yet", image_key="", price=10, stock=5, status="draft", is_active=False, store_id=store.id
+    )
+    db.add(product)
+    db.flush()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_optional_current_user] = lambda: None
+    try:
+        hidden = client.get("/api/assistant/session", params={"product_id": product.id})
+        assert "Not launched yet" not in hidden.text
+        product.status, product.is_active = "active", True
+        db.flush()
+        assert "Not launched yet" in client.get("/api/assistant/session", params={"product_id": product.id}).text
+        assert client.get("/api/assistant/session", params={"store_id": "a" * 65}).status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+# --- Photos -----------------------------------------------------------------
+
+
+def _photo(kind: str) -> bytes:
+    picture = Image.radial_gradient("L").convert("RGB").resize((200, 120))
+    exif = Image.Exif()
+    exif[ORIENTATION] = 6
+    exif[0x010F] = "PhoneMaker"
+    exif.get_ifd(GPS).update({1: "N", 2: (5.0, 36.0, 13.0), 3: "W", 4: (0.0, 11.0, 13.0)})
+    out = io.BytesIO()
+    more = {"comment": b"PhoneMaker"} if kind == "JPEG" else {}
+    picture.save(out, kind, exif=exif, xmp=b"<x:xmpmeta>PhoneMaker</x:xmpmeta>", icc_profile=b"colours", **more)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP"])
+def test_a_photo_no_longer_says_where_it_was_taken(kind):
+    before = _photo(kind)
+    assert Image.open(io.BytesIO(before)).getexif().get_ifd(GPS)
+    after = without_hidden_details(f"image/{kind.lower()}", before + b"<script>")
+    was, now = Image.open(io.BytesIO(before)), Image.open(io.BytesIO(after))
+    assert not now.getexif().get_ifd(GPS)
+    assert b"PhoneMaker" not in after and b"<script>" not in after
+    assert now.tobytes() == was.tobytes()
+    assert now.info.get("icc_profile") == b"colours"
+    if kind == "JPEG":
+        assert now.getexif().get(ORIENTATION) == 6
+
+
+@pytest.mark.parametrize("data", [b"", b"\xff\xd8\xff", b"\xff\xd8" + b"\xff" * 50, b"\x89PNG\r\n\x1a\n1", b"RIFF\x00\x00\x00\x00WEBP"])
+def test_a_broken_photo_is_left_for_the_other_checks(data):
+    for kind in ("image/jpeg", "image/png", "image/webp"):
+        without_hidden_details(kind, data)
+
+
+def test_a_storage_refusal_keeps_its_details_to_itself():
+    from app.services.media_service import _cloudinary_request_error
+
+    class Refused:
+        status_code = 401
+        text = ""
+
+        @staticmethod
+        def json():
+            return {"error": {"message": "Invalid Signature. String to sign - 'folder=odos/products'"}}
+
+    assert "Signature" not in _cloudinary_request_error(Refused()).detail
