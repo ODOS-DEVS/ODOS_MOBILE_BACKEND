@@ -40,7 +40,7 @@ from app.services.delivery_dispatch_service import (
     refuse_while_cancellation_is_open,
     widen_if_all_said_no,
 )
-from app.services.delivery_notifications import notify_user
+from app.services.delivery_notifications import notify_user, tell_rider_called_off
 from app.services.delivery_state_machine import TRANSITIONS, apply_transition
 
 S = DeliveryStatus
@@ -272,6 +272,8 @@ def unassign_delivery(
 def cancel_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: str) -> Delivery:
     """Cancel the ODOS delivery (not the order). The shop keeps the order and
     can dispatch it another way."""
+    from app.services.delivery_settlement_service import package_for_delivery
+
     delivery = _lock_delivery(db, delivery_id)
     if delivery.status not in CANCELLABLE_STATUSES:
         raise HTTPException(
@@ -299,6 +301,11 @@ def cancel_delivery(db: Session, admin: User, delivery_id: uuid.UUID, reason: st
         order.courier_assigned_at = None
     db.flush()
     trips.reoffer_rest(db, trip_id)
+    package = package_for_delivery(db, delivery)
+    if order is not None and package is not None and package.vendor_status != "cancelled":
+        # Left in the group, the shop would be told to wait for a rider who isn't coming.
+        trips.on_its_own(order, package)
+        tell_rider_called_off(db, delivery)
     if courier is not None:
         notify_user(
             db,

@@ -212,6 +212,13 @@ def end_dropoff_attempt(db: Session, delivery: Delivery, *, outcome: str, reason
         attempt.failure_reason = reason[:160]
 
 
+def dropoff_code_is_locked(db: Session, delivery: Delivery) -> bool:
+    if delivery.status not in DROPOFF_CODE_VISIBLE:
+        return False
+    attempt = current_attempt(db, delivery)
+    return attempt is not None and attempt.code_locked_at is not None
+
+
 def dropoff_code_for_holder(db: Session, delivery: Delivery) -> str | None:
     if delivery.status not in DROPOFF_CODE_VISIBLE:
         return None

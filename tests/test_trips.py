@@ -548,3 +548,105 @@ def test_the_shops_own_person_finishes_with_a_code(db, basket, road, client_as):
     [package] = fresh.json()["packages"]
     done = client_as(owner).post(f"/api/vendor/orders/{order.id}/handover", json={"code": package["handover_code"]})
     assert done.status_code == 200 and done.json()["status"] == "delivered"
+
+
+def test_saying_ready_again_is_not_five_more_guesses(db, basket, road, client_as):  # noqa: F811
+    shopper, order, [owner] = basket(SHOP_A, grouped=False, method="collect")
+    road.pack(owner, order)
+    [package] = client_as(shopper).get(f"/api/orders/{order.id}").json()["packages"]
+    code = package["handover_code"]
+    path = f"/api/vendor/orders/{order.id}/handover"
+    for _ in range(5):
+        client_as(owner).post(path, json={"code": "0000" if code != "0000" else "1111"})
+    told = len(db.scalars(select(NotificationEvent).filter_by(user_id=shopper.id)).all())
+    assert road.pack(owner, order).status_code == 200, "a second tap is not an error"
+    assert client_as(owner).post(path, json={"code": code}).status_code == 409, "still locked"
+    assert len(db.scalars(select(NotificationEvent).filter_by(user_id=shopper.id)).all()) == told
+
+
+@pytest.mark.parametrize("held_by", ["customer", "odos"])
+def test_a_shop_says_it_is_coming_only_when_it_is(db, basket, road, client_as, held_by):  # noqa: F811
+    _zone(db)
+    _, order, [owner] = basket(SHOP_A, grouped=False, method="collect" if held_by == "customer" else "economy")
+    road.pack(owner, order)
+    if held_by == "odos":
+        assert client_as(owner).post(f"/api/vendor/orders/{order.id}/request-courier").status_code == 200
+        road.take()
+    assert client_as(owner).post(f"/api/vendor/orders/{order.id}/notify-departure").status_code == 409
+
+
+# --- Nobody is left waiting for a rider who isn't coming ------------------------
+
+
+def test_a_package_odos_calls_off_is_the_shops_again(db, basket, road, client_as, rbac_admin):  # noqa: F811
+    _zone(db)
+    _, order, owners = basket()
+    _ready(road, order, owners)
+    called_off = db.scalar(select(Delivery).where(Delivery.vendor_id == order.packages[0].store_id))
+    answer = client_as(rbac_admin(STAFF)).post(
+        f"/api/admin/delivery/deliveries/{called_off.id}/cancel", json={"reason": "The shop asked"}
+    )
+    assert answer.status_code == 200, answer.text
+    told = db.scalars(select(NotificationEvent).filter_by(user_id=owners[0].id)).all()
+    assert any("isn't collecting" in n.title for n in told)
+    shop = client_as(owners[0])
+    assert shop.get(f"/api/vendor/orders/{order.id}").json()["odos_collects"] is False
+    sent = shop.patch(f"/api/vendor/orders/{order.id}/status", json={"status": "out_for_delivery"})
+    assert sent.status_code == 200, sent.text
+    assert len(road.pool()) == 1, "the other shop's package still goes with a rider"
+
+
+def test_a_trip_nobody_took_can_be_asked_for_again(db, basket, road, client_as):  # noqa: F811
+    from app.services.delivery_dispatch_service import expire_stale_offers
+
+    _zone(db)
+    _, order, owners = basket()
+    _ready(road, order, owners)
+    path = f"/api/vendor/orders/{order.id}"
+    assert client_as(owners[1]).get(path).json()["delivery"]["can_ask_again"] is False
+    expire_stale_offers(db, now=datetime.now(UTC) + timedelta(minutes=30))
+    assert road.pool() == []
+    for owner in owners:
+        told = db.scalars(select(NotificationEvent).filter_by(user_id=owner.id)).all()
+        [notice] = [n for n in told if n.title == "No rider has taken this order"]
+        assert "deliver it yourself" not in notice.body, "a shop on a trip can't"
+    assert client_as(owners[1]).get(path).json()["delivery"]["can_ask_again"] is True
+    assert client_as(owners[1]).post(f"{path}/request-courier").status_code == 200
+    road.rider.is_online = True
+    db.flush()
+    [offer] = road.pool()
+    assert len(offer["stops"]) == 2, "still one rider for everything"
+
+
+def test_a_whole_trip_brought_back_can_be_sent_again(db, basket, road, client_as):  # noqa: F811
+    _zone(db)
+    _, order, owners = basket()
+    _ready(road, order, owners)
+    road.take()
+    road.collect()
+    road.collect()
+    road.tap("start-dropoff")
+    road.tap("arrive-at-customer")
+    assert road.tap("fail-delivery", reason="customer_refused").status_code == 200
+    for owner in owners:
+        path = f"/api/vendor/orders/{order.id}"
+        assert client_as(owner).post(f"{path}/confirm-return").status_code == 200
+        again = client_as(owner).patch(f"{path}/status", json={"status": "out_for_delivery"})
+        assert again.status_code == 200, again.text
+
+
+def test_the_shopper_is_told_when_their_code_is_locked(db, basket, road, client_as):  # noqa: F811
+    _zone(db)
+    shopper, order, [owner] = basket(SHOP_A, grouped=False)
+    road.pack(owner, order)
+    client_as(owner).post(f"/api/vendor/orders/{order.id}/request-courier")
+    road.take()
+    road.collect()
+    def seen():
+        return client_as(shopper).get(f"/api/orders/{order.id}").json()["packages"][0]["delivery"]
+
+    code = seen()["dropoff_code"]
+    assert seen()["dropoff_code_locked"] is False
+    for _ in range(5):
+        road.hand_over("0000" if code != "0000" else "1111")
+    assert (seen()["dropoff_code"], seen()["dropoff_code_locked"]) == (None, True)

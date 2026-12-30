@@ -115,9 +115,9 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
         or package.delivery_status not in (OUT_FOR_DELIVERY, CUSTOMER_PROBLEM)
     ):
         return
-    if any(p.delivery_status == "delivered" for p in trips.group_of(order, package)):
-        # The shopper kept the rest, so this one goes out again by itself.
-        trips.on_its_own(order, package)
+    # From here it goes out again by itself: nothing gathers the others for a second
+    # trip, so a shop still in the group could neither send it nor ask for a rider.
+    trips.on_its_own(order, package)
     package.delivery_status = RESCHEDULED
     package.auto_release_at = None
     package.tracking_eta = None

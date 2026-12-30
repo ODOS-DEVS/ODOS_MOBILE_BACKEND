@@ -401,6 +401,11 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
     it ready -- see offer_ready_order.
     """
     package = package_of(db, order, actor)
+    if trips.travels_together(order, package):
+        delivery = active_delivery_for_order(db, order.id, store_id=package.store_id)
+        if delivery is not None and search_ran_out(db, delivery):
+            trips.package_ready(db, order, package, actor=actor)
+            return delivery
     refuse_if_odos_collects_it_anyway(order, package)
     delivery = create_delivery_for_package(db, order, package, actor=actor)
 
@@ -423,6 +428,11 @@ def refuse_if_odos_collects_it_anyway(order: Order, package: OrderPackage) -> No
                 "them ready, and the rider comes to you."
             ),
         )
+
+
+def search_ran_out(db: Session, delivery: Delivery) -> bool:
+    """Every rider was asked and none took it. Nothing asks them again on its own."""
+    return delivery.status == DeliveryStatus.PENDING_ASSIGNMENT.value and not waits_for_run(db, delivery)
 
 
 def waits_for_run(db: Session, delivery: Delivery, *, now: datetime | None = None) -> bool:

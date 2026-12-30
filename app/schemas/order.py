@@ -281,6 +281,8 @@ class ShopperPackageDeliveryRead(BaseModel):
     vehicle_type: str | None = None
     rider_phone: str | None = None
     dropoff_code: str | None = None
+    #: The rider typed it wrong five times. ODOS support makes a new one.
+    dropoff_code_locked: bool = False
     eta_minutes: int | None = None
 
 

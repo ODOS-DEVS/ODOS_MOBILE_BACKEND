@@ -886,6 +886,8 @@ class VendorOrderDeliveryRead(BaseModel):
     #: Wrong pickup-code tries the rider has left (5 locks the code); null
     #: outside the pickup window.
     code_attempts_left: int | None = None
+    #: The search for a rider ended without one: the shop may ask again.
+    can_ask_again: bool = False
     #: Plain-words step for the seller order page.
     step_label: str | None = None
 

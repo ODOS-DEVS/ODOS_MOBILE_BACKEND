@@ -589,6 +589,7 @@ def vendor_delivery_summaries(
     """
     from app.models import ACTIVE_STATUSES, Courier, Delivery
     from app.schemas.vendor import VendorOrderDeliveryRead
+    from app.services.delivery_dispatch_service import search_ran_out
     from app.services.delivery_steps import shop_step_label
     from app.services.delivery_views import vendor_code_fields
 
@@ -635,6 +636,7 @@ def vendor_delivery_summaries(
             picked_up_at=delivery.picked_up_at,
             delivered_at=delivery.delivered_at,
             step_label=shop_step_label(delivery.status),
+            can_ask_again=search_ran_out(db, delivery),
             **vendor_code_fields(db, delivery),
         )
     return result
@@ -2591,8 +2593,17 @@ def update_vendor_order_status(
                 detail="One ODOS rider collects this order from every shop on it, so you don't send it yourself.",
             )
     current_status = package.vendor_status
-    if next_status == current_status == "cancelled":
-        # A second tap. The refund and the stock went back the first time.
+    if next_status == current_status != "out_for_delivery":
+        # A second tap. The refund and the stock went back the first time, the
+        # customer was told, and a collect code keeps the wrong tries it has had.
+        # (A second "out for delivery" sends a returned package again.)
+        if payload.ready_in_minutes and next_status in ("confirmed", "processing"):
+            package.ready_by = datetime.now(UTC) + timedelta(minutes=payload.ready_in_minutes)
+            if package.trip_group is not None:
+                offer_when_all_nearly_ready(db, order, package)
+        elif next_status == "ready":
+            offer_ready_order(db, order, actor=user)
+        db.commit()
         already = _serialize_vendor_order(db, user, order)
         if already is None:
             raise HTTPException(
@@ -2881,6 +2892,19 @@ def notify_vendor_order_departure(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You can only send this heads-up once your items are ready.",
         )
+    from app.services.delivery_dispatch_service import active_delivery_for_order
+
+    # Only the shop's own person: "your seller is heading out" is untrue otherwise.
+    run = active_delivery_for_order(db, order.id, store_id=package.store_id)
+    if order.delivery_method == "collect" or (run is not None and run.fleet == "odos" and run.courier_id is not None):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The customer is collecting this order from you."
+                if order.delivery_method == "collect"
+                else "An ODOS rider has this order, and the customer can see where they are."
+            ),
+        )
     # Throttled per package: on a three-shop order each shop gets to announce
     # its own departure, but only once.
     if package.departure_notified_at:
@@ -2900,7 +2924,7 @@ def notify_vendor_order_departure(
             db,
             order.user,
             kind="vendor_departing",
-            title="Your seller is heading out 🚴",
+            title="Your seller is heading out",
             body=f"Order #{order.order_number} is being brought to you right now!",
             icon="bicycle-outline",
             accent="info",
@@ -2912,7 +2936,7 @@ def notify_vendor_order_departure(
         )
         dispatch_customer_order_push(
             user=order.user,
-            title="Your seller is heading out 🚴",
+            title="Your seller is heading out",
             body=f"Order #{order.order_number} is being brought to you right now!",
             order=order,
             notification_event=departure_event,

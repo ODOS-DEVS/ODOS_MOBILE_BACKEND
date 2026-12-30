@@ -423,7 +423,9 @@ def reset_code(db: Session, admin: User, delivery_id: uuid.UUID, which: str) -> 
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The pickup code can only be reset while a rider is collecting the delivery.",
             )
-        codes.issue_pickup_code(delivery)
+        code = codes.new_code()
+        for each in trips.same_shop(db, delivery):
+            codes.issue_pickup_code(each, code)
         store = db.get(Store, delivery.vendor_id) if delivery.vendor_id else None
         if store is not None and store.vendor_user_id and order is not None:
             notify_user(

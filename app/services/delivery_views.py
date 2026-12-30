@@ -101,6 +101,7 @@ def attach_shopper_deliveries(db: Session, order: Order, viewer: User) -> None:
                 rider.phone_number if rider and delivery.status in RIDER_PHONE_TO_SHOPPER else None
             ),
             dropoff_code=codes.dropoff_code_for_holder(db, delivery) if is_owner else None,
+            dropoff_code_locked=is_owner and codes.dropoff_code_is_locked(db, delivery),
             eta_minutes=eta_minutes_without_calling(delivery, courier),
         )
 
