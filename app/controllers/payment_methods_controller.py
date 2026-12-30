@@ -1,10 +1,11 @@
 """Payment methods controller for multi-provider payment support."""
 
+import uuid
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.models import User
+from app.models import Order, User
 from app.services.payment_provider import PaymentProviderFactory, PaymentProviderType
 
 
@@ -23,6 +24,14 @@ def get_available_payment_methods(db: Session, current_user: User) -> dict[str, 
     }
 
 
+def _own_order(db: Session, user: User, order_id: str) -> Order | None:
+    try:
+        order = db.get(Order, uuid.UUID(order_id))
+    except ValueError:
+        return None
+    return order if order and order.user_id == user.id else None
+
+
 async def initiate_payment(
     db: Session,
     current_user: User,
@@ -32,7 +41,6 @@ async def initiate_payment(
 ) -> dict[str, Any]:
     """Initiate payment through specified provider."""
     from app.core.auth import require_user
-    from app.models import Order
 
     require_user(current_user)
 
@@ -53,19 +61,9 @@ async def initiate_payment(
             "message": f"Payment provider not configured: {provider}",
         }
 
-    # Get order
-    order = db.get(Order, order_id)
-    if not order:
-        return {
-            "success": False,
-            "message": "Order not found",
-        }
-
-    if order.user_id != current_user.id:
-        return {
-            "success": False,
-            "message": "Unauthorized",
-        }
+    order = _own_order(db, current_user, order_id)
+    if order is None:
+        return {"success": False, "message": "Order not found"}
 
     # Initiate payment
     from app.services.payment_provider import PaymentInitiationRequest
@@ -103,6 +101,9 @@ async def verify_payment_status(
     from app.core.auth import require_user
 
     require_user(current_user)
+
+    if _own_order(db, current_user, order_id) is None:
+        return {"success": False, "message": "Order not found"}
 
     # Validate provider
     try:

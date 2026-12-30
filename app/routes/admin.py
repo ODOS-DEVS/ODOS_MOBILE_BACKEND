@@ -148,7 +148,7 @@ from app.core.admin_permissions import (
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import limit_login
-from app.helpers.request_models import validated
+from app.helpers.request_models import json_body, validated
 from app.models import User
 from app.routes.admin_list_params import AdminListParams
 from app.schemas.admin import (
@@ -414,7 +414,7 @@ async def admin_login(request: Request, db: Session = Depends(get_db)):
                 password=str(form_data.get("password", "")),
             )
         else:
-            payload = await request.json()
+            payload = await json_body(request)
             credentials = UserLogin.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc

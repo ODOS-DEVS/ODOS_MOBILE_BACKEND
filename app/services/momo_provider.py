@@ -1,5 +1,6 @@
 """MTN Momo payment provider integration."""
 
+import logging
 from typing import Any
 
 import httpx
@@ -12,6 +13,8 @@ from app.services.payment_provider import (
     PaymentVerificationRequest,
     PaymentVerificationResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class MomoProvider(PaymentProvider):
@@ -89,7 +92,7 @@ class MomoProvider(PaymentProvider):
                 return PaymentInitiationResponse(
                     provider=self.provider_type,
                     success=False,
-                    message=f"Failed to initiate Momo payment: {response.text}",
+                    message="Failed to initiate Momo payment.",
                 )
 
         except httpx.TimeoutException:
@@ -98,11 +101,12 @@ class MomoProvider(PaymentProvider):
                 success=False,
                 message="Momo payment service timeout. Please try again.",
             )
-        except Exception as e:
+        except Exception:
+            logger.warning("Mobile money request failed", exc_info=True)
             return PaymentInitiationResponse(
                 provider=self.provider_type,
                 success=False,
-                message=f"Error initiating Momo payment: {str(e)}",
+                message="Error initiating Momo payment.",
             )
 
     async def verify_payment(
@@ -159,12 +163,13 @@ class MomoProvider(PaymentProvider):
                     gateway_response="Unable to verify payment status",
                 )
 
-        except Exception as e:
+        except Exception:
+            logger.warning("Mobile money request failed", exc_info=True)
             return PaymentVerificationResponse(
                 provider=self.provider_type,
                 order_id=request.order_id,
                 status="pending",
-                gateway_response=f"Verification error: {str(e)}",
+                gateway_response="Unable to verify payment status",
             )
 
     def get_supported_payment_methods(self) -> list[dict[str, Any]]:

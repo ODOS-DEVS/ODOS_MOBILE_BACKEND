@@ -18,17 +18,29 @@ as `RequestValidationError` -- which puts the response back on the path FastAPI 
 used. This is that, in one place, so the next multipart route does not have to rediscover it.
 
     payload = validated(VendorProductCreate, name=name, price=price, ...)
-    payload = validated(ReturnRequestCreate, **await request.json())
+    payload = validated_from(ReturnRequestCreate, await json_body(request))
 """
 
 from __future__ import annotations
 
 from typing import TypeVar
 
+from fastapi import HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+async def json_body(request: Request) -> object:
+    """The body as JSON, or a 422 when it is not JSON at all."""
+    try:
+        return await request.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The request body is not valid JSON.",
+        ) from exc
 
 
 def validated(model: type[ModelT], /, **fields) -> ModelT:

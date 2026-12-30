@@ -1,10 +1,11 @@
 import uuid
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
+from app.services.image_host_policy import validate_image_url
 
 
 class OrderItemCreate(BaseModel):
@@ -158,7 +159,9 @@ class ReturnRequestCreate(BaseModel):
     quantity: int = Field(default=1, ge=1, le=99)
     reason: str = Field(min_length=2, max_length=160)
     details: str | None = Field(default=None, max_length=1000)
-    evidence_image_urls: list[str] | None = None
+    evidence_image_urls: list[Annotated[str, AfterValidator(validate_image_url)]] | None = Field(
+        default=None, max_length=10
+    )
 
     @field_validator("reason", "details", mode="before")
     @classmethod

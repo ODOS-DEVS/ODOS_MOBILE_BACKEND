@@ -33,6 +33,7 @@ from app.schemas.chat import (
     SupportChatThreadEnsurePayload,
 )
 from app.services.admin_rbac import has_permission
+from app.services.image_host_policy import DisallowedImageHost, validate_image_url
 from app.services.inventory_service import PLATFORM_STORE_SLUG
 from app.services.media_service import save_chat_attachment_upload
 from app.services.push_service import (
@@ -248,6 +249,14 @@ def _get_platform_store_or_404(db: Session) -> Store:
         db.add(store)
         db.flush()
     return store
+
+
+def _odos_picture(url: str | None) -> str | None:
+    """Only our own pictures: anyone else's address would report who opened the chat."""
+    try:
+        return validate_image_url(url)
+    except DisallowedImageHost:
+        return None
 
 
 def _get_product_for_store(
@@ -576,7 +585,7 @@ def ensure_store_chat_thread(
     elif payload.product_title or payload.product_image_url:
         thread.product_id = payload.product_id
         thread.product_title = payload.product_title
-        thread.product_image_url = payload.product_image_url
+        thread.product_image_url = _odos_picture(payload.product_image_url)
         thread.service_id = thread.service_title = thread.service_image_url = None
     elif service is not None:
         # Title and image taken from the listing, never from the payload: the

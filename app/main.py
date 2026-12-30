@@ -15,6 +15,7 @@ from app.core.error_reporting import init_error_reporting
 from app.core.log_redaction import hide_tokens_in_logs
 from app.core.redis_client import close_redis, get_redis
 from app.middleware.event_logging import EventLoggingMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
 from app.routes import (
     account,
@@ -60,7 +61,6 @@ from app.routes import (
     vendor,
     vendor_analytics,
     vendor_campaigns,
-    vendor_inventory,
     vouchers,
     wishlist,
 )
@@ -460,6 +460,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(EventLoggingMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 uploads_directory = Path(settings.media_root)
 uploads_directory.mkdir(parents=True, exist_ok=True)
@@ -510,7 +511,6 @@ app.include_router(courier.router, prefix="/api")
 app.include_router(courier_day.router, prefix="/api")
 app.include_router(vendor_analytics.router, prefix="/api")
 app.include_router(vendor_campaigns.router, prefix="/api")
-app.include_router(vendor_inventory.router, prefix="/api")
 app.include_router(email_marketing.router, prefix="/api")
 app.include_router(customer_segmentation.router, prefix="/api")
 app.include_router(advanced_analytics.router, prefix="/api")

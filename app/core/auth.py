@@ -160,18 +160,3 @@ def require_admin(user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access is required for this action.",
         )
-
-
-def require_vendor(user: User) -> None:
-    """Verify user is vendor; raise HTTPException if not."""
-    from app.models.user import UserRole, VendorStatus
-
-    is_vendor = (
-        user.role == UserRole.VENDOR
-        or (hasattr(user, "vendor_status") and user.vendor_status == VendorStatus.APPROVED)
-    )
-    if not is_vendor:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Vendor access required",
-        )
