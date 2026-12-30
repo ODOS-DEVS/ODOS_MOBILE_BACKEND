@@ -102,6 +102,10 @@ _memory_hits: dict[str, list[float]] = {}
 _MEMORY_KEYS_MAX = 50_000
 
 
+def _memory_key(rule: RateLimitRule) -> str:
+    return f"{rule.scope}:{rule.identifier.strip().lower()}"
+
+
 def _enforce_in_memory(rule: RateLimitRule) -> None:
     if rule.limit <= 0 or rule.window_seconds <= 0:
         return
@@ -109,7 +113,7 @@ def _enforce_in_memory(rule: RateLimitRule) -> None:
     now = time.monotonic()
     if len(_memory_hits) > _MEMORY_KEYS_MAX:
         _memory_hits.clear()
-    key = f"{rule.scope}:{rule.identifier.strip().lower()}"
+    key = _memory_key(rule)
     window_start = now - rule.window_seconds
     hits = [ts for ts in _memory_hits.get(key, []) if ts > window_start]
 
@@ -124,6 +128,25 @@ def _enforce_in_memory(rule: RateLimitRule) -> None:
 
     hits.append(now)
     _memory_hits[key] = hits
+
+
+def refuse_if_used_up(rule: RateLimitRule) -> None:
+    """Refuse when a limit has been reached, without counting this request."""
+    client = get_redis() if redis_is_enabled() else None
+    try:
+        used = int(client.get(_redis_key(rule.scope, rule.identifier)) or 0) if client else None
+    except Exception as exc:
+        logger.warning("Rate limit could not use Redis: %s", exc)
+        used = None
+    if used is None:
+        since = time.monotonic() - rule.window_seconds
+        used = sum(at > since for at in _memory_hits.get(_memory_key(rule), []))
+    if used >= rule.limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please wait before trying again.",
+            headers={"Retry-After": str(rule.window_seconds)},
+        )
 
 
 def enforce_rate_limits_with_memory_fallback(rules: list[RateLimitRule]) -> None:
@@ -386,11 +409,18 @@ def limit_voucher_code(user: User) -> None:
     )
 
 
+def _wrong_voucher_codes(user: User) -> RateLimitRule:
+    return RateLimitRule("vouchers:wrong-code:user", str(user.id), 60, 3600)
+
+
 def limit_wrong_voucher_code(user: User) -> None:
     """The cart prices a typed code again on every change, so only codes that don't exist count."""
-    enforce_rate_limits_with_memory_fallback(
-        [RateLimitRule("vouchers:wrong-code:user", str(user.id), 60, 3600)]
-    )
+    enforce_rate_limits_with_memory_fallback([_wrong_voucher_codes(user)])
+
+
+def refuse_after_wrong_voucher_codes(user: User) -> None:
+    """Once the wrong codes are used up, right ones are refused as well."""
+    refuse_if_used_up(_wrong_voucher_codes(user))
 
 
 def limit_voucher_gift(user: User) -> None:

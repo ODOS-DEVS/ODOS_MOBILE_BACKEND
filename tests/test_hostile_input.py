@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import io
+import pkgutil
 import uuid
+import zlib
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from app import schemas
 from app.core.auth import get_current_user, get_optional_current_user
 from app.core.database import get_db
 from app.core.security import create_access_token
@@ -81,7 +85,7 @@ def test_an_endless_number_is_a_bad_request(client, rating):
         )
     finally:
         app.dependency_overrides.clear()
-    assert answer.status_code == 400
+    assert answer.status_code == 422
 
 
 def test_a_cart_has_a_most_lines():
@@ -150,6 +154,24 @@ def test_a_customer_name_is_not_a_sum_in_the_export(db, monkeypatch):
     assert row == f"""a@b.co,"'=HYPERLINK(""https://evil.example""),x",{segment},1,0"""
 
 
+def test_no_form_falls_over_a_value_of_the_wrong_kind():
+    """Clean-ups run before the type is checked, so each has to let odd values through to that check."""
+    fallen = []
+    for module in pkgutil.iter_modules(schemas.__path__):
+        for form in vars(importlib.import_module(f"app.schemas.{module.name}")).values():
+            if not (isinstance(form, type) and issubclass(form, BaseModel)):
+                continue
+            for field in form.model_fields:
+                for value in (5, 1.5, 1e400, True, [1], [[None]], {"a": 1}, "", None):
+                    try:
+                        form.model_validate({field: value})
+                    except ValidationError:
+                        pass
+                    except Exception as exc:
+                        fallen.append(f"{form.__name__}.{field} {value!r}: {exc}")
+    assert not fallen
+
+
 # --- Photos -----------------------------------------------------------------
 
 
@@ -177,6 +199,26 @@ def test_a_photo_no_longer_says_where_it_was_taken(kind):
     assert now.info.get("icc_profile") == b"colours"
     if kind == "JPEG":
         assert now.getexif().get(ORIENTATION) == 6
+
+
+def test_a_photo_loses_every_extra_part_a_camera_adds():
+    def part(marker: int, body: bytes) -> bytes:
+        return bytes([0xFF, marker]) + (len(body) + 2).to_bytes(2, "big") + body
+
+    before = _photo("JPEG")
+    # Content credentials, a maker's own part, and a stray byte some cameras leave.
+    odd = before[:2] + part(0xEB, b"JP made at 5.6N") + part(0xE5, b"PhoneMaker") + b"\x00" + before[2:]
+    after = without_hidden_details("image/jpeg", odd)
+    now = Image.open(io.BytesIO(after))
+    assert b"5.6N" not in after and b"PhoneMaker" not in after and not now.getexif().get_ifd(GPS)
+    assert now.tobytes() == Image.open(io.BytesIO(before)).tobytes()
+
+    see_through = io.BytesIO()
+    Image.new("P", (20, 20)).save(see_through, "PNG", transparency=0)
+    plain = see_through.getvalue()
+    body = b"caBX" + b"made at 5.6N"
+    credentials = (len(body) - 4).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+    assert without_hidden_details("image/png", plain[:33] + credentials + plain[33:]) == plain
 
 
 @pytest.mark.parametrize("data", [b"", b"\xff\xd8\xff", b"\xff\xd8" + b"\xff" * 50, b"\x89PNG\r\n\x1a\n1", b"RIFF\x00\x00\x00\x00WEBP"])
@@ -220,6 +262,22 @@ def test_the_cart_is_no_place_to_guess_promo_codes(db, make_user, monkeypatch):
     assert len(counted) == 1
 
 
+def test_after_too_many_wrong_codes_a_right_one_is_not_given_away(db, make_user):
+    from app.controllers.voucher_controller import count_unknown_code
+
+    db.add(Voucher(code="REALCODE8", title="Real", reward_text="5 off", scope="odos", discount_type="fixed", discount_value=5))
+    db.flush()
+    guesser, honest = make_user(), make_user()
+    for n in range(60):
+        count_unknown_code(db, guesser, f"guess-{n}")
+    for code in ("one-more-guess", "realcode8"):
+        with pytest.raises(HTTPException) as refused:
+            count_unknown_code(db, guesser, code)
+        assert refused.value.status_code == 429
+    count_unknown_code(db, guesser, None)
+    count_unknown_code(db, honest, "realcode8")
+
+
 # --- What a shopper's phone does when they tap ------------------------------
 
 
@@ -228,7 +286,7 @@ def test_a_shop_cannot_leave_a_number_or_email_that_acts():
 
     _refuse_contact_that_acts("+233 24 000 0000", "shop@example.com")
     _refuse_contact_that_acts(None, "")
-    for phone, email in (("*170*1#", None), (None, "a@b.co?bcc=x@y.z")):
+    for phone, email in (("*170*1#", None), ("%2A170%23123", None), (None, "a@b.co?bcc=x@y.z")):
         with pytest.raises(HTTPException) as refused:
             _refuse_contact_that_acts(phone, email)
         assert refused.value.status_code == 422

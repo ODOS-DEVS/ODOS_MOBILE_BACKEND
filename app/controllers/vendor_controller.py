@@ -879,8 +879,9 @@ def _refuse_links_that_run(*links: str | None) -> None:
 
 def _refuse_contact_that_acts(phone: str | None, email: str | None) -> None:
     """Tapping these opens the shopper's dialler or mail. A network code such as
-    *170# could move their money, and "?" writes the email for them."""
-    if phone and re.search(r"[*#]", phone):
+    *170# could move their money, and "?" writes the email for them. "%2A" is a
+    star to a dialler too."""
+    if phone and re.search(r"[*#%]", phone):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Enter a phone number shoppers can call."
         )

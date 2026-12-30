@@ -40,6 +40,7 @@ from app.models import (
     Order,
     OrderItem,
     OrderPackage,
+    ProviderTeamMember,
     ReturnRequest,
     SavedAddress,
     SavedPaymentMethod,
@@ -129,7 +130,7 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
         )
         if owed > 0:
             blockers.append(
-                f"Your vendor wallet still holds GH₵{owed:,.2f}. "
+                f"Your seller wallet still holds GH₵{owed:,.2f}. "
                 "Withdraw it before deleting your account."
             )
 
@@ -249,9 +250,20 @@ def _erase_rider(db: Session, user: User) -> list[str]:
 def _erase_seller(db: Session, user: User) -> list[str]:
     """Closes any shop still open, and takes the person out of the seller records.
     Returns the private documents to destroy once the rest is committed."""
+    documents: list[str] = []
     for store in db.scalars(select(Store).where(Store.vendor_user_id == user.id)):
         if not is_deleted(store):
             delete_store(db, store, actor=user)
+        if store.business_certificate_key:
+            documents.append(store.business_certificate_key)
+        store.business_certificate_key = None
+        store.phone = store.email = store.whatsapp_url = None
+        store.address = store.latitude = store.longitude = None
+        db.execute(
+            update(ProviderTeamMember)
+            .where(ProviderTeamMember.store_id == store.id)
+            .values(phone_number=None, email=None)
+        )
 
     wallet = db.scalar(select(VendorWallet).where(VendorWallet.vendor_user_id == user.id))
     if wallet is not None:
@@ -259,7 +271,6 @@ def _erase_seller(db: Session, user: User) -> list[str]:
         wallet.payout_provider = wallet.payout_provider_code = None
         wallet.paystack_recipient_code = None
 
-    documents: list[str] = []
     for application in db.scalars(select(VendorApplication).where(VendorApplication.user_id == user.id)):
         if application.business_certificate_key:
             documents.append(application.business_certificate_key)
@@ -268,7 +279,8 @@ def _erase_seller(db: Session, user: User) -> list[str]:
         application.phone_number = "deleted"
         application.whatsapp_number = None
         application.store_location = application.store_latitude = application.store_longitude = None
-    return documents
+    # An approved shop and its application can name the same file.
+    return list(dict.fromkeys(documents))
 
 
 def delete_account(db: Session, user: User) -> None:

@@ -373,7 +373,7 @@ def _check_login_lockout(email: str) -> None:
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
                 "Too many failed sign-in attempts. Try again in "
-                f"{minutes} minute{'' if minutes == 1 else 's'}."
+                f"{minutes} minute{'' if minutes == 1 else 's'}, or reset your password."
             ),
             headers={"Retry-After": str(retry_after)},
         )
@@ -1136,6 +1136,8 @@ def reset_password(
     user.expo_push_token = user.push_session_key = None
     db.commit()
     db.refresh(user)
+    # Someone else's wrong guesses must not keep out the owner who just proved the address.
+    _clear_login_attempts(normalized_email)
     realtime_manager.close_user_sync(str(user.id))
     _dispatch_password_changed_success(user)
 

@@ -6,7 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.rate_limit import limit_wrong_voucher_code
+from app.core.rate_limit import limit_wrong_voucher_code, refuse_after_wrong_voucher_codes
 from app.models import Product, Store, User, Voucher, VoucherAssignment, VoucherRedemption
 from app.schemas.order import OrderItemCreate
 from app.schemas.voucher import (
@@ -511,7 +511,11 @@ def assign_voucher_to_user(
 def count_unknown_code(db: Session, user: User, code: str | None) -> None:
     from app.services.promotion_service import normalize_voucher_code
 
-    if code and db.scalar(select(Voucher.id).where(Voucher.code == normalize_voucher_code(code))) is None:
+    if not code:
+        return
+    # Before looking: a real code still answered to a guesser would tell it from the refused ones.
+    refuse_after_wrong_voucher_codes(user)
+    if db.scalar(select(Voucher.id).where(Voucher.code == normalize_voucher_code(code))) is None:
         limit_wrong_voucher_code(user)
 
 

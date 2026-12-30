@@ -15,16 +15,26 @@ import struct
 from PIL import Image
 
 _ORIENTATION = 0x0112
-#: Exif and XMP (APP1), Photoshop/IPTC (APP13) and comments.
-_JPEG_PRIVATE = {0xE1, 0xED, 0xFE}
+#: Everything an app may add to a photo is APP0 to APP15 or a comment. The picture needs
+#: only JFIF (APP0), the colour profile (part of APP2) and Adobe's colour note (APP14).
+#: The rest is where, when and with what it was taken, content credentials included.
+_JPEG_EXTRAS = {*range(0xE0, 0xF0), 0xFE}
+_JPEG_KEPT_EXTRAS = {0xE0: b"JFIF\x00", 0xE2: b"ICC_PROFILE\x00", 0xEE: b"Adobe"}
 _JPEG_MARKER = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
-_PNG_PRIVATE = {b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"tIME"}
-_WEBP_PRIVATE = {b"EXIF", b"XMP "}
+#: The parts a decoder must know start with a capital. These others change how it looks.
+_PNG_KEPT_EXTRAS = {
+    b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"cICP", b"sBIT", b"pHYs", b"bKGD", b"acTL", b"fcTL", b"fdAT",
+}
+_WEBP_KEPT = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"}
 
 
 def _orientation_segment(data: bytes) -> bytes:
-    with Image.open(io.BytesIO(data)) as image:
-        turned = image.getexif().get(_ORIENTATION, 1)
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            turned = image.getexif().get(_ORIENTATION, 1)
+    except Exception:
+        # Details too damaged to read are no reason to publish them.
+        return b""
     if turned not in range(2, 9):
         return b""
     exif = Image.Exif()
@@ -37,11 +47,10 @@ def _clean_jpeg(data: bytes) -> bytes:
     kept = [data[:2], _orientation_segment(data)]
     index = 2
     while True:
-        # Any number of fill bytes may stand before a marker.
-        while data[index + 1] == 0xFF:
-            index += 1
-        if data[index] != 0xFF:
-            raise ValueError("not a JPEG marker")
+        # Viewers skip stray and fill bytes before a marker, so they can't be a reason to give up.
+        if (at := _JPEG_MARKER.search(data, index)) is None:
+            raise ValueError("no JPEG marker left")
+        index = at.start()
         marker = data[index + 1]
         if marker == 0xD9:
             kept.append(data[index : index + 2])
@@ -54,8 +63,8 @@ def _clean_jpeg(data: bytes) -> bytes:
                 kept.append(data[index:])
                 return b"".join(kept)
             end = found.start()
-        # APP2 "MPF" points at extra pictures after the end, which carry details of their own.
-        if marker not in _JPEG_PRIVATE and not (marker == 0xE2 and data[index + 4 : index + 8] == b"MPF\x00"):
+        kept_extra = _JPEG_KEPT_EXTRAS.get(marker)
+        if marker not in _JPEG_EXTRAS or (kept_extra and data.startswith(kept_extra, index + 4)):
             kept.append(data[index:end])
         index = end
 
@@ -66,7 +75,7 @@ def _clean_png(data: bytes) -> bytes:
     while index < len(data):
         length, kind = struct.unpack(">I4s", data[index : index + 8])
         end = index + 12 + length
-        if kind not in _PNG_PRIVATE:
+        if kind[:1].isupper() or kind in _PNG_KEPT_EXTRAS:
             kept.append(data[index:end])
         if kind == b"IEND":
             break
@@ -85,7 +94,7 @@ def _clean_webp(data: bytes) -> bytes:
         if kind == b"VP8X":
             # The flags that say an EXIF and an XMP part follow.
             chunk = chunk[:8] + bytes([chunk[8] & ~0x0C]) + chunk[9:]
-        if kind not in _WEBP_PRIVATE:
+        if kind in _WEBP_KEPT:
             kept.append(chunk)
         index = end
     body = b"WEBP" + b"".join(kept)

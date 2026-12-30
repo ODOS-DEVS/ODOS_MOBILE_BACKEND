@@ -18,6 +18,7 @@ from app.main import app
 from app.models import (
     OrderItem,
     Product,
+    ProviderTeamMember,
     ReturnRequest,
     Store,
     User,
@@ -25,6 +26,7 @@ from app.models import (
     VendorApplication,
     VendorStatus,
 )
+from app.services import account_deletion_service
 
 PASSWORD = "Tr!ckyMango7"
 
@@ -70,8 +72,10 @@ def test_the_wrong_kind_of_value_is_refused_not_a_crash(client, fields):
     assert sign_up(client, **fields).status_code == 422
 
 
-def test_a_login_that_is_not_json_is_refused_not_a_crash(client):
-    answer = client.post("/api/auth/login", content=b"{", headers={"Content-Type": "application/json"})
+@pytest.mark.parametrize("path", ["/api/auth/login", "/api/admin/auth/login"])
+@pytest.mark.parametrize("body", [b"{", b"[" * 100_000], ids=["cut off", "nested"])
+def test_a_login_that_is_not_json_is_refused_not_a_crash(client, path, body):
+    answer = client.post(path, content=body, headers={"Content-Type": "application/json"})
     assert answer.status_code == 422
 
 
@@ -178,6 +182,17 @@ def test_a_reset_by_email_also_confirms_the_email(client, db, person):
     assert answer.status_code == 200
 
 
+def test_a_reset_ends_a_lock_someone_else_caused(client, db, person):
+    user = person()
+    wrong = [client.post("/api/auth/login", json={"email": user.email, "password": "nope"}).status_code for _ in range(6)]
+    assert wrong == [401] * 5 + [429]
+    give_reset_code(db, user)
+    token = client.post("/api/auth/verify-reset-code", json={"email": user.email, "code": "123456"}).json()["reset_token"]
+    fresh = {"email": user.email, "reset_token": token, "new_password": "An0ther!Mango"}
+    assert client.post("/api/auth/reset-password", json=fresh).status_code == 200
+    assert client.post("/api/auth/login", json={"email": user.email, "password": "An0ther!Mango"}).status_code == 200
+
+
 def test_a_blocked_account_cannot_reset_its_password(client, db, person):
     user = person(is_active=False)
     give_reset_code(db, user)
@@ -237,14 +252,25 @@ def seller(db, person):
     return user, store, application
 
 
-def test_a_seller_who_leaves_takes_the_shop_and_the_card_number_along(client, db, seller):
+def test_a_seller_who_leaves_takes_the_shop_and_the_card_number_along(client, db, seller, monkeypatch):
     user, store, application = seller
+    store.phone, store.email, store.address, store.latitude = "0245550105", "ama@example.com", "12 Home Street", 5.6
+    store.business_certificate_key = application.business_certificate_key = "s3:vendors/certificates/x/card.pdf"
+    helper = ProviderTeamMember(store_id=store.id, full_name="Esi", phone_number="0245550106", email="esi@example.com")
+    db.add(helper)
+    db.flush()
+    destroyed = []
+    monkeypatch.setattr(account_deletion_service, "remove_private_document", destroyed.append)
     answer = client.request("DELETE", "/api/account", json={"password": PASSWORD}, headers=signed_in(user))
     assert answer.status_code == 204
     db.refresh(store)
     db.refresh(application)
     assert store.status == "deleted" and store.deleted_at
     assert (application.ghana_card_number, application.phone_number) == (None, "deleted")
+    db.refresh(helper)
+    assert (store.phone, store.email, store.address, store.latitude, store.business_certificate_key) == (None,) * 5
+    assert (helper.phone_number, helper.email) == (None, None)
+    assert destroyed == ["s3:vendors/certificates/x/card.pdf"]
 
 
 def test_an_open_return_holds_both_sides(client, db, person, make_order, seller):
