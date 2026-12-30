@@ -488,7 +488,10 @@ def _fallback_reply(
             escalated=True,
         )
 
-    if re.search(r"\b(book|bookings?|appointments?|services)\b", text):
+    # "Book me a plumber" asks for a booking. "A book about cooking" is something to read.
+    if re.search(
+        r"\bbookings?\b|\bappointments?\b|\bservices\b|\b(?:to|i|we|can|you|please|and|my) book\b|^book\b", text
+    ) and not re.search(r"\bbooks\b|\bbook (?:about|on|by|called|for (?:kids|children|school))\b", text):
         return _build_chat_response(
             reply=(
                 "Open Services, choose one and pick a time. You pay in the app, and ODOS holds the money "

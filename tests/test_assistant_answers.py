@@ -50,6 +50,19 @@ def test_booking_has_an_answer_and_a_signed_in_person_is_not_told_to_log_in():
     assert "Log in" not in _fallback_reply(AssistantChatRequest(message="Hello"), User(full_name="Ama")).reply
 
 
+@pytest.mark.parametrize(
+    ("question", "is_booking"),
+    [
+        ("Can I book a plumber?", True), ("Book a cleaner", True), ("Where are my bookings?", True),
+        ("a book about cooking", False), ("I want a cooking book", False), ("Do you sell books?", False),
+        ("Can I buy a book on Ghana?", False), ("Looking for my book about yam", False),
+    ],
+)
+def test_a_book_to_read_is_not_a_booking(question, is_booking):
+    actions = _fallback_reply(AssistantChatRequest(message=question), None).suggested_actions
+    assert ("/screens/services" in [action.route for action in actions[:1]]) is is_booking
+
+
 def test_a_reopened_chat_keeps_each_question_above_its_answer(db, make_user):
     chat = AssistantConversation(user_id=make_user().id)
     db.add(chat)

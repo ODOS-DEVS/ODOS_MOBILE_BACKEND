@@ -42,11 +42,15 @@ def send_back(db: Session, delivery: Delivery) -> None:
         context={"reason": delivery.failure_reason} if delivery.failure_reason else None,
     )
     from app.services.delivery_settlement_service import package_for_delivery
+    from app.services.order_package_service import order_tracking_eta
 
     # Nobody can have received it, so the clock that pays the shop stops here.
     package = package_for_delivery(db, delivery)
     if package is not None:
         package.auto_release_at = None
+        package.tracking_eta = "Going back to the shop"
+        if (order := db.get(Order, delivery.order_id)) is not None:
+            order.tracking_eta = order_tracking_eta(order)
     tell_vendor_coming_back(db, delivery)
 
 

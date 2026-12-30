@@ -626,6 +626,8 @@ def test_a_failed_delivery_goes_back_and_the_shop_confirms_it(db, live, client_a
     body = _fail(db, live, client_as)
     assert body["status"] == "return_required" and body["allowed_intents"] == ["start_return"]
     assert body["failure_reason"] == "No answer"
+    db.refresh(live.order)
+    assert live.order.tracking_eta == "Going back to the shop"  # not "with your rider"
     rider, shop = client_as(live.rider_user), live.vendor_user
     assert _go(rider, live, "start-return")["status"] == "returning_to_vendor"
     # The rider can't finish it themselves.
