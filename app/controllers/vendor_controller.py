@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
@@ -26,6 +26,7 @@ from app.models import (
     NotificationEvent,
     Order,
     OrderItem,
+    OrderPackage,
     Product,
     ReturnRequest,
     Review,
@@ -2139,6 +2140,19 @@ def list_vendor_inventory_feed(
     ]
 
 
+def _join_own_package(statement, user: User):
+    """Joins this shop's package, with the stage its part of the order is at.
+
+    `Order.vendor_status` is the whole order's: with two shops on it, a package this
+    shop had cancelled still counted as sold once the other shop delivered.
+    """
+    statement = statement.outerjoin(
+        OrderPackage,
+        and_(OrderPackage.order_id == Order.id, OrderPackage.vendor_user_id == user.id),
+    )
+    return statement, func.coalesce(OrderPackage.vendor_status, Order.vendor_status)
+
+
 def list_vendor_product_performance(
     db: Session,
     user: User,
@@ -2163,18 +2177,20 @@ def list_vendor_product_performance(
         hour=0, minute=0, second=0, microsecond=0
     ) - timedelta(days=window_days - 1)
 
-    rows = db.execute(
+    statement, stage = _join_own_package(
         select(
             OrderItem.product_id,
             func.sum(OrderItem.quantity).label("units_sold"),
             func.sum(OrderItem.line_total).label("gross_sales"),
             func.count(func.distinct(OrderItem.order_id)).label("order_count"),
             func.max(func.coalesce(Order.placed_at, Order.created_at)).label("last_sold_at"),
-        )
-        .join(Order, OrderItem.order_id == Order.id)
-        .where(
+        ).join(Order, OrderItem.order_id == Order.id),
+        user,
+    )
+    rows = db.execute(
+        statement.where(
             OrderItem.vendor_user_id == user.id,
-            Order.vendor_status.in_(VENDOR_SALES_ORDER_STATUSES),
+            stage.in_(VENDOR_SALES_ORDER_STATUSES),
             func.coalesce(Order.placed_at, Order.created_at) >= period_start,
             OrderItem.product_id.is_not(None),
         )
@@ -2335,18 +2351,20 @@ def fetch_vendor_analytics(
         or 0
     )
 
-    top_rows = db.execute(
+    statement, stage = _join_own_package(
         select(
             OrderItem.product_id,
             OrderItem.title,
             OrderItem.image_url,
             func.sum(OrderItem.quantity).label("units_sold"),
             func.sum(OrderItem.line_total).label("gross_sales"),
-        )
-        .join(Order, OrderItem.order_id == Order.id)
-        .where(
+        ).join(Order, OrderItem.order_id == Order.id),
+        user,
+    )
+    top_rows = db.execute(
+        statement.where(
             OrderItem.vendor_user_id == user.id,
-            Order.vendor_status == "delivered",
+            stage == "delivered",
             func.coalesce(Order.placed_at, Order.created_at) >= period_start,
         )
         .group_by(OrderItem.product_id, OrderItem.title, OrderItem.image_url)
