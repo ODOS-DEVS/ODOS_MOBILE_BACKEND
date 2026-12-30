@@ -282,6 +282,12 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
     from app.services.kutanapay_service import (
         get_checkout as kutanapay_get_checkout,
     )
+    from app.services.kutanapay_service import (
+        normalize_status as kutanapay_normalize_status,
+    )
+    from app.services.kutanapay_service import (
+        parse_amount_to_subunit,
+    )
 
     checkout_id = transaction.provider_transaction_id
     if not checkout_id:
@@ -313,6 +319,19 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
         return settle_booking_payment(db, transaction, payload)
 
     payload = kutanapay_get_checkout(checkout_id)
+    if (
+        kutanapay_normalize_status(payload.get("status")) == "paid"
+        and parse_amount_to_subunit(payload.get("amount")) != transaction.amount_subunit
+    ):
+        # As for orders: paid, but not what the booking costs, so nothing is
+        # confirmed on it. Kept on the row for the finance desk.
+        now = datetime.now(UTC)
+        transaction.status = "failed"
+        transaction.gateway_response = "Transaction amount mismatch."
+        transaction.raw_response = payload
+        transaction.verified_at = transaction.last_checked_at = now
+        db.commit()
+        return {"payment_status": "failed", "booking_id": str(transaction.booking_id), "paid": False}
     return settle_booking_payment(db, transaction, payload)
 
 
