@@ -319,6 +319,14 @@ def verify_booking_payment(db: Session, transaction: PaymentTransaction) -> dict
         return settle_booking_payment(db, transaction, payload)
 
     payload = kutanapay_get_checkout(checkout_id)
+    # As for orders: this check and the webhook race, so the row is read again
+    # once the booking is held. A payment that already did its work keeps it,
+    # whatever the gateway says about it afterwards.
+    booking = db.scalar(select(Booking).where(Booking.id == transaction.booking_id).with_for_update())
+    db.refresh(transaction)
+    if transaction.paid_at is not None:
+        db.commit()
+        return _paid_answer(transaction, booking)
     if (
         kutanapay_normalize_status(payload.get("status")) == "paid"
         and parse_amount_to_subunit(payload.get("amount")) != transaction.amount_subunit
@@ -371,6 +379,10 @@ def settle_booking_payment(db: Session, transaction: PaymentTransaction, payload
         }
 
     booking = apply_verified_booking_payment(db, transaction, payload)
+    return _paid_answer(transaction, booking)
+
+
+def _paid_answer(transaction: PaymentTransaction, booking: Booking | None) -> dict:
     return {
         "payment_status": "paid",
         "booking_id": str(transaction.booking_id),

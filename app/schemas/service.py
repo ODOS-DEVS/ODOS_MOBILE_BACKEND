@@ -46,6 +46,8 @@ ListPrice = Annotated[float, Field(ge=0), AfterValidator(_cedis_or_free)]
 Words = Annotated[str, StringConstraints(strip_whitespace=True)]
 Line = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
 TWO_WEEKS = 60 * 24 * 14
+#: A time on the shop's own clock. An offset sent with it can't be compared with one sent without.
+ClockTime = Annotated[time, AfterValidator(lambda value: value.replace(tzinfo=None))]
 
 # --------------------------------------------------------------------------
 # Categories
@@ -469,8 +471,8 @@ class ServiceWrite(BaseModel):
 
 class AvailabilityRuleWrite(BaseModel):
     weekday: int = Field(ge=0, le=6)
-    start_time: time
-    end_time: time
+    start_time: ClockTime
+    end_time: ClockTime
 
     @field_validator("end_time")
     @classmethod
@@ -491,8 +493,8 @@ class AvailabilityRuleRead(AvailabilityRuleWrite):
 class AvailabilityExceptionWrite(BaseModel):
     exception_date: date
     is_available: bool = False
-    start_time: time | None = None
-    end_time: time | None = None
+    start_time: ClockTime | None = None
+    end_time: ClockTime | None = None
     note: str | None = Field(default=None, max_length=255)
     #: Null closes the date for every service the store runs.
     service_id: str | None = None

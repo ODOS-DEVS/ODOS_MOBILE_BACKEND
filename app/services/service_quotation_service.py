@@ -198,6 +198,10 @@ def place_offer(
 
     if quotation.status in ("accepted", "declined", "withdrawn", "expired"):
         raise QuotationError("This request is closed.")
+    # Only a new price from the provider brings an expired quote back, so a
+    # customer's offer on one could never be accepted.
+    if actor_role == "customer" and quotation.expires_at and quotation.expires_at <= moment:
+        raise QuotationError("This quotation has expired. Ask for a new one.")
 
     for existing in quotation.offers:
         if existing.status == "pending":

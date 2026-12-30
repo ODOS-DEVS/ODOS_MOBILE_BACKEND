@@ -145,6 +145,11 @@ def test_overlapping_hours_are_refused_and_old_ones_offer_each_time_once(db, wor
     assert len(starts) == len(set(starts)) == 7
 
 
+def test_hours_sent_with_an_offset_are_read_as_the_shops_own():
+    rule = AvailabilityRuleWrite.model_validate({"weekday": 0, "start_time": "09:00Z", "end_time": "12:00"})
+    assert (rule.start_time, rule.end_time) == (time(9), time(12))
+
+
 def test_an_extra_taken_twice_needs_twice_the_time(db, work):
     vendor, _, service = work
     service.duration_minutes = 60
@@ -187,6 +192,11 @@ def test_a_short_payment_confirms_nothing(db, work, monkeypatch):
     assert payments.verify_booking_payment(db, paid)["paid"] is True
     assert row.status == "confirmed"
 
+    for later in ({"status": "failed"}, {"status": "pending"}, {"status": "paid", "amount": 5}):
+        monkeypatch.setattr(kutanapay_service, "get_checkout", lambda _id, said=later: said)
+        assert payments.verify_booking_payment(db, paid)["paid"] is True
+        assert (paid.status, row.status) == ("paid", "confirmed")
+
 
 # --- Quotes ---
 
@@ -219,6 +229,9 @@ def test_an_expired_quote_is_not_offered_to_accept(db, work):
     db.flush()
     assert not can_accept(quote, actor_role="customer")
     _refused(400, lambda: accept_customer_quotation(db, quote.id, QuotationAcceptWrite(), work[1]), "expired")
+    _refused(400, lambda: counter_quotation(db, quote.id, QuotationOfferWrite(amount=200), work[1]), "expired")
+    counter_quotation(db, quote.id, QuotationOfferWrite(amount=250), work[0])
+    assert can_accept(quote, actor_role="customer")
 
 
 def test_turning_a_quote_down_tells_the_other_side(db, work):
