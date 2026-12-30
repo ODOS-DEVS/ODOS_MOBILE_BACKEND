@@ -580,6 +580,17 @@ def validate_voucher_configuration(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Percent vouchers cannot exceed 100%.",
         )
+    if discount_type in {"percent", "fixed"} and discount_value <= 0 and promotion_type != "bogo":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter how much the voucher takes off.",
+        )
+    if owner_type == "vendor" and discount_type == "bogo":
+        # The seller form has no buy and get quantities, so it could never take anything off.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Shop vouchers take off a percentage or a fixed amount.",
+        )
     if owner_type == "vendor":
         if scope != "store" or not store_id:
             raise HTTPException(

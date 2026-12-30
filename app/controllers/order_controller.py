@@ -592,6 +592,19 @@ def prepare_order_for_checkout(
         voucher_code=payload.voucher_code,
         include_auto_apply=True,
     )
+    if abs(promo_result.discount_amount - payload.discount_amount) > 0.01:
+        # The website and older apps show only the code the shopper typed, not the
+        # promotions that apply by themselves. The discount they saw is the one they get.
+        shown = calculate_best_discount(
+            db,
+            user,
+            payload.items,
+            validated_shipping,
+            voucher_code=payload.voucher_code,
+            include_auto_apply=False,
+        )
+        if abs(shown.discount_amount - payload.discount_amount) <= 0.01:
+            promo_result = shown
     # Neither note may commit: a wallet checkout holds the shopper's balance locked
     # from before this point until the order is saved, and a commit lets go of it.
     if payload.voucher_code and promo_result.rejected_promotions:

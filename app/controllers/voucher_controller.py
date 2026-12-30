@@ -273,6 +273,9 @@ def list_user_vouchers(db: Session, user: User) -> list[VoucherWalletRead]:
 
     payloads: list[VoucherWalletRead] = []
     for voucher in vouchers:
+        if voucher.starts_at and voucher.starts_at > now:
+            # Not usable yet, and the wallet can only call it "expired".
+            continue
         status_value = _wallet_status(
             voucher,
             now=now,
@@ -607,7 +610,7 @@ def calculate_promotions(
         eligible_subtotal_amount=result.eligible_subtotal_amount,
         applied_promotions=[
             AppliedPromotionRead(
-                voucher_id=uuid.UUID(promo.voucher_id),
+                voucher_id=uuid.UUID(promo.voucher_id) if promo.voucher_id else None,
                 code=promo.code,
                 title=promo.title,
                 promotion_type=promo.promotion_type,

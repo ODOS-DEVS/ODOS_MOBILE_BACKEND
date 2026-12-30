@@ -43,7 +43,8 @@ class PromotionCalculateRequest(BaseModel):
 
 
 class AppliedPromotionRead(BaseModel):
-    voucher_id: uuid.UUID
+    #: None for a member discount, which is not a voucher.
+    voucher_id: uuid.UUID | None = None
     code: str
     title: str
     promotion_type: str

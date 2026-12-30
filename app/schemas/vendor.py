@@ -8,6 +8,7 @@ from app.models import VendorStatus
 from app.models.inventory import MAX_STOCK
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
+from app.schemas.times import UtcDatetime
 
 
 class VendorApplicationCategoryRead(BaseModel):
@@ -422,8 +423,8 @@ class VendorVoucherUpsert(BaseModel):
     usage_limit: int | None = Field(default=None, ge=1)
     per_user_limit: int | None = Field(default=None, ge=1)
     is_active: bool = True
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     product_ids: list[str] | None = None
     excluded_product_ids: list[str] | None = None
 

@@ -427,6 +427,11 @@ def calculate_best_discount(
 
     selected = _resolve_promotion_set(candidates)
     result = _merge_quotes(base_subtotal, shipping_amount, selected)
+    if manual is not None and str(manual.id) in seen_ids:
+        # Typing a code never leaves the shopper with less than that code is worth.
+        alone = _merge_quotes(base_subtotal, shipping_amount, [candidates[0]])
+        if alone.discount_amount > result.discount_amount:
+            result = alone
     result.rejected_promotions = rejected
     _apply_loyalty_tier_discount(db, user, result)
     return result

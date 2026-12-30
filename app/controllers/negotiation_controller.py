@@ -46,6 +46,7 @@ from app.services.negotiation_service import (
 )
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.safety_service import block_state, require_can_message
+from app.services.shopper_alerts_service import effective_prices
 
 logger = logging.getLogger(__name__)
 
@@ -355,7 +356,12 @@ def start_negotiation(db: Session, user: User, payload) -> NegotiationRead:
     # Offers travel through the chat, so a block stops them too.
     require_can_message(db, user.id, product.vendor_user_id)
 
-    validate_offer(product, unit_price=payload.unit_price, quantity=payload.quantity)
+    validate_offer(
+        product,
+        unit_price=payload.unit_price,
+        quantity=payload.quantity,
+        todays_price=effective_prices(db, [product])[product.id],
+    )
 
     # One opening offer at a time per shopper, so a double tap can't open two.
     db.execute(select(User.id).where(User.id == user.id).with_for_update())
@@ -482,7 +488,12 @@ def counter_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) -
     quantity = payload.quantity or (pending or negotiation.offers[-1]).quantity
     # A vendor countering above their own list price would be nonsense; a
     # shopper countering above it should just buy the thing.
-    validate_offer(product, unit_price=payload.unit_price, quantity=quantity)
+    validate_offer(
+        product,
+        unit_price=payload.unit_price,
+        quantity=quantity,
+        todays_price=effective_prices(db, [product])[product.id],
+    )
 
     if pending:
         pending.status = OfferStatus.SUPERSEDED.value

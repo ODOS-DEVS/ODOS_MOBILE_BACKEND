@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -9,6 +9,7 @@ from app.models import VendorStatus
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
 from app.schemas.payment import AdminPaymentTransactionRead
+from app.schemas.times import UtcDatetime
 from app.services.image_host_policy import DisallowedImageHost, validate_image_url
 
 
@@ -700,8 +701,8 @@ class AdminVoucherUpsert(BaseModel):
     usage_limit: int | None = Field(default=None, ge=1)
     per_user_limit: int | None = Field(default=None, ge=1)
     is_active: bool = True
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     campaign_tag: str | None = Field(default=None, max_length=50)
     promotion_type: str = Field(default="coupon", max_length=30)
     priority: int = Field(default=0, ge=0, le=1000)
@@ -1136,8 +1137,8 @@ class AdminPromoBannerUpsert(BaseModel):
     link_type: str = Field(default="deals", min_length=1, max_length=30)
     campaign_tag: str | None = Field(default=None, max_length=50)
     placement: str = Field(default="home", min_length=1, max_length=30)
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
 
     @field_validator(
         "title",
@@ -1180,14 +1181,9 @@ class AdminFlashSaleEventUpsert(BaseModel):
     subtitle: str | None = Field(default=None, max_length=255)
     sort_order: int | None = Field(default=None, ge=0, le=9999)
     status: str = Field(default="active", min_length=1, max_length=30)
-    starts_at: datetime | None = None
-    ends_at: datetime
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime
     product_ids: list[str] = Field(default_factory=list)
-
-    @field_validator("starts_at", "ends_at")
-    @classmethod
-    def times_are_in_utc(cls, value: datetime | None) -> datetime | None:
-        return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
     @field_validator("slug", "title", "subtitle", "status", mode="before")
     @classmethod
@@ -1256,8 +1252,8 @@ class AdminMerchandisingCampaignUpsert(BaseModel):
     is_active: bool = True
     is_featured: bool = False
     visibility: str = Field(default="public", min_length=1, max_length=20)
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     display_priority: int | None = Field(default=0, ge=0, le=9999)
     max_products: int | None = Field(default=None, ge=1, le=5000)
     product_sort: str = Field(default="manual", min_length=1, max_length=30)
@@ -1265,7 +1261,7 @@ class AdminMerchandisingCampaignUpsert(BaseModel):
     include_entire_marketplace: bool = False
     allow_vendor_opt_in: bool = False
     #: Last moment vendors may nominate. Null runs the window to the campaign end.
-    submission_deadline: datetime | None = None
+    submission_deadline: UtcDatetime | None = None
     requires_proposed_price: bool = False
     min_discount_percent: int | None = Field(default=None, ge=1, le=99)
     #: Invite every approved vendor when this save publishes the campaign. Ignored on a

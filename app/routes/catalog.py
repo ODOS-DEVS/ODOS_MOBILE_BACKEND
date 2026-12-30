@@ -71,6 +71,7 @@ from app.services.homepage_layout_service import (
     default_sections,
     resolve_effective_layout,
 )
+from app.services.pricing_service import seconds_until_prices_change
 from app.services.store_section_service import list_sections, products_in_section
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
@@ -171,6 +172,7 @@ def get_products(
     )
     serialized = serialize_catalog_products(db, products)
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -200,6 +202,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
             detail="That product was not found.",
         )
 
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, serialized.model_dump(mode="json"), ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -467,6 +470,7 @@ def get_deal_products(
         offset=offset,
     )
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -552,6 +556,7 @@ def get_flash_sale_event_products(
 
     serialized = list_flash_sale_event_products(db, slug)
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized

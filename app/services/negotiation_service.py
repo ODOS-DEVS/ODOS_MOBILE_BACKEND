@@ -23,6 +23,7 @@ from app.models.negotiation import (
     OfferStatus,
     PriceNegotiation,
 )
+from app.services.money_text import cedis
 from app.services.order_state_service import SETTLED_PAYMENT_STATUSES
 
 #: References a human can read down the phone during a dispute.
@@ -65,10 +66,14 @@ def max_negotiable_quantity(product: Product) -> int:
 def validate_offer(
     product: Product,
     *,
-    unit_price: int,
+    unit_price: float,
     quantity: int,
+    todays_price: float,
 ) -> None:
-    """Reject an offer that could never become a valid order.
+    """Reject an offer that could never become a valid order, or that beats nothing.
+
+    `todays_price` is what anyone pays now, sales included. Agreeing to more
+    than that would cost the shopper money.
 
     The vendor's floor is checked here but never named in the error: telling a
     shopper "too low, the minimum is 420" hands them the vendor's private
@@ -79,10 +84,10 @@ def validate_offer(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Enter an offer above zero.",
         )
-    if unit_price > product.price:
+    if unit_price > todays_price:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"That is above the listed price of {product.price}. Buy it at the listed price instead.",
+            detail=f"That is above today's price of {cedis(todays_price)}, which anyone can pay.",
         )
     if quantity < 1:
         raise HTTPException(

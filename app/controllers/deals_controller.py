@@ -1,5 +1,3 @@
-from datetime import UTC, datetime
-
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -7,48 +5,19 @@ from app.controllers.campaign_controller import list_public_campaigns
 from app.controllers.catalog_controller import (
     list_active_flash_sale_events,
     list_promo_banners,
-    serialize_catalog_products,
 )
 from app.controllers.voucher_controller import list_public_promotions
 from app.core.promo_banner_config import PROMO_CAMPAIGN_TAGS
-from app.models import Product, Voucher
+from app.models import Voucher
 from app.schemas.catalog import DealsHubRead, DealsHubSectionRead
-
-
-def _active_deal_products(db: Session, *, limit: int = 24) -> list:
-    now = datetime.now(UTC)
-    products = list(
-        db.scalars(
-            select(Product)
-            .where(
-                Product.is_active.is_(True),
-                Product.status == "active",
-                Product.stock > 0,
-            )
-            .order_by(Product.updated_at.desc())
-            .limit(limit * 3)
-        ).all()
-    )
-
-    deal_products = []
-    for product in products:
-        if product.old_price is not None and product.old_price > product.price:
-            if product.sale_starts_at and product.sale_starts_at > now:
-                continue
-            if product.sale_ends_at and product.sale_ends_at < now:
-                continue
-            deal_products.append(product)
-        if len(deal_products) >= limit:
-            break
-
-    return serialize_catalog_products(db, deal_products)
+from app.services.deal_catalog_service import list_deal_products
 
 
 def get_deals_hub(db: Session, user_id: str | None = None) -> DealsHubRead:
     banners = list_promo_banners(db, placement="deals")
     flash_events = list_active_flash_sale_events(db)
     promotions = list_public_promotions(db, user_id=user_id)
-    deal_products = _active_deal_products(db)
+    deal_products = list_deal_products(db, limit=24)
     campaigns = list_public_campaigns(db, limit=24, user_id=user_id)
 
     sections: list[DealsHubSectionRead] = []
