@@ -290,6 +290,21 @@ def test_a_typed_code_is_never_worth_less_than_it_says(basket):
     assert price(typed.code).discount_amount == 20
 
 
+def test_a_member_discount_can_be_priced_when_it_is_switched_on(db, shop, make_user, monkeypatch):
+    from app.controllers.voucher_controller import calculate_promotions
+    from app.core.config import settings
+    from app.schemas.voucher import PromotionCalculateRequest
+    from app.services.loyalty_service import get_or_create_loyalty_account
+
+    monkeypatch.setattr(settings, "loyalty_tier_discounts_enabled", True)
+    shopper = make_user()
+    get_or_create_loyalty_account(db, shopper).tier_level = "silver"
+    line = OrderItemCreate(product_id=shop.product().id, title="Shirt", quantity=1, unit_price=200)
+    answer = calculate_promotions(db, shopper, PromotionCalculateRequest(items=[line], shipping_amount=0))
+    tier = next(promo for promo in answer.applied_promotions if promo.promotion_type == "loyalty_tier")
+    assert tier.voucher_id is None and tier.discount_amount == 10
+
+
 def test_codes_that_add_up_still_do(basket):
     voucher, price = basket
     voucher(5, auto_apply=True, stackable=True, priority=9)
