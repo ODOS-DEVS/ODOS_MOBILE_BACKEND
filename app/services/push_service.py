@@ -56,7 +56,7 @@ def customer_order_status_push_copy(
         ),
     )
     if tracking_eta and vendor_status not in {"delivered", "cancelled", "out_for_delivery"}:
-        body = f"{body.rstrip('.')} · {tracking_eta}"
+        body = f"{body.rstrip('.')}. {tracking_eta}"
     return title, body
 
 

@@ -108,7 +108,7 @@ def _dispatch_wallet_topup_notifications(
         send_expo_push_notification(
             user=user,
             title="Wallet topped up",
-            body=f"{wallet.currency} {amount:.2f} added · Balance {wallet.currency} {balance_after:.2f}",
+            body=f"{wallet.currency} {amount:.2f} added. Your balance is {wallet.currency} {balance_after:.2f}.",
             data=build_push_data(
                 push_type="wallet_topup",
                 route_type="customer_wallet",

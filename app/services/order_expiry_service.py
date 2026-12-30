@@ -153,7 +153,7 @@ def expire_unpaid_orders(db: Session | None = None) -> int:
                 title="Order expired",
                 body=(
                     f"Order #{order.order_number} expired because payment wasn't completed. "
-                    "Nothing was charged — you can order again any time."
+                    "Nothing was charged. You can order again any time."
                 ),
             )
             db.commit()

@@ -371,7 +371,7 @@ def _finalise_cancellation(
     # holding the payment. Saying so is the difference between a notice and a scare.
     vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
     if refund is not None:
-        vendor_body += " ODOS is refunding the customer — nothing is owed by you."
+        vendor_body += " ODOS is refunding the customer, and nothing is owed by you."
     # Unpaid orders never reached a vendor, so they hear nothing about them
     # (BIZ-002: vendors were told "Paid order cancelled" about orders they
     # could not see).
