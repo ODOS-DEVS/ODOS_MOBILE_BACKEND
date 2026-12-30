@@ -16,7 +16,7 @@ from app.core.database import get_db
 from app.core.security import create_access_token
 from app.main import app
 from app.middleware import body_limit
-from app.models import Product, Store, User
+from app.models import Product, Store, User, Voucher
 from app.services.image_privacy import without_hidden_details
 
 GPS = 0x8825
@@ -176,3 +176,38 @@ def test_a_storage_refusal_keeps_its_details_to_itself():
             return {"error": {"message": "Invalid Signature. String to sign - 'folder=odos/products'"}}
 
     assert "Signature" not in _cloudinary_request_error(Refused()).detail
+
+
+# --- Guessing promo codes ---------------------------------------------------
+
+
+def test_the_cart_is_no_place_to_guess_promo_codes(db, make_user, monkeypatch):
+    from app.controllers.voucher_controller import count_unknown_code
+    from app.core import rate_limit
+
+    counted: list[str] = []
+    monkeypatch.setattr(rate_limit, "enforce_rate_limits_with_memory_fallback", lambda rules: counted.extend(r.scope for r in rules))
+    user = make_user()
+    count_unknown_code(db, user, None)
+    assert counted == []
+    count_unknown_code(db, user, "nobody-made-this")
+    assert counted == ["vouchers:wrong-code:user"]
+
+    db.add(Voucher(code="REALCODE9", title="Real", reward_text="5 off", scope="odos", discount_type="fixed", discount_value=5))
+    db.flush()
+    count_unknown_code(db, user, "realcode9")
+    assert len(counted) == 1
+
+
+# --- What a shopper's phone does when they tap ------------------------------
+
+
+def test_a_shop_cannot_leave_a_number_or_email_that_acts():
+    from app.controllers.vendor_controller import _refuse_contact_that_acts
+
+    _refuse_contact_that_acts("+233 24 000 0000", "shop@example.com")
+    _refuse_contact_that_acts(None, "")
+    for phone, email in (("*170*1#", None), (None, "a@b.co?bcc=x@y.z")):
+        with pytest.raises(HTTPException) as refused:
+            _refuse_contact_that_acts(phone, email)
+        assert refused.value.status_code == 422

@@ -867,6 +867,19 @@ def _refuse_links_that_run(*links: str | None) -> None:
             )
 
 
+def _refuse_contact_that_acts(phone: str | None, email: str | None) -> None:
+    """Tapping these opens the shopper's dialler or mail. A network code such as
+    *170# could move their money, and "?" writes the email for them."""
+    if phone and re.search(r"[*#]", phone):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Enter a phone number shoppers can call."
+        )
+    if email and re.search(r"[?&]", email):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Enter an email address, like shop@example.com."
+        )
+
+
 def _application_text(value: str, missing: str) -> str:
     text = clean_person_name(value)
     if len(text) < 2:
@@ -2984,6 +2997,7 @@ async def update_vendor_store(
     _refuse_links_that_run(
         instagram_url, facebook_url, tiktok_url, twitter_url, whatsapp_url, website_url
     )
+    _refuse_contact_that_acts(phone, email)
 
     market = get_market(db, market_id)
     store.title = name.strip()

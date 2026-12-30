@@ -6,6 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.rate_limit import limit_wrong_voucher_code
 from app.models import Product, Store, User, Voucher, VoucherAssignment, VoucherRedemption
 from app.schemas.order import OrderItemCreate
 from app.schemas.voucher import (
@@ -500,7 +501,15 @@ def assign_voucher_to_user(
     return assignment
 
 
+def count_unknown_code(db: Session, user: User, code: str | None) -> None:
+    from app.services.promotion_service import normalize_voucher_code
+
+    if code and db.scalar(select(Voucher.id).where(Voucher.code == normalize_voucher_code(code))) is None:
+        limit_wrong_voucher_code(user)
+
+
 def preview_voucher(db: Session, user: User, payload: VoucherPreviewRequest) -> VoucherPreviewRead:
+    count_unknown_code(db, user, payload.voucher_code)
     quote = build_voucher_quote(
         db,
         user,
@@ -571,6 +580,7 @@ def calculate_promotions(
 ) -> PromotionCalculateRead:
     from app.helpers.promo_audit import log_promo_applied, log_promo_rejections
 
+    count_unknown_code(db, user, payload.voucher_code)
     result = calculate_best_discount(
         db,
         user,

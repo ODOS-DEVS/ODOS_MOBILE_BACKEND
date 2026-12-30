@@ -20,6 +20,7 @@ from app.controllers.order_controller import (
     request_order_reschedule,
     submit_order_delivery_rating,
 )
+from app.controllers.voucher_controller import count_unknown_code
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.helpers.request_models import json_body, validated_from
@@ -132,6 +133,7 @@ def create_new_order(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    count_unknown_code(db, current_user, payload.voucher_code)
     return create_order(db, current_user, payload)
 
 

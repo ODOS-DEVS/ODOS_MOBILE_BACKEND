@@ -386,6 +386,13 @@ def limit_voucher_code(user: User) -> None:
     )
 
 
+def limit_wrong_voucher_code(user: User) -> None:
+    """The cart prices a typed code again on every change, so only codes that don't exist count."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("vouchers:wrong-code:user", str(user.id), 60, 3600)]
+    )
+
+
 def limit_voucher_gift(user: User) -> None:
     """The answer says whether an email address has an account."""
     enforce_rate_limits_with_memory_fallback(
