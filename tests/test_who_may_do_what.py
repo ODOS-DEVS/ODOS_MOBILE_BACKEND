@@ -223,7 +223,8 @@ def test_a_chat_does_not_load_a_strangers_picture(db, client, make_user):
         json={"product_title": "Kente", "product_image_url": "https://evil.example/track.gif"},
     )
     assert answer.status_code < 300
-    assert answer.json()["product"]["image_url"] is None
+    # A title that is no real listing is left out, and its picture with it.
+    assert answer.json()["product"] is None
 
 
 def test_a_team_photo_is_only_ever_one_of_ours():

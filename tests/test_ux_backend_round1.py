@@ -142,7 +142,7 @@ def test_saving_store_settings_confirms_and_exposes_the_stored_contact(db, make_
     assert (before.phone, before.email, before.contact_confirmed_at) == ("0244000111", "owner@example.com", None)
 
     after = asyncio.run(update_vendor_store(
-        db, vendor, name="D19", description="d", category="Fashion", audience_slugs=None, market_id=None,
+        db, vendor, name="D19", description="Bags and shoes", category="Fashion", audience_slugs=None, market_id=None,
         location=None, phone="0244000222", latitude=None, longitude=None, instagram_url=None,
         facebook_url=None, tiktok_url=None, twitter_url=None, whatsapp_url=None, website_url=None,
         region="Greater Accra", city="Accra", logo_image=None, banner_image=None, email="",
