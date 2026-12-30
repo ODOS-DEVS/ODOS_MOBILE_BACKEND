@@ -545,6 +545,13 @@ class VendorWithdrawalRequestRead(BaseModel):
     updated_at: datetime
 
 
+class VendorWalletReleaseRead(BaseModel):
+    order_id: uuid.UUID
+    order_number: str
+    amount: float
+    release_at: datetime
+
+
 class VendorWalletRead(BaseModel):
     id: uuid.UUID
     vendor_user_id: uuid.UUID
@@ -567,6 +574,8 @@ class VendorWalletRead(BaseModel):
     payout_provider: str | None = None
     recent_transactions: list[VendorWalletTransactionRead]
     withdrawal_requests: list[VendorWithdrawalRequestRead]
+    #: Held orders and the day each is due.
+    upcoming_releases: list[VendorWalletReleaseRead] = []
 
 
 class VendorPayoutInstitutionRead(BaseModel):

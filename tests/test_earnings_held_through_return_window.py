@@ -148,3 +148,39 @@ def test_a_cancelled_remainder_does_not_hold_forever(db, make_user, vendor_walle
     order.status, order.delivered_at = "cancelled", None
     db.flush()
     assert wc.withdrawable_balance(db, wallet) == 50.0
+
+
+def test_the_seller_is_told_the_day_every_held_order_is_due(db, make_user, vendor_wallet):
+    """The app used to work this out from the last dozen entries and named the wrong day."""
+    vendor, wallet = vendor_wallet
+    window = settings.return_window_days
+    oldest = _settled_order(db, make_user, vendor, wallet, amount=30, age_days=window - 1)
+    for _ in range(14):
+        _settled_order(db, make_user, vendor, wallet, amount=5, age_days=1)
+    _settled_order(db, make_user, vendor, wallet, amount=9, age_days=window + 1)
+    returning = _settled_order(db, make_user, vendor, wallet, amount=80, age_days=2)
+    db.add(ReturnRequest(order_id=returning.id, order_item_id=returning.items[0].id, user_id=returning.user_id,
+                         request_type="refund", status="requested", quantity=1, reason="Damaged"))
+    db.flush()
+
+    releases = wc.upcoming_vendor_releases(db, vendor.id)
+    assert releases[0].order_number == oldest.order_number
+    assert abs(releases[0].release_at - datetime.now(UTC) - timedelta(days=1)) < timedelta(minutes=5)
+    assert len(releases) == 15
+    # The one being returned is held too, but nobody can say until when.
+    assert wc.held_vendor_earnings(db, vendor.id) == sum(release.amount for release in releases) + 80
+
+
+@pytest.mark.parametrize("method, number", [
+    ("mobile_money", "1234"), ("mobile_money", "abcd"), ("mobile_money", "0302123456"),
+    ("bank_transfer", "abcdefgh"), ("bank_transfer", "12"),
+])
+def test_a_number_nobody_can_be_paid_on_is_refused(method, number):
+    with pytest.raises(HTTPException) as refused:
+        wc._payout_account_number(method, number)
+    assert refused.value.status_code == 422
+
+
+def test_a_payout_number_is_kept_as_it_will_be_paid():
+    assert wc._payout_account_number("mobile_money", "+233 24 123 4567") == "0241234567"
+    assert wc._payout_account_number("bank_transfer", "1441 0000-81234") == "1441000081234"

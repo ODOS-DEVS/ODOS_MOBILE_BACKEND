@@ -22,6 +22,7 @@ from app.controllers.notification_controller import (
 from app.core.admin_pagination import paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
 from app.core.config import settings
+from app.core.phone import normalize_ghana_mobile
 from app.helpers.admin_audit import log_admin_withdrawal_decision
 from app.models import (
     Order,
@@ -42,6 +43,7 @@ from app.schemas.vendor import (
     VendorPayoutInstitutionRead,
     VendorWalletPayoutDetailsUpdate,
     VendorWalletRead,
+    VendorWalletReleaseRead,
     VendorWalletTransactionRead,
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
@@ -224,7 +226,7 @@ def _serialize_vendor_withdrawal_request(
 
 #: How much history the vendor wallet response carries. The client reveals it
 #: a page at a time; this is the ceiling on what it can reveal.
-VENDOR_WALLET_HISTORY_LIMIT = 12
+VENDOR_WALLET_HISTORY_LIMIT = 60
 
 
 def _recent_vendor_transactions(db: Session, wallet: VendorWallet):
@@ -256,26 +258,12 @@ _SETTLED_RETURN_STATUSES = ("rejected", "refunded", "exchanged")
 _NO_DELIVERY_DATE_COMING = ("cancelled", "expired", "payment_failed", "delivered", "completed")
 
 
-def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
-    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
-
-    Sales were credited to `available_balance` the moment an order was
-    delivered and could be withdrawn the same minute. A shopper who then
-    returned the item was refunded with money ODOS had already paid out, and
-    the vendor's wallet went negative with no way to recover it.
-
-    Derived from the ledger rather than kept as a second balance: for every
-    order whose settlement is younger than `settings.return_window_days`, or
-    that has a return still open, the *net* the vendor holds for it (credit
-    less any reversal already taken) is held back. Nothing about how earnings
-    are credited changes; only what may be withdrawn.
-    """
+def _held_orders(vendor_user_id, cutoff: datetime):
+    """The orders whose earnings may not be withdrawn yet."""
     from sqlalchemy import or_
 
     from app.models import Order, ReturnRequest
 
-    current = now or datetime.now(UTC)
-    cutoff = current - timedelta(days=int(settings.return_window_days))
     recently_settled = select(VendorWalletTransaction.order_id).where(
         VendorWalletTransaction.vendor_user_id == vendor_user_id,
         VendorWalletTransaction.kind == "sale_settlement",
@@ -303,7 +291,26 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
     under_return = select(ReturnRequest.order_id).where(
         ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES),
     )
-    held_orders = union(recently_settled, window_open, under_return).subquery()
+    return union(recently_settled, window_open, under_return).subquery()
+
+
+def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
+    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
+
+    Sales were credited to `available_balance` the moment an order was
+    delivered and could be withdrawn the same minute. A shopper who then
+    returned the item was refunded with money ODOS had already paid out, and
+    the vendor's wallet went negative with no way to recover it.
+
+    Derived from the ledger rather than kept as a second balance: for every
+    order whose settlement is younger than `settings.return_window_days`, or
+    that has a return still open, the *net* the vendor holds for it (credit
+    less any reversal already taken) is held back. Nothing about how earnings
+    are credited changes; only what may be withdrawn.
+    """
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(days=int(settings.return_window_days))
+    held_orders = _held_orders(vendor_user_id, cutoff)
     per_order = (
         select(func.sum(VendorWalletTransaction.amount).label("net"))
         .where(
@@ -315,6 +322,55 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
     )
     held = db.scalar(select(func.coalesce(func.sum(func.greatest(per_order.c.net, 0)), 0)))
     return _round_money(float(held or 0))
+
+
+def upcoming_vendor_releases(
+    db: Session, vendor_user_id, *, now: datetime | None = None
+) -> list[VendorWalletReleaseRead]:
+    """The held orders with a day set for their money, soonest first.
+
+    An order under a return, or with a parcel still to come, has no day yet.
+    """
+    window = timedelta(days=int(settings.return_window_days))
+    current = now or datetime.now(UTC)
+    held_orders = _held_orders(vendor_user_id, current - window)
+    rows = db.execute(
+        select(
+            Order.id,
+            Order.order_number,
+            func.sum(VendorWalletTransaction.amount),
+            func.greatest(
+                func.max(VendorWalletTransaction.created_at).filter(
+                    VendorWalletTransaction.kind == "sale_settlement"
+                ),
+                Order.delivered_at,
+            ),
+        )
+        .join(VendorWalletTransaction, VendorWalletTransaction.order_id == Order.id)
+        .where(
+            VendorWalletTransaction.vendor_user_id == vendor_user_id,
+            Order.id.in_(select(held_orders.c[0])),
+            Order.delivered_at.is_not(None) | Order.status.in_(_NO_DELIVERY_DATE_COMING),
+            Order.id.not_in(
+                select(ReturnRequest.order_id).where(
+                    ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES)
+                )
+            ),
+        )
+        .group_by(Order.id)
+        .having(func.sum(VendorWalletTransaction.amount) > 0)
+    )
+    releases = [
+        VendorWalletReleaseRead(
+            order_id=order_id,
+            order_number=order_number,
+            amount=_round_money(float(amount)),
+            release_at=counted_from + window,
+        )
+        for order_id, order_number, amount, counted_from in rows
+        if counted_from
+    ]
+    return sorted(releases, key=lambda release: release.release_at)
 
 
 def withdrawable_balance(db: Session, wallet: VendorWallet) -> float:
@@ -369,6 +425,11 @@ def _serialize_vendor_wallet(
             _serialize_vendor_withdrawal_request(request)
             for request in withdrawal_requests
         ],
+        upcoming_releases=(
+            upcoming_vendor_releases(session, wallet.vendor_user_id)
+            if session is not None and held > 0
+            else []
+        ),
     )
 
 
@@ -988,6 +1049,19 @@ def list_vendor_payout_institutions(
     return _fetch_supported_payout_institutions(payout_method_type)
 
 
+def _payout_account_number(method: str, number: str) -> str:
+    """The number as it will be paid to, or a refusal before anything is sent to it."""
+    if method == "mobile_money":
+        return normalize_ghana_mobile(number)
+    digits = re.sub(r"[\s-]", "", number)
+    if not re.fullmatch(r"[0-9]{6,20}", digits):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter the bank account number, digits only.",
+        )
+    return digits
+
+
 def update_vendor_payout_details(
     db: Session,
     current_user: User,
@@ -1000,6 +1074,9 @@ def update_vendor_payout_details(
             detail="Choose either mobile money or bank transfer for payouts.",
         )
 
+    account_number = _payout_account_number(
+        payload.payout_method_type, payload.payout_account_number
+    )
     wallet = _load_vendor_wallet(db, current_user.id)
     resolved_provider_name = payload.payout_provider
     resolved_provider_code: str | None = None
@@ -1016,7 +1093,7 @@ def update_vendor_payout_details(
 
         if payload.payout_method_type == "bank_transfer":
             resolved_account = resolve_account_number(
-                account_number=payload.payout_account_number,
+                account_number=account_number,
                 bank_code=institution.code,
             )
             resolved_account_name = str(
@@ -1026,7 +1103,7 @@ def update_vendor_payout_details(
         recipient = create_transfer_recipient(
             recipient_type=PAYOUT_METHOD_TO_RECIPIENT_TYPE[payload.payout_method_type],
             name=resolved_account_name,
-            account_number=payload.payout_account_number,
+            account_number=account_number,
             bank_code=institution.code,
             currency=settings.paystack_currency,
             description=f"ODOS vendor payout for {current_user.email}",
@@ -1040,7 +1117,7 @@ def update_vendor_payout_details(
 
     wallet.payout_method_type = payload.payout_method_type
     wallet.payout_account_name = resolved_account_name
-    wallet.payout_account_number = payload.payout_account_number
+    wallet.payout_account_number = account_number
     wallet.payout_provider = resolved_provider_name
     wallet.payout_provider_code = resolved_provider_code
     wallet.paystack_recipient_code = recipient_code
