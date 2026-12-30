@@ -923,6 +923,11 @@ def create_wallet_checkout(
     _dispatch_vendor_new_order_alerts(db, order)
     db.commit()
     db.refresh(order)
+    return read_wallet_checkout(db, current_user, order)
+
+
+def read_wallet_checkout(db: Session, current_user: User, order: Order) -> WalletCheckoutRead:
+    wallet = get_or_create_customer_wallet(db, current_user.id)
     return WalletCheckoutRead(
         order=OrderRead.model_validate(order),
         wallet_balance_after=round_money(wallet.available_balance),

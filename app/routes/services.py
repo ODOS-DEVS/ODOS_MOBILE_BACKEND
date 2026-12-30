@@ -84,7 +84,7 @@ from app.core import idempotency
 from app.core.auth import get_current_user, get_optional_current_user
 from app.core.database import get_db
 from app.models import User
-from app.models.service import ProviderTeamMember, ServiceAddon, ServicePackage
+from app.models.service import ProviderTeamMember, ServiceAddon, ServicePackage, ServiceQuotation
 from app.schemas.service import (
     AvailabilityExceptionRead,
     AvailabilityExceptionWrite,
@@ -866,9 +866,13 @@ def post_quotation_request(
     payload: QuotationRequestWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     """Describe a job and ask the provider what it would cost."""
-    return create_quotation_request(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServiceQuotation, "service-quotation", current_user.id, idempotency_key,
+        lambda: create_quotation_request(db, service_id, payload, current_user),
+    )
 
 
 def _with_acceptability(quotation, actor_role: str) -> QuotationRead:

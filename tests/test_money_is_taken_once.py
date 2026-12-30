@@ -244,6 +244,69 @@ def test_a_wallet_order_is_booked_like_any_other(db, make_user, shop):
     assert placed.wallet_balance_after == 0
 
 
+@pytest.fixture
+def ask(db, monkeypatch):
+    """Requests as the app sends them, with the name a second try carries."""
+    from fastapi.testclient import TestClient
+    from test_idempotent_creates import _FakeRedis
+
+    from app.core import idempotency
+    from app.core.auth import get_current_user
+    from app.core.database import get_db
+    from app.main import app
+
+    redis = _FakeRedis()
+    monkeypatch.setattr(idempotency, "get_redis", lambda: redis)
+    app.dependency_overrides[get_db] = lambda: db
+
+    def send(user, path, body, key):
+        app.dependency_overrides[get_current_user] = lambda: user
+        return TestClient(app).post(path, json=body, headers={"Idempotency-Key": key})
+
+    yield send
+    app.dependency_overrides.clear()
+
+
+def test_a_wallet_payment_sent_again_is_the_same_order(db, make_user, shop, ask):
+    """The phone lost the answer and paid again: one order, and the money goes once."""
+    _, product = shop
+    shopper = make_user()
+    wallet = _wallet(db, shopper, 1000.0)
+    lamp = product(price=300.0)
+    path = "/api/wallet/customer/checkout"
+    basket = _basket([(lamp, 300.0, 1)]).model_dump(mode="json")
+    first, again = ask(shopper, path, basket, "w1"), ask(shopper, path, basket, "w1")
+    assert (first.status_code, again.status_code) == (200, 200), first.text + again.text
+    assert first.json()["order"]["id"] == again.json()["order"]["id"]
+    assert again.json()["wallet_balance_after"] == 700
+
+    # A refused payment frees its name, and a new name is a new order.
+    dear = _basket([(lamp, 300.0, 3)]).model_dump(mode="json")
+    assert ask(shopper, path, dear, "w2").status_code == 400
+    assert ask(shopper, path, basket, "w2").json()["order"]["id"] != first.json()["order"]["id"]
+    db.refresh(wallet)
+    assert wallet.available_balance == 400
+
+
+def test_a_quote_request_sent_again_is_the_same_request(db, make_user, shop, ask):
+    """It used to answer "You already have an open request", so its photos were never sent."""
+    from app.models.catalog import Store
+    from app.models.service import Service
+
+    vendor, _ = shop
+    store = db.scalar(select(Store).where(Store.vendor_user_id == vendor.id))
+    store.offerings = ["products", "services"]
+    db.add(Service(id="svc_again", slug="svc-again", store_id=store.id, vendor_user_id=vendor.id, title="Wardrobes",
+                   status="active", pricing_model="quote", booking_type="quote"))
+    db.flush()
+    shopper = make_user()
+    path, brief = "/api/services/svc_again/quotations", {"brief": "A wardrobe with two doors."}
+    first, again = ask(shopper, path, brief, "q1"), ask(shopper, path, brief, "q1")
+    assert (first.status_code, again.status_code) == (201, 201), first.text + again.text
+    assert first.json()["id"] == again.json()["id"]
+    assert ask(shopper, path, brief, "q2").status_code == 400
+
+
 def test_a_checkout_the_gateway_closed_frees_the_last_one(db, make_user, shop):
     _, product = shop
     shopper, lamp = make_user(), product()
