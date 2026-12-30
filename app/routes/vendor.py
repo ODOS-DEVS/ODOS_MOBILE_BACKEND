@@ -96,6 +96,7 @@ from app.core.database import get_db
 from app.core.rate_limit import limit_voucher_gift
 from app.helpers.request_models import validated
 from app.models import User
+from app.models.inventory import MAX_STOCK
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
 from app.schemas.catalog import (
     VendorCampaignBriefRead,
@@ -532,7 +533,7 @@ async def add_vendor_product(
     category: Annotated[str, Form(min_length=1, max_length=120)],
     # Text, parsed by the schema with Decimal so 150.50 stays 150.50 (D9).
     price: Annotated[str, Form(min_length=1, max_length=20)],
-    stock: Annotated[int, Form(ge=0)],
+    stock: Annotated[int, Form(ge=0, le=MAX_STOCK)],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
     old_price: Annotated[str | None, Form()] = None,
@@ -556,7 +557,9 @@ async def add_vendor_product(
     # A retried create returns the product the first attempt made (A5-R6).
     from app.core import idempotency
 
-    earlier = idempotency.claim("vendor-product", current_user.id, idempotency_key)
+    # Kept apart from `current_user`, which can't be read once a save has failed.
+    seller_id = current_user.id
+    earlier = idempotency.claim("vendor-product", seller_id, idempotency_key)
     if earlier:
         from app.controllers.vendor_controller import serialize_vendor_product
         from app.models import Product
@@ -590,9 +593,9 @@ async def add_vendor_product(
     try:
         created = await create_vendor_product(db, current_user, payload, images)
     except Exception:
-        idempotency.release("vendor-product", current_user.id, idempotency_key)
+        idempotency.release("vendor-product", seller_id, idempotency_key)
         raise
-    idempotency.remember("vendor-product", current_user.id, idempotency_key, created.id)
+    idempotency.remember("vendor-product", seller_id, idempotency_key, created.id)
     return created
 
 
@@ -623,7 +626,7 @@ async def patch_vendor_product(
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
     price: Annotated[str | None, Form(max_length=20)] = None,
     old_price: Annotated[str | None, Form()] = None,
-    stock: Annotated[int | None, Form(ge=0)] = None,
+    stock: Annotated[int | None, Form(ge=0, le=MAX_STOCK)] = None,
     image_key: Annotated[str | None, Form(min_length=1, max_length=100)] = None,
     image_url: Annotated[str | None, Form(max_length=500)] = None,
     image_urls: Annotated[str | None, Form(max_length=4000)] = None,
@@ -638,6 +641,8 @@ async def patch_vendor_product(
     negotiation_max_quantity: Annotated[str | None, Form()] = None,
     negotiation_note: Annotated[str | None, Form(max_length=255)] = None,
     status_value: Annotated[str | None, Form(alias="status", max_length=30)] = None,
+    #: Fields to empty, by name and separated by commas, such as "color_options,size_options".
+    clear: Annotated[str | None, Form(max_length=255)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
     # Only the fields the client actually sent.
@@ -656,10 +661,8 @@ async def patch_vendor_product(
     # gets through, and the SCHEMA normalises it to None — so "not mentioned" and "mentioned as
     # empty" stay distinguishable here even though both end up null downstream.
     #
-    # In practice the controller does not currently clear a column either way (sending
-    # `subcategory=` leaves the existing value), so clearing a field is not expressible through
-    # this endpoint. Noted rather than changed: that is a separate decision from stopping the
-    # data loss, and widening it here would risk the very thing this filter just fixed.
+    # A blank never empties a column, so an app that sends one for something it did not load
+    # does no harm. Emptying is asked for by name, in `clear`.
     fields = {
         "name": name,
         "description": description,
@@ -688,7 +691,9 @@ async def patch_vendor_product(
         VendorProductUpdate,
         **{key: value for key, value in fields.items() if value is not None},
     )
-    return await update_vendor_product(db, current_user, product_id, payload, images)
+    return await update_vendor_product(
+        db, current_user, product_id, payload, images, clear=_split_csv_values(clear) or ()
+    )
 
 
 @router.delete("/products/{product_id}", response_model=MessageResponse)
@@ -1198,6 +1203,11 @@ async def patch_vendor_store(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="business_hours must be valid JSON.",
                 ) from exc
+            if not isinstance(parsed_business_hours, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="business_hours must be the days of the week and their times.",
+                )
 
     return await update_vendor_store(
         db,

@@ -1,6 +1,7 @@
 import logging
 import re
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
@@ -17,7 +18,7 @@ from app.core.admin_permissions import list_admins_with_feature
 from app.core.auth import require_admin
 from app.core.config import settings
 from app.core.person_name import clean_person_name
-from app.core.phone import normalize_ghana_phone
+from app.core.phone import is_valid_ghana_phone, normalize_ghana_phone
 from app.core.product_taxonomy import resolve_product_taxonomy
 from app.models import (
     Market,
@@ -1529,12 +1530,26 @@ def _review_fingerprint(product: Product) -> tuple:
     )
 
 
+#: What a seller may empty by name. A blank field can't say it: older apps send
+#: one for every list they never loaded.
+CLEARABLE_PRODUCT_FIELDS = {
+    "subcategory",
+    "color_options",
+    "size_options",
+    "specifications",
+    "min_acceptable_price",
+    "negotiation_max_quantity",
+    "negotiation_note",
+}
+
+
 async def update_vendor_product(
     db: Session,
     user: User,
     product_id: str,
     payload: VendorProductUpdate,
     images: list[UploadFile] | None = None,
+    clear: Collection[str] = (),
 ) -> VendorProductRead:
     require_vendor_access(user)
     product = db.scalar(
@@ -1582,9 +1597,11 @@ async def update_vendor_product(
         product.specifications = normalize_list(data.pop("specifications"))
 
     category_slug = data.pop("category_slug", None)
-    if "category" in data or "subcategory" in data or category_slug:
+    if "category" in data or "subcategory" in data or category_slug or "subcategory" in clear:
         next_category = data.get("category", product.category or "")
-        next_subcategory = data.get("subcategory", product.subcategory)
+        next_subcategory = (
+            None if "subcategory" in clear else data.get("subcategory", product.subcategory)
+        )
         (
             resolved_category,
             resolved_subcategory,
@@ -1634,6 +1651,8 @@ async def update_vendor_product(
 
     for key, value in data.items():
         setattr(product, key, value)
+    for key in CLEARABLE_PRODUCT_FIELDS.intersection(clear) - {"subcategory"}:
+        setattr(product, key, None)
 
     uploaded_image_urls = await save_image_uploads(images, folder="products")
     if next_gallery_urls is not None or uploaded_image_urls:
@@ -2962,6 +2981,57 @@ def fetch_vendor_store(db: Session, user: User) -> VendorStoreRead:
     return serialize_vendor_store(store)
 
 
+_SHOP_DAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+_CLOCK_TIME = re.compile(r"([01]?\d|2[0-3]):[0-5]\d")
+_EMAIL_SHAPE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+
+def _shop_text(value: str, shortest: int, problem: str) -> str:
+    """The text without the spaces around it, which the route's length check counts."""
+    cleaned = value.strip()
+    if len(cleaned) < shortest:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+    return cleaned
+
+
+def _hours_are_readable(hours: dict) -> bool:
+    for day, entry in hours.items():
+        if day not in _SHOP_DAYS or not isinstance(entry, dict):
+            return False
+        if not entry.get("closed") and not all(
+            _CLOCK_TIME.fullmatch(str(entry.get(edge) or "").strip()) for edge in ("open", "close")
+        ):
+            return False
+    return True
+
+
+def _refuse_unusable_shop_details(
+    store: Store,
+    *,
+    phone: str | None,
+    email: str | None,
+    latitude: float | None,
+    longitude: float | None,
+    business_hours: dict | None,
+) -> None:
+    """Details shoppers or riders could do nothing with. What a shop already has
+    is let through, so an old odd value never stops it saving something else."""
+    problem = None
+    phone, email = (phone or "").strip(), (email or "").strip()
+    if phone and phone != store.phone and not is_valid_ghana_phone(phone):
+        problem = "Enter a phone number shoppers can call, such as 024 123 4567."
+    elif email and email != store.email and not _EMAIL_SHAPE.fullmatch(email):
+        problem = "Enter an email address, like shop@example.com."
+    elif (latitude is None) != (longitude is None) or not (
+        -90 <= (latitude or 0) <= 90 and -180 <= (longitude or 0) <= 180
+    ):
+        problem = "That map position isn't on the map. Pin your shop again."
+    elif business_hours and business_hours != store.business_hours and not _hours_are_readable(business_hours):
+        problem = "Set an opening and a closing time for each day you are open."
+    if problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+
+
 async def update_vendor_store(
     db: Session,
     user: User,
@@ -3003,12 +3073,20 @@ async def update_vendor_store(
         instagram_url, facebook_url, tiktok_url, twitter_url, whatsapp_url, website_url
     )
     _refuse_contact_that_acts(phone, email)
+    _refuse_unusable_shop_details(
+        store,
+        phone=phone,
+        email=email,
+        latitude=latitude,
+        longitude=longitude,
+        business_hours=business_hours if business_hours_provided else None,
+    )
 
     market = get_market(db, market_id)
-    store.title = name.strip()
+    store.title = _shop_text(name, 2, "Your shop name needs at least 2 characters.")
     store.slug = build_unique_store_slug(db, store.title, store.id)
-    store.description = description.strip()
-    store.category = category.strip()
+    store.description = _shop_text(description, 12, "The description needs at least 12 characters.")
+    store.category = _shop_text(category, 2, "Choose your business category.")
     store.audience_slugs = normalize_list(audience_slugs)
     store.market_id = market.id if market else None
     store.market_slug = market.slug if market else None
@@ -3029,25 +3107,27 @@ async def update_vendor_store(
     store.twitter_url = twitter_url.strip() if twitter_url else None
     store.whatsapp_url = whatsapp_url.strip() if whatsapp_url else None
     store.website_url = website_url.strip() if website_url else None
-    store.region = region.strip()
-    store.city = city.strip()
+    store.region = _shop_text(region, 2, "Choose your region.")
+    store.city = _shop_text(city, 2, "Choose your city or town.")
     if is_on_vacation is not None:
         store.is_on_vacation = is_on_vacation
     store.vacation_message = vacation_message.strip() if vacation_message else None
     if business_hours_provided:
         store.business_hours = business_hours
 
+    # The old pictures go only once the new ones are saved: an upload that fails
+    # must leave the shop looking as it did.
+    replaced = []
     if logo_image:
-        remove_media_file(store.image_url)
+        replaced.append(store.image_url)
         store.image_url = await save_image_upload(logo_image, folder="stores/logo")
     if banner_image:
-        remove_media_file(store.image_banner_url)
-        store.image_banner_url = await save_image_upload(
-            banner_image,
-            folder="stores/banner",
-        )
+        replaced.append(store.image_banner_url)
+        store.image_banner_url = await save_image_upload(banner_image, folder="stores/banner")
 
     db.commit()
+    for old_picture in replaced:
+        remove_media_file(old_picture)
     db.refresh(store)
     broadcast_catalog_store_change(store)
     return serialize_vendor_store(store)

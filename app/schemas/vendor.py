@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import VendorStatus
+from app.models.inventory import MAX_STOCK
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
 
@@ -773,12 +774,12 @@ class VendorProductStatusUpdate(BaseModel):
 
 
 class VendorProductStockUpdate(BaseModel):
-    stock: int = Field(ge=0)
+    stock: int = Field(ge=0, le=MAX_STOCK)
 
 
 class VendorProductBulkUpdate(BaseModel):
     product_ids: list[str] = Field(min_length=1, max_length=50)
-    stock: int | None = Field(default=None, ge=0)
+    stock: int | None = Field(default=None, ge=0, le=MAX_STOCK)
     status: str | None = Field(default=None, max_length=30)
 
     @model_validator(mode="after")

@@ -544,7 +544,9 @@ def post_service(
     # A retried create returns the listing the first attempt made (A5-R6).
     from app.core import idempotency
 
-    earlier = idempotency.claim("vendor-service", current_user.id, idempotency_key)
+    # Kept apart from `current_user`, which can't be read once a save has failed.
+    seller_id = current_user.id
+    earlier = idempotency.claim("vendor-service", seller_id, idempotency_key)
     if earlier:
         try:
             return get_owned_service(db, earlier, current_user)
@@ -553,9 +555,9 @@ def post_service(
     try:
         created = create_provider_service(db, payload, current_user)
     except Exception:
-        idempotency.release("vendor-service", current_user.id, idempotency_key)
+        idempotency.release("vendor-service", seller_id, idempotency_key)
         raise
-    idempotency.remember("vendor-service", current_user.id, idempotency_key, created.id)
+    idempotency.remember("vendor-service", seller_id, idempotency_key, created.id)
     return created
 
 
