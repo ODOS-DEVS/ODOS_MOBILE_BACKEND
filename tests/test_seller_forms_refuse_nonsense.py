@@ -180,6 +180,29 @@ def test_a_stock_count_no_shop_could_have_is_refused(client, product, stock):
     assert client.patch("/api/vendor/products/bulk", json={"product_ids": [product.id], "stock": stock}).status_code == 422
 
 
+def test_a_count_does_not_undo_a_sale_the_seller_has_not_seen(client, db, product):
+    path = f"/api/vendor/products/{product.id}"
+    product.stock = 4  # The seller's page still says 10.
+    db.flush()
+    for refused in (
+        client.patch(f"{path}/stock", json={"stock": 9, "stock_was": 10}),
+        client.patch(path, data={"stock": 9, "stock_was": 10, "price": 50}),
+    ):
+        assert refused.status_code == 409
+        assert "changed to 4" in refused.json()["detail"]
+        db.refresh(product)
+        assert product.stock == 4 and float(product.price) != 50
+    assert client.patch(f"{path}/stock", json={"stock": 3, "stock_was": 4}).json()["stock"] == 3
+    assert client.patch(path, data={"stock": 2, "stock_was": 3}).json()["stock"] == 2
+    # The website and older apps don't say what they saw.
+    assert client.patch(f"{path}/stock", json={"stock": 7}).json()["stock"] == 7
+
+
+def test_a_product_that_is_gone_is_said_to_be_gone(client):
+    answer = client.patch("/api/vendor/products/gone/stock", json={"stock": 7})
+    assert (answer.status_code, answer.json()["detail"]) == (404, "This product is no longer in your shop.")
+
+
 def test_a_blank_field_empties_nothing(client, product):
     answer = client.patch(f"/api/vendor/products/{product.id}", data={"color_options": "", "negotiation_note": "", "price": "90"})
     assert answer.status_code == 200, answer.text

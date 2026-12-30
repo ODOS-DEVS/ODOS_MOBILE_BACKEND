@@ -787,6 +787,8 @@ class VendorProductStatusUpdate(BaseModel):
 
 class VendorProductStockUpdate(BaseModel):
     stock: int = Field(ge=0, le=MAX_STOCK)
+    #: The count the seller was looking at. Left out, the new count is taken as it is.
+    stock_was: int | None = Field(default=None, ge=0)
 
 
 class VendorProductBulkUpdate(BaseModel):

@@ -1493,8 +1493,8 @@ async def create_vendor_product(
             db,
             product,
             new_stock=int(payload.stock),
-            reason="system",
-            note="Initial stock on create",
+            reason="manual",
+            note="Added with the product",
             actor=user,
         )
     db.commit()
@@ -1554,6 +1554,21 @@ def _picture_is_used(db: Session, url: str) -> bool:
     return bool(db.scalar(select(or_(on_a_product.exists(), on_an_order.exists()))))
 
 
+def _hold_stock_for_count(db: Session, product: Product, stock_was: int | None) -> None:
+    """Lock the count before it is replaced, and refuse one the seller hasn't seen.
+
+    A shop that opened its list at 10 and took one off saved 9, even when six had
+    been sold since: the sale was undone and the shop sold what it did not have.
+    """
+    db.refresh(product, attribute_names=["stock"], with_for_update=True)
+    now = int(product.stock or 0)
+    if stock_was is not None and now != stock_was:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"The stock changed to {now} while you were editing, so your count wasn't saved. Check it and save again.",
+        )
+
+
 async def update_vendor_product(
     db: Session,
     user: User,
@@ -1561,6 +1576,7 @@ async def update_vendor_product(
     payload: VendorProductUpdate,
     images: list[UploadFile] | None = None,
     clear: Collection[str] = (),
+    stock_was: int | None = None,
 ) -> VendorProductRead:
     require_vendor_access(user)
     product = db.scalar(
@@ -1572,8 +1588,13 @@ async def update_vendor_product(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
+
+    if payload.stock is not None:
+        # Before any photo is stored, and let go of while they are.
+        _hold_stock_for_count(db, product, stock_was)
+        db.commit()
 
     # Captured before anything is applied, so the comparison afterwards is against the
     # real previous state rather than against values already overwritten.
@@ -1703,12 +1724,12 @@ async def update_vendor_product(
     if next_stock is not None:
         from app.services.inventory_service import record_stock_change
 
+        _hold_stock_for_count(db, product, stock_was)
         record_stock_change(
             db,
             product,
             new_stock=int(next_stock),
             reason="manual",
-            note="Updated via product editor",
             actor=user,
         )
 
@@ -1751,7 +1772,7 @@ def delete_vendor_product(db: Session, user: User, product_id: str) -> None:
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     deleted_store_id = product.store_id
@@ -1823,7 +1844,7 @@ def update_vendor_product_status(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     if product.status == "suspended":
@@ -1895,6 +1916,8 @@ def patch_vendor_product_stock(
     user: User,
     product_id: str,
     stock: int,
+    *,
+    stock_was: int | None = None,
 ) -> VendorProductRead:
     from app.services.inventory_service import (
         compute_reserved_stock_map,
@@ -1911,7 +1934,7 @@ def patch_vendor_product_stock(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     if product.status == "suspended":
@@ -1920,12 +1943,12 @@ def patch_vendor_product_stock(
             detail="Suspended products can't be updated from the app.",
         )
 
+    _hold_stock_for_count(db, product, stock_was)
     record_stock_change(
         db,
         product,
         new_stock=stock,
         reason="manual",
-        note="Stock adjusted from Seller Center",
         actor=user,
     )
     db.commit()
@@ -2007,7 +2030,6 @@ def bulk_update_vendor_products(
                 product,
                 new_stock=stock,
                 reason="bulk",
-                note="Bulk stock update",
                 actor=user,
             )
         if normalized_status:
@@ -2059,7 +2081,7 @@ def list_vendor_product_inventory_movements(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     resolved_limit, resolved_offset = normalize_page_params(limit, offset)

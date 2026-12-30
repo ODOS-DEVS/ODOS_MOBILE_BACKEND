@@ -627,6 +627,8 @@ async def patch_vendor_product(
     price: Annotated[str | None, Form(max_length=20)] = None,
     old_price: Annotated[str | None, Form()] = None,
     stock: Annotated[int | None, Form(ge=0, le=MAX_STOCK)] = None,
+    #: The count the seller was looking at when they changed it.
+    stock_was: Annotated[int | None, Form(ge=0)] = None,
     image_key: Annotated[str | None, Form(min_length=1, max_length=100)] = None,
     image_url: Annotated[str | None, Form(max_length=500)] = None,
     image_urls: Annotated[str | None, Form(max_length=4000)] = None,
@@ -692,7 +694,7 @@ async def patch_vendor_product(
         **{key: value for key, value in fields.items() if value is not None},
     )
     return await update_vendor_product(
-        db, current_user, product_id, payload, images, clear=_split_csv_values(clear) or ()
+        db, current_user, product_id, payload, images, clear=_split_csv_values(clear) or (), stock_was=stock_was
     )
 
 
@@ -723,7 +725,9 @@ def patch_vendor_product_stock_route(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return patch_vendor_product_stock(db, current_user, product_id, payload.stock)
+    return patch_vendor_product_stock(
+        db, current_user, product_id, payload.stock, stock_was=payload.stock_was
+    )
 
 
 @router.get(
