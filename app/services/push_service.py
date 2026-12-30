@@ -21,11 +21,11 @@ def customer_order_status_push_copy(
     copies = {
         "pending": (
             "Order received",
-            f"Order #{order_number} is waiting for the store to confirm.",
+            f"Order #{order_number} is waiting for the shop to confirm.",
         ),
         "confirmed": (
             "Order confirmed",
-            f"Order #{order_number} was confirmed by the store.",
+            f"Order #{order_number} was confirmed by the shop.",
         ),
         "processing": (
             "Order being prepared",
