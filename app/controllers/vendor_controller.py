@@ -2,6 +2,7 @@ import logging
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, or_, select
@@ -229,16 +230,20 @@ def filter_reserved_placement_tags(
     return filtered or None
 
 
-def _strip_reserved_placement_tags(db: Session, tags: list[str] | None) -> list[str] | None:
+def _strip_reserved_placement_tags(
+    db: Session, tags: list[str] | None, already: list[str] | None = None
+) -> list[str] | None:
     """Campaign/deal-hub membership is inferred from placement_tags matching a
     campaign slug (see campaign_service._resolve_campaign_products and
     deal_catalog_service) — without this, a vendor could self-insert into any
     curated campaign or the deals hub just by tagging their own product,
-    bypassing the opt-in review flow entirely."""
+    bypassing the opt-in review flow entirely. "popular" is likewise ODOS's to
+    give. Tags the product already carries stay, so a seller's edit doesn't
+    undo what ODOS put there."""
     if not tags:
         return tags
-    reserved = set(db.scalars(select(MerchandisingCampaign.slug)).all())
-    return filter_reserved_placement_tags(tags, reserved)
+    reserved = {"popular", *db.scalars(select(MerchandisingCampaign.slug))}
+    return filter_reserved_placement_tags(tags, reserved - set(already or []))
 
 
 def build_discount(price: int, old_price: int | None) -> str | None:
@@ -848,7 +853,18 @@ def acknowledge_vendor_order(db: Session, user: User, order_id: str) -> VendorOr
 
 
 #: "javascript:" and the like, which a page showing the link would run.
-_OTHER_SCHEME = re.compile(r"(?!https?:)[a-z][a-z0-9+-]*:(?!\d)", re.IGNORECASE)
+_OTHER_SCHEME = re.compile(r"(?!https?:)[a-z][a-z0-9+-]*:", re.IGNORECASE)
+
+
+def _refuse_links_that_run(*links: str | None) -> None:
+    for link in links:
+        # Browsers skip blanks and control characters inside "java\nscript:".
+        # People also write "@shop" and "instagram.com/shop", which are fine.
+        if link and _OTHER_SCHEME.match(re.sub(r"[\x00-\x20]", "", link)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Links must start with https://.",
+            )
 
 
 def _application_text(value: str, missing: str) -> str:
@@ -928,20 +944,14 @@ async def submit_vendor_application(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="That map position isn't on the map.",
         )
-    for link in (
+    _refuse_links_that_run(
         store_instagram_url,
         store_facebook_url,
         store_tiktok_url,
         store_twitter_url,
         store_whatsapp_url,
         store_website_url,
-    ):
-        # People also write "@shop" and "instagram.com/shop", which are fine.
-        if link and _OTHER_SCHEME.match(link.strip()):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Links must start with https://.",
-            )
+    )
 
     wants = _parse_offerings(offerings)
     sells_products = "products" in wants
@@ -1361,6 +1371,31 @@ def _require_product_offering(store) -> None:
         )
 
 
+def _own_pictures(db: Session, user: User, urls: list[str]) -> list[str]:
+    """The same pictures as stored, refusing any this seller never uploaded.
+
+    A picture taken off a product is deleted from storage, so an address naming
+    another shop's photo would let a seller delete it.
+    """
+    products = db.execute(
+        select(Product.image_url, Product.image_urls).where(Product.vendor_user_id == user.id)
+    )
+    # By path, because apps send back the full address of a picture stored as "/uploads/...".
+    mine = {
+        urlparse(stored).path: stored
+        for cover, gallery in products
+        for stored in [cover, *(gallery or [])]
+        if stored
+    }
+    try:
+        return [mine[urlparse(url).path] for url in urls]
+    except (KeyError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload the photo itself to use it on a product.",
+        ) from None
+
+
 async def create_vendor_product(
     db: Session,
     user: User,
@@ -1375,9 +1410,10 @@ async def create_vendor_product(
             detail="This vendor account does not have a managed store yet.",
         )
     _require_product_offering(store)
+    named = _own_pictures(db, user, [payload.image_url] if payload.image_url else [])
 
-    image_urls = await save_image_uploads(images, folder="products")
-    primary_image_url = image_urls[0] if image_urls else payload.image_url
+    image_urls = await save_image_uploads(images, folder="products") or named
+    primary_image_url = image_urls[0] if image_urls else None
     normalized_placement_tags = _strip_reserved_placement_tags(db, normalize_list(payload.placement_tags))
     (
         resolved_category,
@@ -1405,7 +1441,7 @@ async def create_vendor_product(
         reviews=None,
         image_key=payload.image_key,
         image_url=primary_image_url,
-        image_urls=image_urls or payload.image_urls,
+        image_urls=image_urls or None,
         placement_tags=normalized_placement_tags,
         color_options=normalize_list(payload.color_options),
         size_options=normalize_list(payload.size_options),
@@ -1503,13 +1539,17 @@ async def update_vendor_product(
     next_stock = data.pop("stock", None)
 
     previous_image_urls = list(product.image_urls or ([] if not product.image_url else [product.image_url]))
-    next_gallery_urls = data.pop("image_urls", None)
-    if next_gallery_urls is not None:
-        next_gallery_urls = normalize_list(next_gallery_urls)
+    next_gallery_urls = normalize_list(data.pop("image_urls", None))
+    if next_gallery_urls:
+        next_gallery_urls = _own_pictures(db, user, next_gallery_urls)
+    if data.get("image_url"):
+        data["image_url"] = _own_pictures(db, user, [data["image_url"]])[0]
 
     next_placement_tags = data.pop("placement_tags", None)
     if next_placement_tags is not None:
-        product.placement_tags = _strip_reserved_placement_tags(db, normalize_list(next_placement_tags))
+        product.placement_tags = _strip_reserved_placement_tags(
+            db, normalize_list(next_placement_tags), product.placement_tags
+        )
 
     if "color_options" in data:
         product.color_options = normalize_list(data.pop("color_options"))
@@ -1585,8 +1625,15 @@ async def update_vendor_product(
         removed_urls = [
             url for url in previous_image_urls if url and url not in (merged_gallery or [])
         ]
+        db.flush()
         for removed_url in removed_urls:
-            remove_media_file(removed_url)
+            # A copy of a product shows the same pictures as the original.
+            if not db.scalar(
+                select(Product.id)
+                .where(or_(Product.image_url == removed_url, Product.image_urls.contains([removed_url])))
+                .limit(1)
+            ):
+                remove_media_file(removed_url)
 
     product.discount = build_discount(product.price, product.old_price)
     if product.store_id:
@@ -2934,6 +2981,9 @@ async def update_vendor_store(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
+    _refuse_links_that_run(
+        instagram_url, facebook_url, tiktok_url, twitter_url, whatsapp_url, website_url
+    )
 
     market = get_market(db, market_id)
     store.title = name.strip()

@@ -184,15 +184,6 @@ def _split_multiline_values(value: str | None) -> list[str] | None:
     return cleaned or None
 
 
-def _parse_optional_int(value: str | None) -> int | None:
-    if value is None:
-        return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    return int(cleaned)
-
-
 def _blank_to_none(value: str | None) -> str | None:
     """Pass a price through as text for the schema to parse; blank means absent."""
     if value is None:
@@ -592,7 +583,7 @@ async def add_vendor_product(
         is_returnable=is_returnable,
         is_negotiable=is_negotiable,
         min_acceptable_price=_blank_to_none(min_acceptable_price),
-        negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
+        negotiation_max_quantity=_blank_to_none(negotiation_max_quantity),
         negotiation_note=negotiation_note,
     )
     try:
@@ -688,7 +679,7 @@ async def patch_vendor_product(
         "is_returnable": is_returnable,
         "is_negotiable": is_negotiable,
         "min_acceptable_price": _blank_to_none(min_acceptable_price),
-        "negotiation_max_quantity": _parse_optional_int(negotiation_max_quantity),
+        "negotiation_max_quantity": _blank_to_none(negotiation_max_quantity),
         "negotiation_note": negotiation_note,
         "status": status_value,
     }
