@@ -1,3 +1,4 @@
+import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Form, Query, UploadFile, status
@@ -5,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.controllers.chat_controller import (
     delete_chat_message,
+    ensure_booking_chat_thread,
     ensure_store_chat_thread,
     ensure_support_chat_thread,
     list_chat_messages,
@@ -48,6 +50,19 @@ def create_or_get_store_thread(
     db: Session = Depends(get_db),
 ):
     return ensure_store_chat_thread(db, current_user, store_id, payload)
+
+
+@router.post(
+    "/threads/booking/{booking_id}",
+    response_model=ChatThreadRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_or_get_booking_thread(
+    booking_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return ensure_booking_chat_thread(db, current_user, booking_id)
 
 
 @router.post(

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from test_provider_projects import _service, _store
 
 from app.controllers import booking_payment_controller as payments
+from app.controllers.chat_controller import ensure_booking_chat_thread
 from app.controllers.service_controller import (
     accept_customer_quotation,
     counter_quotation,
@@ -27,6 +28,7 @@ from app.controllers.service_controller import (
 )
 from app.models import NotificationEvent, PaymentTransaction, UserBlock
 from app.models.service import Booking, ServiceAddon, ServiceAvailabilityRule
+from app.models.user import VendorStatus
 from app.schemas.service import (
     AvailabilityExceptionWrite,
     AvailabilityRuleWrite,
@@ -286,3 +288,14 @@ def test_forms_refuse_blank_names_and_prices_nobody_can_pay():
         with pytest.raises(ValidationError):
             make()
     assert ServicePackageWrite(title="Free chat", price=0).price == 0
+
+
+def test_a_provider_can_write_first_only_to_someone_who_booked(db, work, make_user):
+    vendor, customer, service = work
+    vendor.vendor_status = VendorStatus.APPROVED
+    row = _booking(db, work)
+    thread = ensure_booking_chat_thread(db, vendor, row.id)
+    assert (thread.customer_user_id, thread.service.title) == (customer.id, service.title)
+    assert ensure_booking_chat_thread(db, vendor, row.id).id == thread.id
+    for outsider in (customer, make_user(role="vendor")):
+        _refused(404, lambda who=outsider: ensure_booking_chat_thread(db, who, row.id))

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event
 from app.models import (
+    Booking,
     ChatMessage,
     ChatThread,
     ChatThreadType,
@@ -537,25 +538,55 @@ def ensure_store_chat_thread(
 
     product = _get_product_for_store(db, store, payload.product_id)
     service = _get_service_for_store(db, store, payload.service_id)
+    return _open_store_thread(db, store, user.id, user, product=product, service=service)
 
+
+def ensure_booking_chat_thread(db: Session, user: User, booking_id: uuid.UUID) -> ChatThreadRead:
+    """A provider writes to someone who booked them, who may never have written first.
+
+    Only about a booking, so a shop still can't start on people who only looked.
+    """
+    booking = db.get(Booking, booking_id)
+    store = db.get(Store, booking.store_id) if booking else None
+    if booking is None or store is None or store.vendor_user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
+    require_vendor_access(user)
+    if booking.customer_user_id == user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="There is nobody to message about this booking."
+        )
+    service = db.get(Service, booking.service_id)
+    return _open_store_thread(db, store, booking.customer_user_id, user, service=service)
+
+
+def _open_store_thread(
+    db: Session,
+    store: Store,
+    customer_id: uuid.UUID,
+    viewer: User,
+    *,
+    product: Product | None = None,
+    service: Service | None = None,
+) -> ChatThreadRead:
+    other_id = store.vendor_user_id if viewer.id == customer_id else customer_id
     existing = select(ChatThread).where(
-        ChatThread.customer_user_id == user.id,
+        ChatThread.customer_user_id == customer_id,
         ChatThread.store_id == store.id,
         ChatThread.thread_type == ChatThreadType.STORE,
     )
     thread = db.scalar(existing)
 
-    block = block_state(db, user.id, store.vendor_user_id)
+    block = block_state(db, viewer.id, other_id)
     if not block.can_message:
         # An old conversation can still be read, and unblocked from; a new one
         # can't be started, and the old one's subject stays as it was.
         if thread is None or thread.vendor_user_id != store.vendor_user_id:
-            require_can_message(db, user.id, store.vendor_user_id)
-        return _serialize_thread(_load_thread(db, thread.id), user, block=block)
+            require_can_message(db, viewer.id, other_id)
+        return _serialize_thread(_load_thread(db, thread.id), viewer, block=block)
 
     if thread is None:
         thread = ChatThread(
-            customer_user_id=user.id,
+            customer_user_id=customer_id,
             vendor_user_id=store.vendor_user_id,
             store_id=store.id,
             thread_type=ChatThreadType.STORE,
@@ -596,7 +627,7 @@ def ensure_store_chat_thread(
             detail="We couldn't prepare the chat thread right now.",
         )
 
-    return _serialize_thread(created_thread, user, unread_count=0)
+    return _serialize_thread(created_thread, viewer, unread_count=0)
 
 
 def _unread_by(db: Session, thread: ChatThread, user: User) -> int:
