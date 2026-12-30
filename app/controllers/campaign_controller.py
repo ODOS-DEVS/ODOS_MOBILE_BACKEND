@@ -806,6 +806,8 @@ def list_vendor_campaign_opt_ins(
         product.id: product
         for product in db.scalars(select(Product).where(Product.id.in_(product_ids))).all()
     }
+    now = datetime.now(UTC)
+    ended = {key for key, campaign in campaigns.items() if campaign.ends_at and campaign.ends_at <= now}
 
     return [
         AdminMerchandisingCampaignOptInRead(
@@ -815,6 +817,7 @@ def list_vendor_campaign_opt_ins(
             campaign_title=(
                 campaigns.get(row.campaign_id).title if campaigns.get(row.campaign_id) else "Campaign"
             ),
+            campaign_ended=row.campaign_id in ended,
             product_id=row.product_id,
             product_title=(
                 products.get(row.product_id).title if products.get(row.product_id) else row.product_id

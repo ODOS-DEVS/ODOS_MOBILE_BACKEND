@@ -18,7 +18,13 @@ from app.controllers.campaign_controller import (
 from app.controllers.deals_controller import get_deals_hub
 from app.controllers.flash_sale_nominations_controller import (
     create_vendor_flash_sale_nomination,
+    list_vendor_flash_sale_nominations,
     review_admin_flash_sale_nomination,
+)
+from app.controllers.vendor.campaigns import (
+    archive_vendor_voucher,
+    list_vendor_voucher_redemptions,
+    list_vendor_vouchers,
 )
 from app.controllers.voucher_controller import list_user_vouchers
 from app.models import Product, VendorStatus, Voucher
@@ -342,3 +348,30 @@ def test_a_voucher_for_chosen_products_says_so(db, shop, make_user):
     assert "only applies to chosen products from" in refused.value.detail
     (saved,) = [v for v in list_user_vouchers(db, shopper) if v.code == voucher.code]
     assert saved.chosen_products_only and saved.max_discount == 30
+
+
+def test_an_archived_voucher_leaves_the_shops_list(db, shop):
+    voucher = Voucher(
+        code=f"OLD{uuid.uuid4().hex[:6].upper()}", title="Old", reward_text="10% off", scope="store",
+        store_id=shop.store.id, owner_type="vendor", discount_type="percent", discount_value=10,
+        availability="auto", is_active=True,
+    )
+    db.add(voucher)
+    db.flush()
+    assert [v.code for v in list_vendor_vouchers(db, shop.vendor)] == [voucher.code]
+    archive_vendor_voucher(db, shop.vendor, voucher.id)
+    assert list_vendor_vouchers(db, shop.vendor) == [] and not voucher.is_active
+    with pytest.raises(HTTPException) as gone:
+        list_vendor_voucher_redemptions(db, shop.vendor, voucher.id)
+    assert gone.value.status_code == 404
+
+
+def test_an_entry_says_when_its_sale_is_over(db, shop):
+    event = shop.sale()
+    create_vendor_flash_sale_nomination(
+        db, shop.vendor, VendorFlashSaleNominationCreate(product_id=shop.product().id, event_id=event.id, proposed_price=150)
+    )
+    assert [e.event_ended for e in list_vendor_flash_sale_nominations(db, shop.vendor)] == [False]
+    event.ends_at = datetime.now(UTC) - timedelta(minutes=1)
+    db.flush()
+    assert [e.event_ended for e in list_vendor_flash_sale_nominations(db, shop.vendor)] == [True]

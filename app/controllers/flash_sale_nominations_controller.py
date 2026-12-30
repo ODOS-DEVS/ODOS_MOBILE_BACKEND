@@ -100,6 +100,7 @@ def _serialize_vendor_nomination(
         id=nomination.id,
         event_id=nomination.event_id,
         event_title=event.title if event else None,
+        event_ended=event is not None and event.ends_at <= datetime.now(UTC),
         product_id=nomination.product_id,
         product_title=product.title if product else None,
         product_image_url=product.image_url if product else None,

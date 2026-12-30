@@ -478,6 +478,8 @@ class VendorFlashSaleNominationRead(BaseModel):
     id: uuid.UUID
     event_id: uuid.UUID | None = None
     event_title: str | None = None
+    #: The sale is over, so an entry still waiting will not be reviewed.
+    event_ended: bool = False
     product_id: str
     product_title: str | None = None
     product_image_url: str | None = None

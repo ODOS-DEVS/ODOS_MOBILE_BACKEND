@@ -85,6 +85,8 @@ class Voucher(Base):
         nullable=True,
         index=True,
     )
+    #: The shop put it away: it stays off and leaves the shop's list.
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     campaign_tag: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     visibility: Mapped[str] = mapped_column(
         String(20),

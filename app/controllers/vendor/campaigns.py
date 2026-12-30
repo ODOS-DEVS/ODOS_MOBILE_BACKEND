@@ -169,6 +169,7 @@ def _get_vendor_voucher(db: Session, user: User, voucher_id: str) -> Voucher:
             Voucher.scope == "store",
             Voucher.store_id == store.id,
             Voucher.owner_type == "vendor",
+            Voucher.archived_at.is_(None),
         )
     )
     if not voucher:
@@ -195,6 +196,7 @@ def list_vendor_vouchers(db: Session, user: User) -> list[VendorVoucherRead]:
                 Voucher.scope == "store",
                 Voucher.store_id == store.id,
                 Voucher.owner_type == "vendor",
+                Voucher.archived_at.is_(None),
             )
             .order_by(Voucher.created_at.desc(), Voucher.title.asc())
         ).all()
@@ -399,6 +401,7 @@ def archive_vendor_voucher(db: Session, user: User, voucher_id: str) -> None:
     require_vendor_access(user)
     voucher = _get_vendor_voucher(db, user, voucher_id)
     voucher.is_active = False
+    voucher.archived_at = datetime.now(UTC)
     db.commit()
 
 

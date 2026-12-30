@@ -1329,6 +1329,8 @@ class AdminMerchandisingCampaignOptInRead(BaseModel):
     campaign_id: uuid.UUID
     campaign_slug: str
     campaign_title: str
+    #: The campaign is over, so an entry still waiting will not be reviewed.
+    campaign_ended: bool = False
     product_id: str
     product_title: str
     product_image_url: str | None = None
