@@ -3737,7 +3737,9 @@ def _reject_inverted_delivery_tiers(provided: dict, store: Store, config, *, by_
     the payload alone would wave through a lone express_fee of 5 sitting under
     a stored economy_fee of 19. An effective rate is the value being saved, or
     the shop's stored override, or the platform default -- in that order, which
-    is exactly the precedence the shopper will be charged under.
+    is exactly the precedence the shopper will be charged under. When delivery
+    is priced by distance an unset rate has no fixed amount to compare, so only
+    the prices the shop set itself are held against each other.
 
     Only fee edits are policed. A shop whose stored rates already violate this
     -- saved before the rule existed -- can still toggle a tier off or change
