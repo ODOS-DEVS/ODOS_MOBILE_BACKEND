@@ -3724,7 +3724,7 @@ _DELIVERY_TIERS = (
 )
 
 
-def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> None:
+def _reject_inverted_delivery_tiers(provided: dict, store: Store, config, *, by_distance: bool = False) -> None:
     """Refuse rates where a faster delivery costs less than a slower one.
 
     Priced the wrong way round, the slower tier is not a choice -- it is a worse
@@ -3752,7 +3752,9 @@ def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> Non
         if field in provided and provided[field] is not None:
             value = float(provided[field])
         else:
-            stored = getattr(store, column, None)
+            stored = None if field in provided else getattr(store, column, None)
+            if stored is None and by_distance:
+                continue
             value = float(stored) if stored is not None else float(getattr(config, field))
         effective.append((label, value))
 
@@ -3806,7 +3808,9 @@ def update_vendor_delivery_settings(
                 ),
             )
 
-    _reject_inverted_delivery_tiers(provided, store, get_delivery_config(db))
+    _reject_inverted_delivery_tiers(
+        provided, store, get_delivery_config(db), by_distance=distance_terms(db) is not None
+    )
 
     # Who delivers. Validated (422 when ODOS can't serve the shop) before any
     # fee is written, so a refused mode change never half-saves the form.
