@@ -383,7 +383,7 @@ def build_proactive_nudge(db: Session, user: User | None) -> AssistantNudgeRead 
     if expiring_voucher is not None:
         return AssistantNudgeRead(
             message=(
-                f"Your voucher {expiring_voucher.code} expires soon — want help using it at checkout?"
+                f"Your voucher {expiring_voucher.code} runs out soon. Do you want help using it?"
             ),
             prompt="How do I use my expiring voucher at checkout?",
             kind="voucher",

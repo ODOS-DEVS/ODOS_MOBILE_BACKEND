@@ -120,7 +120,7 @@ Delivery on ODOS:
 - Exact delivery fee is always shown at checkout.
 
 Returns:
-- Start from Profile > Returns or chat with the store for item-specific issues.
+- Start from Returns in the account, or message the shop about one item.
 
 When the user needs a person (payment dispute, account block, damaged item escalation), set escalated_to_support true and include the support chat action.
 
@@ -362,9 +362,9 @@ def _fallback_reply(
         if match:
             count = match.group(1)
             return _build_chat_response(
-                reply=f"There are currently {count} active stores on ODOS.",
+                reply=f"There are currently {count} shops open on ODOS.",
                 actions=[
-                    AssistantActionRead(label="Browse stores", route="/screens/search"),
+                    AssistantActionRead(label="Browse shops", route="/screens/search"),
                 ],
             )
 
@@ -383,12 +383,12 @@ def _fallback_reply(
         else:
             preview = ", ".join(store.title for store in catalog.stores[:3])
             reply = (
-                f"I found {len(catalog.stores)} matching stores"
+                f"I found {len(catalog.stores)} matching shops"
                 f"{f', including {preview}' if preview else ''}. "
-                "Tap a store below to explore."
+                "Tap a shop below to look around."
             )
             actions = [
-                AssistantActionRead(label="Search stores", route="/screens/search"),
+                AssistantActionRead(label="Search shops", route="/screens/search"),
             ]
         return _build_chat_response(
             reply=reply,
@@ -400,16 +400,16 @@ def _fallback_reply(
     if any(word in text for word in ("order", "tracking", "delivery status")):
         if user is None:
             reply = (
-                "Sign in first so I can help with your orders. Then open Profile > Orders "
-                "to see live status and tracking."
+                "Log in first so I can help with your orders. They are in your account under Orders, "
+                "with where each one is."
             )
             actions = [
-                AssistantActionRead(label="Sign in", route="/(root)/(auth)/signin"),
+                AssistantActionRead(label="Log in", route="/(root)/(auth)/signin"),
             ]
         elif snapshot and snapshot.latest_order_id:
             reply = (
                 f"Your latest order is #{snapshot.latest_order_number}. "
-                "Open it for live status, receipt, and store chat."
+                "Open it to see where it is, get the receipt or message the shop."
             )
             actions = [
                 AssistantActionRead(
@@ -422,15 +422,15 @@ def _fallback_reply(
             if snapshot.latest_vendor_user_id:
                 actions.append(
                     AssistantActionRead(
-                        label="Chat store",
+                        label="Message the shop",
                         route="/screens/productDetails/chat/[vendorId]",
                         params={"vendorId": snapshot.latest_vendor_user_id},
                     )
                 )
         else:
             reply = (
-                "Open Profile > Orders to see every order, status, and receipt. "
-                "Tap an order for tracking updates and store chat."
+                "Your orders are in your account under Orders. "
+                "Open one to see where it is, get the receipt or message the shop."
             )
             actions = [
                 AssistantActionRead(label="View orders", route="/screens/profileScreens/orders"),
@@ -440,8 +440,8 @@ def _fallback_reply(
     if "voucher" in text or "promo" in text or "coupon" in text:
         if snapshot and snapshot.best_voucher_code:
             reply = (
-                f"You have voucher {snapshot.best_voucher_code} in your wallet. "
-                "Enter it at checkout or tap Browse Wallet on the checkout screen."
+                f"You have the voucher {snapshot.best_voucher_code}. "
+                "At checkout, choose Add a promo code and pick it or type it in."
             )
             actions = [
                 AssistantActionRead(label="Go to checkout", route="/(root)/screens/Checkout"),
@@ -452,8 +452,8 @@ def _fallback_reply(
             ]
         else:
             reply = (
-                "Claim vouchers from Deals or your voucher wallet, then enter the code at checkout "
-                "or tap Browse Wallet on the checkout screen."
+                "Your vouchers are in your account under Vouchers. "
+                "At checkout, choose Add a promo code and pick one or type its code."
             )
             actions = [
                 AssistantActionRead(
@@ -467,8 +467,8 @@ def _fallback_reply(
     if "return" in text or "refund" in text:
         return _build_chat_response(
             reply=(
-                "Start a return from Profile > Returns. Choose the order item, explain the issue, "
-                "and the store or ODOS team will review it."
+                "Open Returns in your account, pick the item and say what is wrong. "
+                "The shop or the ODOS team will review it."
             ),
             actions=[
                 AssistantActionRead(label="Returns", route="/screens/profileScreens/Account/Returns"),
@@ -489,7 +489,7 @@ def _fallback_reply(
     return _build_chat_response(
         reply=(
             "I'm the ODOS Assistant. Ask me about orders, checkout, delivery, vouchers, returns, "
-            "stores, or how to use any part of the app. For account-specific issues, sign in first."
+            "shops, or how to use any part of the app. Log in first for anything about your account."
         ),
         actions=[
             AssistantActionRead(label="FAQ", route="/screens/profileScreens/helpAndSupport/FAQ"),
