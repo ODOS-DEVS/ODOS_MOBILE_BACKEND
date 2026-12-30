@@ -1,10 +1,13 @@
 """The assistant's own answers, given when no AI service replies, must describe the app as it is."""
 
+from datetime import UTC, datetime
+
 import pytest
 
-from app.models import User
+from app.models import AssistantConversation, AssistantMessage, User
 from app.schemas.assistant import AssistantChatRequest
 from app.services.assistant_context import AssistantUserSnapshot
+from app.services.assistant_memory import history_from_conversation
 from app.services.assistant_service import _fallback_reply
 
 QUESTIONS = (
@@ -40,3 +43,18 @@ def test_booking_has_an_answer_and_a_signed_in_person_is_not_told_to_log_in():
     booking = _fallback_reply(AssistantChatRequest(message="How do I book a service?"), None)
     assert booking.suggested_actions[0].route == "/screens/services"
     assert "Log in" not in _fallback_reply(AssistantChatRequest(message="Hello"), User(full_name="Ama")).reply
+
+
+def test_a_reopened_chat_keeps_each_question_above_its_answer(db, make_user):
+    chat = AssistantConversation(user_id=make_user().id)
+    db.add(chat)
+    db.flush()
+    for turn in range(2):
+        asked = datetime(2026, 12, 30, 12, turn, tzinfo=UTC)
+        for role in ("assistant", "user"):
+            db.add(
+                AssistantMessage(conversation_id=chat.id, role=role, content=f"{role} {turn}", created_at=asked)
+            )
+    db.flush()
+    order = ["user 0", "assistant 0", "user 1", "assistant 1"]
+    assert [row["content"] for row in history_from_conversation(db, chat.id)] == order
