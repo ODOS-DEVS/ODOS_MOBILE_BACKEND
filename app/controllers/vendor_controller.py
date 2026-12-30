@@ -1544,6 +1544,15 @@ CLEARABLE_PRODUCT_FIELDS = {
 }
 
 
+def _picture_is_used(db: Session, url: str) -> bool:
+    """A copy of a product shows the same pictures, and an order keeps the one it was bought with."""
+    on_a_product = select(Product.id).where(
+        or_(Product.image_url == url, Product.image_urls.contains([url]))
+    )
+    on_an_order = select(OrderItem.id).where(OrderItem.image_url == url)
+    return bool(db.scalar(select(or_(on_a_product.exists(), on_an_order.exists()))))
+
+
 async def update_vendor_product(
     db: Session,
     user: User,
@@ -1655,6 +1664,7 @@ async def update_vendor_product(
     for key in CLEARABLE_PRODUCT_FIELDS.intersection(clear) - {"subcategory"}:
         setattr(product, key, None)
 
+    removed_urls: list[str] = []
     uploaded_image_urls = await save_image_uploads(images, folder="products")
     if next_gallery_urls is not None or uploaded_image_urls:
         merged_gallery = (next_gallery_urls or []) + uploaded_image_urls
@@ -1666,15 +1676,6 @@ async def update_vendor_product(
         removed_urls = [
             url for url in previous_image_urls if url and url not in (merged_gallery or [])
         ]
-        db.flush()
-        for removed_url in removed_urls:
-            # A copy of a product shows the same pictures as the original.
-            if not db.scalar(
-                select(Product.id)
-                .where(or_(Product.image_url == removed_url, Product.image_urls.contains([removed_url])))
-                .limit(1)
-            ):
-                remove_media_file(removed_url)
 
     product.discount = build_discount(product.price, product.old_price)
     if product.store_id:
@@ -1711,6 +1712,10 @@ async def update_vendor_product(
         )
 
     db.commit()
+    # Only once the product is saved without them.
+    for removed_url in removed_urls:
+        if not _picture_is_used(db, removed_url):
+            remove_media_file(removed_url)
     db.refresh(product)
     broadcast_catalog_product_change(product)
     # After the commit: a shopper watching this price hears about a drop now,

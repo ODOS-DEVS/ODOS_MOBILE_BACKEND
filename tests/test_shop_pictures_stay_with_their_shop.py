@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.controllers import vendor_controller
-from app.models import Store, User, UserRole
+from app.models import Order, OrderItem, Store, User, UserRole
 from app.models.catalog import Product
 from app.models.user import VendorStatus
 from app.schemas.vendor import VendorProductCreate, VendorProductUpdate
@@ -117,3 +117,22 @@ def test_a_photo_a_copied_product_still_shows_is_kept(db, destroyed):
 
     _save(db, seller, product, image_urls=[other])
     assert destroyed == []
+
+
+def test_a_photo_a_past_order_still_shows_is_kept(db, destroyed):
+    """Changing a product's cover took the picture out of the shopper's old orders."""
+    seller = _seller(db)
+    bought, unused, new = _photo(), _photo(), _photo()
+    product = _product(db, seller, bought, unused, new)
+    order = Order(
+        order_number=f"ORD-{uuid.uuid4().hex[:8].upper()}", user_id=seller.id, subtotal_amount=100, total_amount=100,
+        address_full_name="T", address_phone="0", address_street="1", address_city="Accra",
+        address_region="Greater Accra", payment_type="card", payment_label="Card",
+    )
+    order.items.append(OrderItem(product_id=product.id, title="Kente scarf", quantity=1, unit_price=100,
+                                 line_total=100, image_url=bought, vendor_user_id=seller.id))
+    db.add(order)
+    db.flush()
+
+    _save(db, seller, product, image_urls=[new])
+    assert destroyed == [unused]
