@@ -16,6 +16,10 @@ def normalize_ghana_phone(value: str) -> str:
     if len(digits) == 12 and digits.startswith("233"):
         return f"0{digits[3:]}"
 
+    # Written "+233 (0) 24 123 4567".
+    if len(digits) == 13 and digits.startswith("2330"):
+        return digits[3:]
+
     if len(digits) == 9:
         return f"0{digits}"
 

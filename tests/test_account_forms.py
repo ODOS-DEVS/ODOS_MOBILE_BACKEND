@@ -103,6 +103,7 @@ def test_sign_up_ignores_what_only_odos_decides(client):
 
 def test_a_phone_number_is_kept_one_way_however_it_is_typed(client):
     assert sign_up(client, phone_number="+233 24 555 0101").json()["phone_number"] == "0245550101"
+    assert sign_up(client, phone_number="+233 (0) 24 555 0107").json()["phone_number"] == "0245550107"
     assert sign_up(client, phone_number="abc").status_code == 422
 
 
