@@ -6,7 +6,7 @@ import logging
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -453,6 +453,8 @@ async def update_admin_market(
     payload: AdminMarketUpsert,
     image_file: UploadFile | None = None,
 ) -> AdminMarketRead:
+    from app.core.cache import invalidate_catalog_stores
+
     require_admin(current_user)
     market = db.scalar(select(Market).where(Market.id == market_id))
     if not market:
@@ -467,6 +469,14 @@ async def update_admin_market(
         market.image_url = await save_image_upload(image_file, folder="markets")
     market.is_active = payload.status != "disabled"
     try:
+        # Shops carry their market's slug, and shoppers find them by it: a
+        # rename that stopped here would leave the market looking empty.
+        # Unchanged slugs are skipped, so an ordinary save writes no shops.
+        db.execute(
+            update(Store)
+            .where(Store.market_id == market.id, Store.market_slug.is_distinct_from(market.slug))
+            .values(market_slug=market.slug)
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -475,6 +485,7 @@ async def update_admin_market(
             detail="A market with that name already exists.",
         ) from exc
     db.refresh(market)
+    invalidate_catalog_stores()
     broadcast_catalog_market_change(market)
     return _serialize_market(market)
 
