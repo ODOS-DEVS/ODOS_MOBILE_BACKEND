@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.controllers.courier_controller import forget_position
 from app.models import (
     ACTIVE_STATUSES,
+    Booking,
     CartItem,
     ContentReport,
     Courier,
@@ -37,14 +38,18 @@ from app.models import (
     Delivery,
     DeliveryStatus,
     Order,
+    OrderItem,
     OrderPackage,
+    ReturnRequest,
     SavedAddress,
     SavedPaymentMethod,
+    Store,
     User,
     UserAuthAccount,
     UserBehaviorEvent,
     UserBlock,
     UserVerifiedPhone,
+    VendorApplication,
     VendorRiderInvite,
     VendorWallet,
     VendorWithdrawalRequest,
@@ -55,6 +60,9 @@ from app.schemas.courier import DOCUMENT_KINDS
 from app.services.media_service import remove_private_document
 from app.services.profile_photo_service import remove_profile_photo
 from app.services.realtime_service import realtime_manager
+from app.services.return_request_service import TERMINAL_RETURN_STATUSES
+from app.services.service_booking_state import TERMINAL_STATUSES as SETTLED_BOOKING_STATUSES
+from app.services.store_lifecycle_service import delete_store, is_deleted
 
 # An order still moving is an obligation between two people. Neither side gets
 # to walk away from it by closing an account.
@@ -139,7 +147,35 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
             "Wait for them to complete."
         )
 
+    blockers += _return_and_booking_blockers(db, user)
     return blockers + _rider_blockers(db, user)
+
+
+def _return_and_booking_blockers(db: Session, user: User) -> list[str]:
+    """Either side of a return or a booked job is still waiting on the other."""
+    open_returns = select(ReturnRequest.id).where(ReturnRequest.status.notin_(TERMINAL_RETURN_STATUSES)).limit(1)
+    open_bookings = select(Booking.id).where(Booking.status.notin_(SETTLED_BOOKING_STATUSES)).limit(1)
+    questions = (
+        (
+            open_returns.where(ReturnRequest.user_id == user.id),
+            "You have a return that isn't settled yet. Wait for it to finish first.",
+        ),
+        (
+            open_returns.join(OrderItem, ReturnRequest.order_item_id == OrderItem.id).where(
+                OrderItem.vendor_user_id == user.id
+            ),
+            "A customer's return is waiting on your shop. Settle it first.",
+        ),
+        (
+            open_bookings.where(Booking.customer_user_id == user.id),
+            "You have a service booking still open. Finish or cancel it first.",
+        ),
+        (
+            open_bookings.where(Booking.provider_user_id == user.id),
+            "A customer has a booking with you. Finish or cancel it first.",
+        ),
+    )
+    return [told for question, told in questions if db.scalar(question)]
 
 
 def _rider_blockers(db: Session, user: User) -> list[str]:
@@ -210,6 +246,31 @@ def _erase_rider(db: Session, user: User) -> list[str]:
     return documents
 
 
+def _erase_seller(db: Session, user: User) -> list[str]:
+    """Closes any shop still open, and takes the person out of the seller records.
+    Returns the private documents to destroy once the rest is committed."""
+    for store in db.scalars(select(Store).where(Store.vendor_user_id == user.id)):
+        if not is_deleted(store):
+            delete_store(db, store, actor=user)
+
+    wallet = db.scalar(select(VendorWallet).where(VendorWallet.vendor_user_id == user.id))
+    if wallet is not None:
+        wallet.payout_account_name = wallet.payout_account_number = None
+        wallet.payout_provider = wallet.payout_provider_code = None
+        wallet.paystack_recipient_code = None
+
+    documents: list[str] = []
+    for application in db.scalars(select(VendorApplication).where(VendorApplication.user_id == user.id)):
+        if application.business_certificate_key:
+            documents.append(application.business_certificate_key)
+        application.business_certificate_key = None
+        application.ghana_card_number = application.business_registration_number = None
+        application.phone_number = "deleted"
+        application.whatsapp_number = None
+        application.store_location = application.store_latitude = application.store_longitude = None
+    return documents
+
+
 def delete_account(db: Session, user: User) -> None:
     """Anonymise the account and lock it out. Assumes blockers were checked.
 
@@ -271,7 +332,7 @@ def delete_account(db: Session, user: User) -> None:
         update(ContentReport).where(ContentReport.reporter_user_id == user.id).values(note=None)
     )
 
-    documents = _erase_rider(db, user)
+    documents = _erase_rider(db, user) + _erase_seller(db, user)
     db.commit()
     realtime_manager.close_user_sync(str(user.id))
     remove_profile_photo(db, photo)

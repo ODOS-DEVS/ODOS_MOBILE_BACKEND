@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -14,6 +15,8 @@ from app.core.admin_pagination import normalize_page_params, paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
 from app.core.auth import require_admin
 from app.core.config import settings
+from app.core.person_name import clean_person_name
+from app.core.phone import normalize_ghana_phone
 from app.core.product_taxonomy import resolve_product_taxonomy
 from app.models import (
     Market,
@@ -844,6 +847,17 @@ def acknowledge_vendor_order(db: Session, user: User, order_id: str) -> VendorOr
     return payload
 
 
+#: "javascript:" and the like, which a page showing the link would run.
+_OTHER_SCHEME = re.compile(r"(?!https?:)[a-z][a-z0-9+-]*:(?!\d)", re.IGNORECASE)
+
+
+def _application_text(value: str, missing: str) -> str:
+    text = clean_person_name(value)
+    if len(text) < 2:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=missing)
+    return text
+
+
 async def submit_vendor_application(
     db: Session,
     user: User,
@@ -882,18 +896,52 @@ async def submit_vendor_application(
     has_physical_premises: bool | None = None,
     portfolio_images: list[UploadFile] | None = None,
 ) -> VendorApplication:
+    # Suspending marks the person and not the application, and a shop ODOS opened
+    # for someone never had one. Applying must not be a way out of a suspension.
+    if user.vendor_status == VendorStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your seller account is suspended. Contact ODOS support.",
+        )
     existing = get_vendor_application(db, user)
-    if existing and existing.status in {
-        VendorStatus.PENDING,
-        VendorStatus.UNDER_REVIEW,
-        VendorStatus.APPROVED,
-    }:
+    under_way = {VendorStatus.PENDING, VendorStatus.UNDER_REVIEW, VendorStatus.APPROVED}
+    if user.vendor_status in under_way or (existing and existing.status in under_way):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A vendor application already exists for this account.",
         )
 
     get_market(db, market_id)
+
+    business_name = _application_text(business_name, "Enter your business name.")
+    store_name = _application_text(store_name, "Enter the name customers will see.")
+    region = _application_text(region, "Choose your region.")
+    city = _application_text(city, "Enter your city or town.")
+    if len(business_description.strip()) < 20:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Say what your business does in at least 20 characters.",
+        )
+    phone_number = normalize_ghana_phone(phone_number)
+    if not (-90 <= (store_latitude or 0) <= 90 and -180 <= (store_longitude or 0) <= 180):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="That map position isn't on the map.",
+        )
+    for link in (
+        store_instagram_url,
+        store_facebook_url,
+        store_tiktok_url,
+        store_twitter_url,
+        store_whatsapp_url,
+        store_website_url,
+    ):
+        # People also write "@shop" and "instagram.com/shop", which are fine.
+        if link and _OTHER_SCHEME.match(link.strip()):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Links must start with https://.",
+            )
 
     wants = _parse_offerings(offerings)
     sells_products = "products" in wants

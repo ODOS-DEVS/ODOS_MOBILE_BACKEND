@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -26,6 +26,7 @@ from app.controllers.auth_controller import (
 )
 from app.core.auth import get_current_user, oauth2_scheme_optional
 from app.core.database import get_db
+from app.core.phone import normalize_ghana_mobile
 from app.core.rate_limit import (
     limit_apple_auth,
     limit_forgot_password,
@@ -106,6 +107,11 @@ async def login(
             credentials = UserLogin.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Send your email and password.",
+        ) from exc
 
     # The body had to be awaited, which makes this an async route; the rest is
     # blocking (Redis rate limit, the password hash, the database), so it runs
@@ -148,10 +154,11 @@ def verify_email(
 def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     limit_forgot_password(request, payload.email)
-    return request_password_reset(db, payload)
+    return request_password_reset(db, payload, background)
 
 
 @router.post("/verify-reset-code", response_model=PasswordResetTokenResponse)
@@ -193,10 +200,11 @@ def confirm_email_verification_route(
 def resend_email_verification_public_route(
     payload: ResendEmailVerificationRequest,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     limit_resend_email_verification_by_email(request, payload.email)
-    return resend_email_verification_public(db, payload)
+    return resend_email_verification_public(db, payload, background)
 
 
 @router.post("/resend-verification-code", response_model=MessageResponse)
@@ -214,6 +222,8 @@ def send_phone_verification_code_route(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    # Read as a number first: the same phone written another way has one limit.
+    payload.phone_number = normalize_ghana_mobile(payload.phone_number)
     limit_send_phone_code(current_user, payload.phone_number)
     return send_phone_verification_code_for_user(db, current_user, payload)
 

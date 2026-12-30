@@ -4,7 +4,7 @@ import secrets
 import time
 from datetime import UTC, datetime, timedelta
 
-from fastapi import HTTPException, Request, UploadFile, status
+from fastapi import BackgroundTasks, HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +22,7 @@ from app.core.event_types import (
     USER_SIGNUP,
 )
 from app.core.google_auth import verify_google_identity_token
+from app.core.person_name import clean_person_name
 from app.core.phone import normalize_ghana_phone
 from app.core.security import (
     create_access_token,
@@ -213,23 +214,18 @@ def _dispatch_email_verification_code(
             ) from exc
 
 
-def _dispatch_password_reset_code(
-    *,
-    user: User,
-    code: str,
-) -> None:
-    try:
-        send_password_reset_code(
-            to_email=user.email,
-            to_name=user.full_name,
-            code=code,
-        )
-    except Exception as exc:
-        logger.exception("Failed to send password reset email to %s", user.email)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="We couldn't send the reset code right now. Please try again.",
-        ) from exc
+def _mail_code_after_the_answer(background: BackgroundTasks, send, *, user: User, code: str) -> None:
+    """For the forms that take only an address. Sending first would make them
+    slower, or fail, for an address that has an account, and so give it away."""
+    to_email, to_name = user.email, user.full_name
+
+    def deliver() -> None:
+        try:
+            send(to_email=to_email, to_name=to_name, code=code)
+        except Exception:
+            logger.exception("Failed to send a code to %s", to_email)
+
+    background.add_task(deliver)
 
 
 def _dispatch_email_verified_success(user: User) -> None:
@@ -256,6 +252,15 @@ def _dispatch_password_changed_success(user: User) -> None:
         )
 
 
+def _phone_holder(db: Session, phone_number: str, *, besides: User | None = None) -> User | None:
+    """Whose profile a number is on. Older rows may hold it with the country code."""
+    written = (phone_number, f"+233{phone_number[1:]}", f"233{phone_number[1:]}")
+    query = select(User).where(User.phone_number.in_(written)).order_by(User.phone_verified.desc())
+    if besides is not None:
+        query = query.where(User.id != besides.id)
+    return db.scalars(query).first()
+
+
 def signup_user(
     db: Session,
     user_data: UserCreate,
@@ -272,14 +277,16 @@ def signup_user(
         )
 
     if phone_number:
-        existing_phone = db.scalar(
-            select(User).where(User.phone_number == phone_number)
-        )
-        if existing_phone:
+        existing_phone = _phone_holder(db, phone_number)
+        if existing_phone and existing_phone.phone_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A user with this phone number already exists.",
             )
+        if existing_phone:
+            # Typed at someone else's sign-up and never proven. It goes to whoever
+            # confirms it by text, so this account starts without it.
+            phone_number = None
 
     user = User(
         full_name=user_data.full_name,
@@ -335,6 +342,17 @@ _LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
 _LOGIN_LOCKOUT_SECONDS = 15 * 60
 
+_unknown_account_hash: str | None = None
+
+
+def _spend_password_check(password: str) -> None:
+    """The time a real check takes, so a quick refusal doesn't say there is no account."""
+    global _unknown_account_hash
+    if _unknown_account_hash is None:
+        _unknown_account_hash = hash_password(secrets.token_hex(16))
+    verify_password(password, _unknown_account_hash)
+
+
 # In-memory only — the login endpoint had zero brute-force protection (unlimited
 # password guessing). This resets on restart/redeploy and doesn't share state across
 # multiple server instances, but closes the actual risk for a single-instance deploy.
@@ -386,6 +404,7 @@ def login_user(
     user = db.scalar(select(User).where(User.email == email))
 
     if not user:
+        _spend_password_check(credentials.password)
         _register_failed_login(email)
         record_anonymous_security_event(
             db,
@@ -402,9 +421,13 @@ def login_user(
         )
 
     if not user.hashed_password:
+        providers = set(
+            db.scalars(select(UserAuthAccount.provider).where(UserAuthAccount.user_id == user.id))
+        )
+        name = "Apple" if providers == {AuthProvider.APPLE} else "Google"
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This account uses Google sign-in. Please continue with Google.",
+            detail=f"This account uses {name} sign-in. Please continue with {name}.",
         )
 
     if not verify_password(credentials.password, user.hashed_password):
@@ -529,7 +552,9 @@ def google_auth_user(
     google_sub = google_payload.get("sub")
     email = google_payload.get("email")
     email_verified = bool(google_payload.get("email_verified"))
-    full_name = google_payload.get("name") or (email.split("@")[0] if email else "Google User")
+    full_name = clean_person_name(google_payload.get("name") or "") or (
+        email.split("@")[0] if email else "Google User"
+    )
     avatar_url = _resolve_google_picture_url(
         token_picture=google_payload.get("picture"),
         fallback_picture=payload.picture_url,
@@ -561,6 +586,13 @@ def google_auth_user(
             login_method="google",
         )
 
+    # For a new account too: it would sit on the address of someone else.
+    if not email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google account email is not verified.",
+        )
+
     normalized_email = email.lower()
     user = db.scalar(select(User).where(User.email == normalized_email))
     is_new_user = user is None
@@ -568,11 +600,6 @@ def google_auth_user(
     if user:
         if not user.is_active:
             raise_account_blocked()
-        if not email_verified:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Google account email is not verified.",
-            )
         # Prevent takeover of unverified email/password accounts via Google.
         if not user.is_verified:
             raise HTTPException(
@@ -685,6 +712,12 @@ def apple_auth_user(
             ),
         )
 
+    if not email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="That Apple account's email is not verified.",
+        )
+
     user = db.scalar(select(User).where(User.email == email))
     is_new_user = user is None
 
@@ -703,7 +736,7 @@ def apple_auth_user(
             )
     else:
         # The name arrives only now, on this one request, or not at all.
-        full_name = (payload.full_name or "").strip() or email.split("@")[0]
+        full_name = clean_person_name(payload.full_name or "") or email.split("@")[0]
         user = User(
             full_name=full_name,
             email=email,
@@ -898,6 +931,7 @@ def confirm_email_verification(
 def resend_email_verification_public(
     db: Session,
     payload: "ResendEmailVerificationRequest",
+    background: BackgroundTasks,
 ) -> MessageResponse:
     """Resend without a session, answering the same way regardless.
 
@@ -922,8 +956,7 @@ def resend_email_verification_public(
 
     code = _set_email_verification_code(user)
     db.commit()
-    db.refresh(user)
-    _dispatch_email_verification_code(user=user, code=code, strict=False)
+    _mail_code_after_the_answer(background, send_email_verification_code, user=user, code=code)
     return neutral
 
 
@@ -945,6 +978,7 @@ def resend_verification_code(db: Session, user: User) -> MessageResponse:
 def request_password_reset(
     db: Session,
     payload: ForgotPasswordRequest,
+    background: BackgroundTasks,
 ) -> MessageResponse:
     normalized_email = payload.email.lower()
     user = db.scalar(select(User).where(User.email == normalized_email))
@@ -968,8 +1002,7 @@ def request_password_reset(
 
     code = _set_password_reset_code(user)
     db.commit()
-    db.refresh(user)
-    _dispatch_password_reset_code(user=user, code=code)
+    _mail_code_after_the_answer(background, send_password_reset_code, user=user, code=code)
     return MessageResponse(
         message="If that email is registered, a reset code is on the way."
     )
@@ -982,23 +1015,21 @@ def verify_password_reset_code(
     normalized_email = payload.email.lower()
     user = db.scalar(select(User).where(User.email == normalized_email))
 
-    if not user or not user.password_reset_code_hash or not user.password_reset_expires_at:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No reset code is active for this email. Request a new one and try again.",
+    # One answer for all of them. Saying which would tell a stranger that the
+    # address has an account.
+    if (
+        not user
+        or not user.is_active
+        or not user.password_reset_code_hash
+        or not user.password_reset_expires_at
+        or user.password_reset_expires_at < datetime.now(UTC)
+        or not secrets.compare_digest(
+            _hash_email_verification_code(user.email, payload.code), user.password_reset_code_hash
         )
-
-    if user.password_reset_expires_at < datetime.now(UTC):
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This reset code has expired. Request a new one and try again.",
-        )
-
-    expected_hash = _hash_email_verification_code(user.email, payload.code)
-    if not secrets.compare_digest(expected_hash, user.password_reset_code_hash):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That reset code is not correct.",
+            detail="That code is incorrect or has expired. Request a new one.",
         )
 
     # One-time OTP: clear before minting the reset JWT.
@@ -1021,14 +1052,6 @@ def reset_password(
     payload: ResetPasswordRequest,
 ) -> MessageResponse:
     normalized_email = payload.email.lower()
-    user = db.scalar(select(User).where(User.email == normalized_email))
-
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="We couldn't reset the password for that account.",
-        )
-
     try:
         token_payload = decode_access_token(payload.reset_token)
     except Exception as exc:
@@ -1041,6 +1064,13 @@ def reset_password(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This password reset session is not valid.",
+        )
+
+    user = db.scalar(select(User).where(User.email == normalized_email))
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="We couldn't reset the password for that account.",
         )
 
     if token_payload.get("sub") != str(user.id) or token_payload.get("email") != normalized_email:
@@ -1087,6 +1117,10 @@ def reset_password(
     user.hashed_password = hash_password(payload.new_password)
     user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
     _clear_password_reset_code(user)
+    if not user.is_verified:
+        # The reset code went to this address, which is what confirming it proves.
+        user.is_verified = True
+        _clear_email_verification_code(user)
     create_notification_event(
         db,
         user,
@@ -1125,13 +1159,8 @@ def send_phone_verification_code_for_user(
         return MessageResponse(message="This phone number is already verified.")
 
     if payload.link_to_profile:
-        existing_phone = db.scalar(
-            select(User).where(
-                User.phone_number == phone_number,
-                User.id != user.id,
-            )
-        )
-        if existing_phone:
+        existing_phone = _phone_holder(db, phone_number, besides=user)
+        if existing_phone and existing_phone.phone_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This phone number is already linked to another account.",
@@ -1213,18 +1242,16 @@ def verify_user_phone(
             )
 
     if payload.link_to_profile:
-        existing_phone = db.scalar(
-            select(User).where(
-                User.phone_number == phone_number,
-                User.id != user.id,
-            )
-        )
-        if existing_phone:
+        existing_phone = _phone_holder(db, phone_number, besides=user)
+        if existing_phone and existing_phone.phone_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This phone number is already linked to another account.",
             )
 
+        if existing_phone:
+            existing_phone.phone_number = None
+            db.flush()
         user.phone_number = phone_number
         user.phone_verified = True
 
@@ -1249,7 +1276,12 @@ def get_user_verified_phones(db: Session, user: User) -> list[str]:
 
 
 def update_user_profile(db: Session, user: User, payload: UserUpdate) -> User:
-    updates = payload.model_dump(exclude_unset=True)
+    may_be_empty = {"phone_number", "avatar_url", "date_of_birth", "gender", "city", "region"}
+    updates = {
+        field: value
+        for field, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None or field in may_be_empty
+    }
 
     if "phone_number" in updates:
         requested_phone = updates.pop("phone_number")

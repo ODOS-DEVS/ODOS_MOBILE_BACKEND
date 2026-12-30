@@ -53,6 +53,8 @@ def user():
         id=uuid.uuid4(),
         email="shopper@example.com",
         hashed_password=hash_password(CURRENT),
+        is_active=True,
+        is_verified=True,
         token_version=3,
         full_name="A Shopper",
     )

@@ -288,6 +288,13 @@ def limit_send_phone_code(user: User, phone_number: str) -> None:
     )
 
 
+def limit_account_deletion(user: User) -> None:
+    """The account's password is asked here, so it must not be a place to guess it."""
+    enforce_rate_limits_with_memory_fallback(
+        [RateLimitRule("account:delete:user", str(user.id), 5, 900)]
+    )
+
+
 def limit_verify_phone(user: User) -> None:
     enforce_rate_limits_with_memory_fallback(
         [

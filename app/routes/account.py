@@ -27,6 +27,7 @@ from app.controllers.email_preferences_controller import (
 )
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import limit_account_deletion
 from app.models import User
 from app.schemas.account import AddressCreate, AddressRead, AddressUpdate, PaymentMethodCreate, PaymentMethodRead
 from app.schemas.user import MessageResponse
@@ -155,4 +156,5 @@ def delete_account_endpoint(
     Required by App Store Guideline 5.1.1(v): an app that creates accounts must
     let people delete theirs from inside the app.
     """
+    limit_account_deletion(current_user)
     delete_own_account(db, current_user, payload)
