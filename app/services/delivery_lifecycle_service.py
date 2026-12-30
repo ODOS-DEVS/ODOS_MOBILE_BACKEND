@@ -124,6 +124,10 @@ def _lock_order_for_customer(db: Session, user_id: uuid.UUID, order_id: str) -> 
 
 
 def _lock_order_by_id(db: Session, order_id) -> Order | None:
+    """The order and its packages as they are once the lock is ours. A caller that
+    had read them before waiting would otherwise keep the old ones, and work the
+    order's status out from another shop's package as it was."""
+    db.flush()
     return db.scalar(
         select(Order)
         .options(
@@ -134,6 +138,7 @@ def _lock_order_by_id(db: Session, order_id) -> Order | None:
         )
         .where(Order.id == order_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
 
 

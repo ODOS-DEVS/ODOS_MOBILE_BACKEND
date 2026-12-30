@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.models import (
     Courier,
@@ -548,6 +548,23 @@ def test_the_shops_own_person_finishes_with_a_code(db, basket, road, client_as):
     [package] = fresh.json()["packages"]
     done = client_as(owner).post(f"/api/vendor/orders/{order.id}/handover", json={"code": package["handover_code"]})
     assert done.status_code == 200 and done.json()["status"] == "delivered"
+
+
+def test_two_shops_hand_over_at_the_same_moment(db, basket, road, client_as):  # noqa: F811
+    """The one that waited for the other must not work from what it read before."""
+    shopper, order, [first, second] = basket(SHOP_A, SHOP_B, grouped=False, method="collect")
+    road.pack(first, order)
+    road.pack(second, order)
+    codes_ = {p["package_number"]: p["handover_code"] for p in client_as(shopper).get(f"/api/orders/{order.id}").json()["packages"]}
+    assert [p.vendor_status for p in order.packages] == ["ready", "ready"]
+    db.execute(
+        update(OrderPackage).where(OrderPackage.order_id == order.id, OrderPackage.package_number == 1)
+        .values(vendor_status="delivered", delivery_status="delivered", delivered_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    done = client_as(second).post(f"/api/vendor/orders/{order.id}/handover", json={"code": codes_[2]})
+    assert done.status_code == 200, done.text
+    assert (order.status, order.delivery_status) == ("delivered", "delivered")
 
 
 def test_saying_ready_again_is_not_five_more_guesses(db, basket, road, client_as):  # noqa: F811

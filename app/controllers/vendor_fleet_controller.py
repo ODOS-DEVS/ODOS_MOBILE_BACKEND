@@ -196,7 +196,7 @@ def create_vendor_rider_invite(
     if duplicate:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="You've already invited this number. Revoke the old invite to send a new one.",
+            detail="You've already invited this number. Cancel that invite to send a new one.",
         )
     for rider_phone in db.scalars(
         select(User.phone_number)
