@@ -398,6 +398,18 @@ def _fallback_reply(
             stores=catalog.stores,
         )
 
+    # Before orders: "return my order" is about the return.
+    if "return" in text or "refund" in text:
+        return _build_chat_response(
+            reply=(
+                "Open Returns in your account, pick the item and say what is wrong. "
+                "The shop or the ODOS team will review it."
+            ),
+            actions=[
+                AssistantActionRead(label="Returns", route="/screens/profileScreens/Account/Returns"),
+            ],
+        )
+
     if any(word in text for word in ("order", "tracking", "delivery status")):
         if user is None:
             reply = (
@@ -464,17 +476,6 @@ def _fallback_reply(
                 AssistantActionRead(label="Browse deals", route="/screens/deals"),
             ]
         return _build_chat_response(reply=reply, actions=actions)
-
-    if "return" in text or "refund" in text:
-        return _build_chat_response(
-            reply=(
-                "Open Returns in your account, pick the item and say what is wrong. "
-                "The shop or the ODOS team will review it."
-            ),
-            actions=[
-                AssistantActionRead(label="Returns", route="/screens/profileScreens/Account/Returns"),
-            ],
-        )
 
     if detect_escalation(payload.message) or any(
         word in text for word in ("human", "agent", "support", "person")

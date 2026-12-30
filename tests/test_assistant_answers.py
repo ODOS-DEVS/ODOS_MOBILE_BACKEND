@@ -31,6 +31,11 @@ def test_voucher_help_points_at_the_promo_code_box():
     assert "Add a promo code" in reply
 
 
+def test_returning_an_order_is_about_the_return():
+    answer = _fallback_reply(AssistantChatRequest(message="I want to return my order"), None)
+    assert answer.suggested_actions[0].route.endswith("/Returns")
+
+
 def test_message_the_shop_opens_the_shop_and_not_its_owner():
     snapshot = AssistantUserSnapshot()
     snapshot.latest_order_id, snapshot.latest_order_number, snapshot.latest_store_id = "o1", "ODOS-1", "store-1"

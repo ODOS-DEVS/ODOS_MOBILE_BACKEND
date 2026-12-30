@@ -78,6 +78,7 @@ def _save_shop(client, **changes):
         {"region": "   "},
         {"phone": "call me"},
         {"phone": "0" * 25},
+        {"phone": "024 123 4567 / 020 987 6543"},
         {"email": "kofi at shop"},
         {"latitude": "999", "longitude": "5"},
         {"latitude": "5.6"},
@@ -96,6 +97,12 @@ def test_a_shop_is_not_saved_with_details_nobody_can_use(client, db, seller, wro
 
 def test_a_shop_keeps_an_old_value_it_did_not_touch(client):
     answer = _save_shop(client, phone="old odd number")
+    assert answer.status_code == 200, answer.text
+
+
+@pytest.mark.parametrize("phone", ["0302 123456", "+44 20 7946 0958"])
+def test_a_landline_or_a_number_abroad_is_fine(client, phone):
+    answer = _save_shop(client, phone=phone)
     assert answer.status_code == 200, answer.text
 
 

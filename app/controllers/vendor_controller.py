@@ -18,7 +18,7 @@ from app.core.admin_permissions import list_admins_with_feature
 from app.core.auth import require_admin
 from app.core.config import settings
 from app.core.person_name import clean_person_name
-from app.core.phone import is_valid_ghana_phone, normalize_ghana_phone
+from app.core.phone import extract_phone_digits, normalize_ghana_phone
 from app.core.product_taxonomy import resolve_product_taxonomy
 from app.models import (
     Market,
@@ -3007,6 +3007,7 @@ def fetch_vendor_store(db: Session, user: User) -> VendorStoreRead:
 
 _SHOP_DAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
 _CLOCK_TIME = re.compile(r"([01]?\d|2[0-3]):[0-5]\d")
+_PHONE_SHAPE = re.compile(r"\+?[0-9\s().-]+")
 _EMAIL_SHAPE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
 
@@ -3016,6 +3017,11 @@ def _shop_text(value: str, shortest: int, problem: str) -> str:
     if len(cleaned) < shortest:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
     return cleaned
+
+
+def _can_be_called(phone: str) -> bool:
+    """One number, at home or abroad. A shop may be run from a landline or by someone overseas."""
+    return bool(_PHONE_SHAPE.fullmatch(phone)) and 9 <= len(extract_phone_digits(phone)) <= 15
 
 
 def _hours_are_readable(hours: dict) -> bool:
@@ -3042,8 +3048,8 @@ def _refuse_unusable_shop_details(
     is let through, so an old odd value never stops it saving something else."""
     problem = None
     phone, email = (phone or "").strip(), (email or "").strip()
-    if phone and phone != store.phone and not is_valid_ghana_phone(phone):
-        problem = "Enter a phone number shoppers can call, such as 024 123 4567."
+    if phone and phone != store.phone and not _can_be_called(phone):
+        problem = "Enter one phone number shoppers can call, such as 024 123 4567."
     elif email and email != store.email and not _EMAIL_SHAPE.fullmatch(email):
         problem = "Enter an email address, like shop@example.com."
     elif (latitude is None) != (longitude is None) or not (
