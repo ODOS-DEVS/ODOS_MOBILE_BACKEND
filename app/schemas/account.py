@@ -34,8 +34,8 @@ class AddressCreate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -109,8 +109,8 @@ class AddressUpdate(BaseModel):
     )
     @classmethod
     def strip_optional_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -172,8 +172,8 @@ class PaymentMethodCreate(BaseModel):
     @field_validator("label", "card_name", "card_last4", "expiry", "phone", mode="before")
     @classmethod
     def strip_payment_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 

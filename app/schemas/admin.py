@@ -211,7 +211,7 @@ class AdminUserStatusUpdate(BaseModel):
     @field_validator("account_status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminPermissionUpdate(BaseModel):
@@ -220,7 +220,7 @@ class AdminPermissionUpdate(BaseModel):
     @field_validator("admin_permission", mode="before")
     @classmethod
     def normalize_permission(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminStaffCreate(BaseModel):
@@ -233,7 +233,7 @@ class AdminStaffCreate(BaseModel):
     @field_validator("full_name", "phone_number", mode="before")
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -241,7 +241,7 @@ class AdminStaffCreate(BaseModel):
     @field_validator("admin_permission", mode="before")
     @classmethod
     def normalize_staff_permission(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("password")
     @classmethod
@@ -292,14 +292,14 @@ class AdminVendorStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("reason", mode="before")
     @classmethod
     def blank_reason_is_no_reason(cls, value: str | None) -> str | None:
         """So a whitespace-only box does not become a note saying nothing."""
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -388,7 +388,7 @@ class AdminStoreStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminMarketRead(BaseModel):
@@ -410,7 +410,7 @@ class AdminMarketUpsert(BaseModel):
     @field_validator("name", "slug", "image", "status", mode="before")
     @classmethod
     def strip_market_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -450,7 +450,7 @@ class AdminCategoryUpsert(BaseModel):
     @field_validator("name", "slug", "description", "image", "status", mode="before")
     @classmethod
     def strip_category_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -495,7 +495,7 @@ class AdminStoreUpsert(BaseModel):
     )
     @classmethod
     def strip_store_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -588,7 +588,7 @@ class AdminProductCreate(BaseModel):
     )
     @classmethod
     def strip_product_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -623,7 +623,7 @@ class AdminProductStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminVoucherRead(BaseModel):
@@ -681,7 +681,7 @@ class AdminVoucherReview(BaseModel):
     @field_validator("approval_status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminVoucherUpsert(BaseModel):
@@ -722,12 +722,12 @@ class AdminVoucherUpsert(BaseModel):
     @field_validator("code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("title", "description", "issuer_name", "store_id", mode="before")
     @classmethod
     def strip_voucher_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -735,12 +735,12 @@ class AdminVoucherUpsert(BaseModel):
     @field_validator("discount_type", "scope", "availability", "owner_type", mode="before")
     @classmethod
     def normalize_discount_type(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("promotion_type", mode="before")
     @classmethod
     def normalize_promotion_type(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator(
         "eligible_store_ids",
@@ -752,8 +752,8 @@ class AdminVoucherUpsert(BaseModel):
     )
     @classmethod
     def normalize_string_lists(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+        if not isinstance(value, list):
+            return value
         cleaned = [str(item).strip() for item in value if str(item).strip()]
         return cleaned or None
 
@@ -766,7 +766,7 @@ class AdminVoucherBulkGenerate(BaseModel):
     @field_validator("prefix", mode="before")
     @classmethod
     def normalize_prefix(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
 
 class AdminPromotionAnalyticsRead(BaseModel):
@@ -809,7 +809,7 @@ class AdminFlashSaleNominationReview(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminReviewRead(BaseModel):
@@ -840,7 +840,7 @@ class AdminReviewModerationUpdate(BaseModel):
     @field_validator("moderation_reason", mode="before")
     @classmethod
     def strip_reason(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -989,12 +989,12 @@ class AdminOrderStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("note", mode="before")
     @classmethod
     def strip_note(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -1013,7 +1013,7 @@ class AdminReturnRequestUpdate(BaseModel):
     @field_validator("status", "admin_note", mode="before")
     @classmethod
     def normalize_return_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -1067,13 +1067,13 @@ class AdminVendorWithdrawalUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_withdrawal_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("admin_note", mode="before")
     @classmethod
     def strip_withdrawal_admin_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -1154,7 +1154,7 @@ class AdminPromoBannerUpsert(BaseModel):
     )
     @classmethod
     def strip_promo_banner_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -1188,7 +1188,7 @@ class AdminFlashSaleEventUpsert(BaseModel):
     @field_validator("slug", "title", "subtitle", "status", mode="before")
     @classmethod
     def strip_flash_sale_event_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -1200,6 +1200,8 @@ class AdminFlashSaleEventUpsert(BaseModel):
             return []
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
+        if not isinstance(value, list):
+            return value
         return [str(item).strip() for item in value if str(item).strip()]
 
 
@@ -1288,7 +1290,7 @@ class AdminMerchandisingCampaignUpsert(BaseModel):
     )
     @classmethod
     def strip_campaign_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -1321,6 +1323,8 @@ class AdminMerchandisingCampaignUpsert(BaseModel):
             return []
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
+        if not isinstance(value, list):
+            return value
         return [str(item).strip() for item in value if str(item).strip()]
 
 

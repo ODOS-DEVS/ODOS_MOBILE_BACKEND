@@ -107,7 +107,7 @@ async def login(
             credentials = UserLogin.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Send your email and password.",

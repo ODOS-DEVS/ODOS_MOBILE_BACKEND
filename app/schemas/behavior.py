@@ -39,7 +39,7 @@ class BehaviorEventCreate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -47,7 +47,7 @@ class BehaviorEventCreate(BaseModel):
     @field_validator("event_type", mode="before")
     @classmethod
     def normalize_event_type(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class BehaviorEventBatchCreate(BaseModel):
@@ -57,7 +57,7 @@ class BehaviorEventBatchCreate(BaseModel):
     @field_validator("session_id", mode="before")
     @classmethod
     def strip_session(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None

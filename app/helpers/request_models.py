@@ -36,7 +36,7 @@ async def json_body(request: Request) -> object:
     """The body as JSON, or a 422 when it is not JSON at all."""
     try:
         return await request.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The request body is not valid JSON.",

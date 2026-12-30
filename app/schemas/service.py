@@ -640,13 +640,15 @@ class TeamMemberWrite(BaseModel):
     @field_validator("role_title", "phone_number", "email", "avatar_url", mode="before")
     @classmethod
     def _blank_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         return value.strip() or None
 
     @field_validator("specialties", mode="before")
     @classmethod
     def _clean_specialties(cls, value: list[str] | None) -> list[str]:
+        if value is not None and not isinstance(value, list):
+            return value
         seen: list[str] = []
         for entry in value or []:
             cleaned = " ".join(str(entry).split())[:120]

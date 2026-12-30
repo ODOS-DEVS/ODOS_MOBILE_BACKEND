@@ -34,8 +34,8 @@ class DeliveryQuoteRequest(BaseModel):
     @field_validator("region", mode="before")
     @classmethod
     def blank_region_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         return value.strip() or None
 
     @field_validator("region")

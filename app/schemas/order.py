@@ -35,7 +35,7 @@ class OrderItemCreate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -86,7 +86,7 @@ class OrderCreate(BaseModel):
     )
     @classmethod
     def strip_order_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -170,7 +170,7 @@ class ReturnRequestCreate(BaseModel):
     @field_validator("reason", "details", mode="before")
     @classmethod
     def strip_return_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -241,7 +241,7 @@ class OrderRescheduleRequest(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def strip_reschedule_note(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -256,12 +256,12 @@ class OrderDeliveryProblemRequest(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def normalize_reason(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("details", mode="before")
     @classmethod
     def strip_details(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None

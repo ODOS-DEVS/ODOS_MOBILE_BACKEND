@@ -19,7 +19,7 @@ class VoucherPreviewRequest(BaseModel):
     @field_validator("voucher_code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
 
 class VoucherSuggestionsRequest(BaseModel):
@@ -36,8 +36,8 @@ class PromotionCalculateRequest(BaseModel):
     @field_validator("voucher_code", mode="before")
     @classmethod
     def normalize_optional_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip().upper()
         return cleaned or None
 

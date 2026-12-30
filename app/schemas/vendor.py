@@ -116,8 +116,8 @@ class VendorApplicationReviewPayload(BaseModel):
     @field_validator("rejection_reason", mode="before")
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -183,7 +183,7 @@ class VendorReviewReplyUpdate(BaseModel):
     @field_validator("reply", mode="before")
     @classmethod
     def strip_reply(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class VendorCustomerRead(BaseModel):
@@ -431,26 +431,26 @@ class VendorVoucherUpsert(BaseModel):
     @field_validator("code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("title", "description", "issuer_name", mode="before")
     @classmethod
     def strip_voucher_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
     @field_validator("availability", "discount_type", mode="before")
     @classmethod
     def normalize_voucher_modes(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("product_ids", "excluded_product_ids", mode="before")
     @classmethod
     def normalize_product_lists(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+        if not isinstance(value, list):
+            return value
         cleaned = [str(item).strip() for item in value if str(item).strip()]
         return cleaned or None
 
@@ -503,13 +503,13 @@ class VendorVoucherGiftPayload(BaseModel):
     @field_validator("recipient_email", mode="before")
     @classmethod
     def normalize_email(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("note", mode="before")
     @classmethod
     def strip_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -603,8 +603,8 @@ class VendorWalletPayoutDetailsUpdate(BaseModel):
     )
     @classmethod
     def strip_payout_fields(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -621,8 +621,8 @@ class VendorWithdrawalCreate(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def strip_withdrawal_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -664,8 +664,8 @@ class VendorProductCreate(BaseModel):
     )
     @classmethod
     def strip_product_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -740,8 +740,8 @@ class VendorProductUpdate(BaseModel):
     )
     @classmethod
     def strip_product_update_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -782,7 +782,7 @@ class VendorProductStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class VendorProductStockUpdate(BaseModel):
@@ -1009,7 +1009,7 @@ class VendorReturnRequestUpdate(BaseModel):
     @field_validator("status", "vendor_note", mode="before")
     @classmethod
     def normalize_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
