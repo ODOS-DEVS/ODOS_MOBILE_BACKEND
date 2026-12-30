@@ -216,9 +216,9 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     is a withdrawal path, not a generosity.
 
     Reversal is proportional to the refund and never pushes a balance below
-    zero: the points may already have been spent, and a negative balance would
-    silently swallow future earnings rather than surfacing a debt anyone can
-    act on.
+    zero, which would silently swallow future earnings. Points already turned
+    into wallet money are taken back as that money, out of the refund that has
+    just landed in the same wallet.
     """
     if refund_amount <= 0 or not order.user_id:
         return 0
@@ -237,20 +237,28 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
         return 0
 
     share = min(1.0, float(refund_amount) / goods)
-    points_to_reverse = int(round(earn_row.points_amount * share))
-    if points_to_reverse <= 0:
+    points_owed = int(round(earn_row.points_amount * share))
+    if points_owed <= 0:
         return 0
 
     account = db.get(LoyaltyAccount, earn_row.account_id, with_for_update=True, populate_existing=True)
     if not account:
         return 0
 
-    points_to_reverse = min(points_to_reverse, account.total_points)
+    level_before = calculate_tier(account.lifetime_spend)
+    account.lifetime_spend = max(0.0, account.lifetime_spend - float(refund_amount))
+    level_now = calculate_tier(account.lifetime_spend)
+    if level_now != level_before:
+        # A level reached with this order goes back with it.
+        account.tier_level = level_now
+
+    points_to_reverse = min(points_owed, account.total_points)
+    if points_owed > points_to_reverse:
+        _take_back_redeemed_points(db, order, points_owed - points_to_reverse)
     if points_to_reverse <= 0:
         return 0
 
     account.total_points -= points_to_reverse
-    account.lifetime_spend = max(0.0, account.lifetime_spend - float(refund_amount))
 
     db.add(
         LoyaltyTransaction(
@@ -267,6 +275,32 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     )
 
     return points_to_reverse
+
+
+def _take_back_redeemed_points(db: Session, order: Order, points: int) -> None:
+    from app.controllers.customer_wallet_controller import (
+        get_or_create_customer_wallet_for_update,
+    )
+    from app.models import CustomerWalletTransaction
+    from app.services.finance_math import round_money
+
+    wallet = get_or_create_customer_wallet_for_update(db, order.user_id)
+    amount = min(round_money(points / POINTS_PER_GHS_REDEEMED), wallet.available_balance)
+    if amount <= 0:
+        return
+    wallet.available_balance = round_money(wallet.available_balance - amount)
+    db.add(
+        CustomerWalletTransaction(
+            wallet_id=wallet.id,
+            user_id=order.user_id,
+            order_id=order.id,
+            kind="debit_loyalty_reversal",
+            title=f"Points from order {order.order_number} you had already redeemed",
+            amount=-amount,
+            balance_after=wallet.available_balance,
+            metadata_json={"points": points},
+        )
+    )
 
 
 def redeem_points_to_wallet(
@@ -312,6 +346,8 @@ def redeem_points_to_wallet(
             "message": f"Redeem in multiples of {POINTS_PER_GHS_REDEEMED} points.",
         }
 
+    # The wallet first, as a refund does, or the two could wait for each other.
+    wallet = get_or_create_customer_wallet_for_update(db, user_id)
     account = _lock_loyalty_account(db, user_id)
     if not account or account.total_points < points_to_redeem:
         return {"success": False, "message": "Insufficient loyalty points."}
@@ -322,7 +358,6 @@ def redeem_points_to_wallet(
 
     account.total_points -= points_to_redeem
 
-    wallet = get_or_create_customer_wallet_for_update(db, user_id)
     wallet.available_balance = round_money(wallet.available_balance + cash_value)
 
     db.add(

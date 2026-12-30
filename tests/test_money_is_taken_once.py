@@ -38,7 +38,11 @@ from app.models.negotiation import NegotiationAgreement, PriceNegotiation
 from app.models.payment import PlatformLedgerEntry
 from app.schemas.customer_wallet import WalletCheckoutCreate
 from app.schemas.negotiation import NegotiationOfferPayload, NegotiationStartPayload
-from app.services.loyalty_service import redeem_points_to_wallet
+from app.services.loyalty_service import (
+    award_order_loyalty_points,
+    redeem_points_to_wallet,
+    reverse_order_loyalty_points,
+)
 from app.services.order_expiry_service import lapse_unpaid_order
 from tests.conftest import requires_db
 
@@ -526,3 +530,23 @@ def test_an_order_is_finished_when_its_last_open_part_is_cancelled(db, make_user
     assert order.delivered_at is not None
     earned = db.scalar(select(LoyaltyTransaction.points_amount).where(LoyaltyTransaction.order_id == order.id))
     assert earned == 100
+
+
+def test_points_cashed_in_before_a_return_come_back_out_of_the_refund(db, make_user, shop):
+    shopper = make_user()
+    _, product = shop
+    wallet = _wallet(db, shopper, 0)
+    order, _ = _open_checkout(db, shopper, _basket([(product(price=840.0), 840.0, 1)]))
+    order.packages.clear()
+    award_order_loyalty_points(db, order)
+    assert redeem_points_to_wallet(db, shopper.id, 800)["success"]
+    wallet.available_balance += 840
+
+    reverse_order_loyalty_points(db, order, 840.0)
+    db.flush()
+
+    account = db.scalar(select(LoyaltyAccount).where(LoyaltyAccount.user_id == shopper.id))
+    assert (wallet.available_balance, account.total_points) == (840, 0)
+    assert db.scalar(
+        select(CustomerWalletTransaction.amount).where(CustomerWalletTransaction.kind == "debit_loyalty_reversal")
+    ) == -8

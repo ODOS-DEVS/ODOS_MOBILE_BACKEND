@@ -173,11 +173,15 @@ def test_partial_refund_reverses_proportionally():
     assert account.total_points == 150
 
 
-def test_reversal_never_drives_the_balance_negative():
-    """The points may already be spent; a debt no one can see is worse."""
+def test_reversal_never_drives_the_points_negative(monkeypatch):
+    """What was already redeemed comes back as money, not as a debt in points."""
     order = _order(subtotal=200.0)
     account = _account(points=30, spend=200.0)  # already redeemed most
     earn_row = types.SimpleNamespace(points_amount=200, account_id=account.id)
+    redeemed = []
+    monkeypatch.setattr(
+        "app.services.loyalty_service._take_back_redeemed_points", lambda _db, _order, points: redeemed.append(points)
+    )
 
     db = MagicMock()
     db.scalar.return_value = earn_row
@@ -185,6 +189,19 @@ def test_reversal_never_drives_the_balance_negative():
 
     assert reverse_order_loyalty_points(db, order, 200.0) == 30
     assert account.total_points == 0
+    assert redeemed == [170]
+
+
+def test_a_returned_order_takes_its_level_back():
+    order = _order(subtotal=1000.0)
+    account = _account(points=1000, spend=1000.0, tier="silver")
+    db = MagicMock()
+    db.scalar.return_value = types.SimpleNamespace(points_amount=1000, account_id=account.id)
+    db.get.return_value = account
+
+    reverse_order_loyalty_points(db, order, 1000.0)
+
+    assert account.tier_level == "bronze"
 
 
 def test_reversal_without_an_earn_row_is_a_noop():
