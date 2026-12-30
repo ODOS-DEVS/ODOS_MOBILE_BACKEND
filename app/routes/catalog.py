@@ -39,6 +39,7 @@ from app.core.cache import (
     build_products_cache_key,
     build_stores_cache_key,
     cache_get_json,
+    cache_seconds_left,
     cache_set_json,
     cached_item,
     cached_list,
@@ -154,7 +155,7 @@ def get_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     products = list_catalog_products(
@@ -185,7 +186,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return ProductRead.model_validate(cached)
 
     product = get_catalog_product(db, product_id)
@@ -403,16 +404,13 @@ def get_merchandising_campaigns(
     cache_key = f"catalog:campaigns:live:featured={int(featured)}:limit={limit}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, TTL_PROMO_BANNERS, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, TTL_PROMO_BANNERS), hit=True)
         return [MerchandisingCampaignRead.model_validate(item) for item in cached]
 
     items = list_public_campaigns(db, featured_only=featured, limit=limit)
-    cache_set_json(
-        cache_key,
-        [item.model_dump(mode="json") for item in items],
-        TTL_PROMO_BANNERS,
-    )
-    set_cache_control(response, TTL_PROMO_BANNERS, hit=False)
+    ttl = seconds_until_prices_change(db, TTL_PROMO_BANNERS)
+    cache_set_json(cache_key, [item.model_dump(mode="json") for item in items], ttl)
+    set_cache_control(response, ttl, hit=False)
     return items
 
 
@@ -427,12 +425,13 @@ def get_merchandising_campaign_detail(
     cache_key = f"catalog:campaigns:{slug}:limit={limit}:offset={offset}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, TTL_PROMO_BANNERS, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, TTL_PROMO_BANNERS), hit=True)
         return MerchandisingCampaignDetailRead.model_validate(cached)
 
     detail = get_public_campaign_detail(db, slug, limit=limit, offset=offset)
-    cache_set_json(cache_key, detail.model_dump(mode="json"), TTL_PROMO_BANNERS)
-    set_cache_control(response, TTL_PROMO_BANNERS, hit=False)
+    ttl = seconds_until_prices_change(db, TTL_PROMO_BANNERS)
+    cache_set_json(cache_key, detail.model_dump(mode="json"), ttl)
+    set_cache_control(response, ttl, hit=False)
     return detail
 
 
@@ -459,7 +458,7 @@ def get_deal_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     serialized = list_deal_products(
@@ -500,6 +499,7 @@ def get_active_flash_sale_events(response: Response, db: Session = Depends(get_d
         schema=FlashSaleEventRead,
         loader=lambda: list_active_flash_sale_events(db),
         response=response,
+        shorten=lambda ttl: seconds_until_prices_change(db, ttl),
     )
 
 
@@ -511,6 +511,7 @@ def get_upcoming_flash_sale_events(response: Response, db: Session = Depends(get
         schema=FlashSaleEventRead,
         loader=lambda: list_upcoming_flash_sale_events(db),
         response=response,
+        shorten=lambda ttl: seconds_until_prices_change(db, ttl),
     )
 
 
@@ -551,7 +552,7 @@ def get_flash_sale_event_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     serialized = list_flash_sale_event_products(db, slug)

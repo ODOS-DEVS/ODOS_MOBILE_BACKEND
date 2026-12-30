@@ -100,6 +100,10 @@ class VoucherWalletRead(BaseModel):
     store_name: str | None = None
     reward_text: str
     min_subtotal: float
+    #: The most it takes off, however large the order.
+    max_discount: float | None = None
+    #: It takes money off some products only, not everything the shop or ODOS sells.
+    chosen_products_only: bool = False
     expires_at: datetime | None = None
     status: VoucherWalletStatus
     source: str | None = None
@@ -121,6 +125,10 @@ class StoreVoucherRead(BaseModel):
     store_name: str | None = None
     reward_text: str
     min_subtotal: float
+    #: The most it takes off, however large the order.
+    max_discount: float | None = None
+    #: It takes money off some products only, not everything the shop or ODOS sells.
+    chosen_products_only: bool = False
     expires_at: datetime | None = None
     claimed: bool = False
     campaign_tag: str | None = None

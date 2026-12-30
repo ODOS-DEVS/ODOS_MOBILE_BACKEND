@@ -135,6 +135,8 @@ def _serialize_wallet_voucher(
         store_name=store_name,
         reward_text=voucher.reward_text,
         min_subtotal=round(voucher.min_subtotal, 2),
+        max_discount=voucher.max_discount if voucher.discount_type == "percent" else None,
+        chosen_products_only=bool(voucher.product_ids or voucher.excluded_product_ids),
         expires_at=voucher.ends_at,
         status=status_value,  # type: ignore[arg-type]
         source=source,
@@ -159,6 +161,8 @@ def _serialize_store_voucher(
         store_name=store_name,
         reward_text=voucher.reward_text,
         min_subtotal=round(voucher.min_subtotal, 2),
+        max_discount=voucher.max_discount if voucher.discount_type == "percent" else None,
+        chosen_products_only=bool(voucher.product_ids or voucher.excluded_product_ids),
         expires_at=voucher.ends_at,
         claimed=claimed,
         campaign_tag=getattr(voucher, "campaign_tag", None),

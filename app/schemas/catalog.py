@@ -55,6 +55,7 @@ class ProductRead(BaseModel):
     flash_sale_event_title: str | None = None
     flash_sale_stock_limit: int | None = None
     flash_sale_units_remaining: int | None = None
+    flash_sale_max_per_user: int | None = None
     created_at: datetime
     updated_at: datetime
 

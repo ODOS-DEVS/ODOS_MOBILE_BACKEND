@@ -11,6 +11,10 @@ from sqlalchemy import select
 from test_provider_projects import _store
 
 from app.controllers.admin.promotions import _replace_flash_sale_event_products
+from app.controllers.campaign_controller import (
+    review_admin_campaign_opt_in,
+    submit_vendor_campaign_products,
+)
 from app.controllers.deals_controller import get_deals_hub
 from app.controllers.flash_sale_nominations_controller import (
     create_vendor_flash_sale_nomination,
@@ -26,11 +30,13 @@ from app.models.catalog import (
 )
 from app.models.negotiation import NegotiationAgreement, PriceNegotiation
 from app.schemas.admin import AdminFlashSaleNominationReview, AdminMerchandisingCampaignUpsert, AdminVoucherUpsert
+from app.schemas.catalog import VendorCampaignSubmissionItem
 from app.schemas.order import OrderItemCreate
 from app.schemas.vendor import VendorFlashSaleNominationCreate
+from app.services.campaign_service import resolve_campaign_products
 from app.services.negotiation_service import validate_offer
 from app.services.pricing_service import resolve_cart_line_prices, seconds_until_prices_change
-from app.services.promotion_engine import calculate_best_discount
+from app.services.promotion_engine import calculate_best_discount, calculate_voucher_quote
 from app.services.promotion_service import validate_voucher_configuration
 
 
@@ -94,8 +100,9 @@ def test_the_better_of_two_sales_wins_and_an_unpriced_one_does_not_hide_it(shop)
     row = shop.product()
     shop.put_in(shop.sale(ends=1), row, None)
     shop.put_in(shop.sale(ends=2), row, 150)
-    shop.put_in(shop.sale(ends=9), row, 120)
+    shop.put_in(shop.sale(ends=9), row, 120, max_per_user=2)
     assert shop.price(row).sale_price == 120
+    assert shop.price(row).flash_max_per_user == 2
 
 
 def test_a_cheaper_campaign_is_not_held_to_the_flash_limits(db, shop):
@@ -282,3 +289,56 @@ def test_codes_that_add_up_still_do(basket):
     voucher(5, auto_apply=True, stackable=True, priority=9)
     typed = voucher(10, stackable=True)
     assert price(typed.code).discount_amount == 30
+
+
+def test_turning_down_a_campaign_entry_takes_it_out(db, shop, make_user):
+    admin, row = make_user(role="admin"), shop.product()
+    campaign = MerchandisingCampaign(
+        slug=f"c-{uuid.uuid4().hex[:8]}", title="Week", status="active", is_active=True, visibility="public",
+        allow_vendor_opt_in=True,
+    )
+    db.add(campaign)
+    db.flush()
+    enter = [VendorCampaignSubmissionItem(product_id=row.id, proposed_price=150)]
+    shop.store.verification_status = "unverified"
+    with pytest.raises(HTTPException) as unverified:
+        submit_vendor_campaign_products(db, shop.vendor, campaign.slug, enter)
+    assert unverified.value.status_code == 403
+    shop.store.verification_status = "verified"
+    assert submit_vendor_campaign_products(db, shop.vendor, campaign.slug, enter).submitted == 1
+    entry = db.scalar(select(MerchandisingCampaignOptIn).where(MerchandisingCampaignOptIn.campaign_id == campaign.id))
+
+    def listed():
+        return [p.id for p in resolve_campaign_products(db, campaign, limit=10, offset=0)[0]]
+
+    review_admin_campaign_opt_in(db, admin, entry.id, status_value="approved")
+    assert listed() == [row.id] and shop.price(row).sale_price == 150
+    review_admin_campaign_opt_in(db, admin, entry.id, status_value="rejected")
+    assert listed() == [] and shop.price(row).sale_price == 200
+
+
+def test_a_changed_sale_clears_every_page_that_shows_its_price(monkeypatch):
+    from app.core import cache
+
+    cleared = []
+    monkeypatch.setattr(cache, "cache_delete_matching", cleared.append)
+    monkeypatch.setattr(cache, "cache_delete", lambda *keys: None)
+    cache.invalidate_catalog_flash_sale_events()
+    assert {"catalog:product*", "catalog:deal-products*"} <= set(cleared)
+
+
+def test_a_voucher_for_chosen_products_says_so(db, shop, make_user):
+    row, other, shopper = shop.product(), shop.product(), make_user()
+    voucher = Voucher(
+        code=f"SOME{uuid.uuid4().hex[:6].upper()}", title="Some", reward_text="10% off", scope="store",
+        store_id=shop.store.id, owner_type="vendor", discount_type="percent", discount_value=10, max_discount=30,
+        availability="auto", is_active=True, product_ids=[other.id],
+    )
+    db.add(voucher)
+    db.flush()
+    line = OrderItemCreate(product_id=row.id, title="Shirt", quantity=1, unit_price=200)
+    with pytest.raises(HTTPException) as refused:
+        calculate_voucher_quote(db, shopper, voucher.code, [line], 0)
+    assert "only applies to chosen products from" in refused.value.detail
+    (saved,) = [v for v in list_user_vouchers(db, shopper) if v.code == voucher.code]
+    assert saved.chosen_products_only and saved.max_discount == 30

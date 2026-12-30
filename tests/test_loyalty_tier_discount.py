@@ -125,3 +125,17 @@ def test_breakdown_json_records_the_funding_side(tier):
     recorded = result.to_breakdown_json()["applied_promotions"][-1]
     assert recorded["funding"] == "platform"
     assert recorded["promotion_type"] == "loyalty_tier"
+
+
+@pytest.mark.parametrize(("enabled", "percent"), [(False, 0), (True, 5)])
+def test_the_rewards_page_promises_only_what_checkout_gives(db, make_user, monkeypatch, enabled, percent):
+    from app.services.loyalty_service import get_account_with_benefits, get_or_create_loyalty_account
+
+    monkeypatch.setattr(settings, "loyalty_tier_discounts_enabled", enabled)
+    user = make_user()
+    get_or_create_loyalty_account(db, user).tier_level = "silver"
+    db.flush()
+    benefits = get_account_with_benefits(db, str(user.id))["benefits"]
+    assert benefits == {
+        "discount_percent": percent, "points_multiplier": 1.25, "free_shipping_threshold": None, "birthday_bonus": 0,
+    }

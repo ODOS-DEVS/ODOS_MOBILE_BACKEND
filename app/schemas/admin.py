@@ -1331,6 +1331,7 @@ class AdminMerchandisingCampaignOptInRead(BaseModel):
     campaign_title: str
     product_id: str
     product_title: str
+    product_image_url: str | None = None
     vendor_user_id: uuid.UUID
     vendor_name: str | None = None
     #: What the vendor asked the product to cost during the campaign, and the shelf price

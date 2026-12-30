@@ -639,6 +639,7 @@ def serialize_catalog_products(db: Session, products: list[Product]) -> list[Pro
             payload["flash_sale_event_title"] = pricing.flash_event_title
             payload["flash_sale_stock_limit"] = pricing.flash_stock_limit
             payload["flash_sale_units_remaining"] = pricing.flash_units_remaining
+            payload["flash_sale_max_per_user"] = pricing.flash_max_per_user
         serialized.append(ProductRead.model_validate(payload))
     return serialized
 

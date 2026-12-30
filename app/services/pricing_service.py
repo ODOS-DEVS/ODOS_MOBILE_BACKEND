@@ -28,6 +28,7 @@ class EffectiveProductPrice:
     flash_sale_ends_at: datetime | None
     flash_stock_limit: int | None
     flash_units_remaining: int | None
+    flash_max_per_user: int | None
     savings_amount: float
     discount_label: str | None
     #: True when a live campaign's approved price is what the shopper pays. Kept distinct from
@@ -79,6 +80,7 @@ def get_flash_sale_context_map(
             FlashSaleEventProduct.flash_sale_old_price,
             FlashSaleEventProduct.stock_limit,
             FlashSaleEventProduct.units_sold,
+            FlashSaleEventProduct.max_per_user,
             FlashSaleEvent.id,
             FlashSaleEvent.ends_at,
             FlashSaleEvent.slug,
@@ -98,7 +100,7 @@ def get_flash_sale_context_map(
     ).all()
 
     context: dict[str, dict[str, object]] = {}
-    for product_id, flash_price, flash_old_price, stock_limit, units_sold, event_id, ends_at, slug, title in rows:
+    for product_id, flash_price, flash_old_price, stock_limit, units_sold, each, event_id, ends_at, slug, title in rows:
         if product_id in context:
             continue
         # A stock-limited flash item that has sold through its allocation is no
@@ -116,6 +118,7 @@ def get_flash_sale_context_map(
             "title": title,
             "stock_limit": stock_limit,
             "units_remaining": remaining,
+            "max_per_user": each,
         }
     return context
 
@@ -233,6 +236,7 @@ def resolve_effective_product_price(
     flash_title = None
     flash_stock_limit = None
     flash_units_remaining = None
+    flash_max_per_user = None
     is_flash_sale = False
 
     if flash_context:
@@ -256,6 +260,7 @@ def resolve_effective_product_price(
             flash_title = str(flash_context.get("title") or "")
             flash_stock_limit = flash_context.get("stock_limit")  # type: ignore[assignment]
             flash_units_remaining = flash_context.get("units_remaining")  # type: ignore[assignment]
+            flash_max_per_user = flash_context.get("max_per_user")  # type: ignore[assignment]
             is_flash_sale = True
             catalog_price = flash_price
             compare_at = flash_old_price
@@ -280,7 +285,7 @@ def resolve_effective_product_price(
                 # Not sold at the flash price, so its clock, stock and per-shopper limit don't apply.
                 is_flash_sale = False
                 flash_ends_at = flash_event_id = flash_slug = flash_title = None
-                flash_stock_limit = flash_units_remaining = None
+                flash_stock_limit = flash_units_remaining = flash_max_per_user = None
 
     # A privately agreed price is applied last and replaces the public one.
     # `resolve_cart_line_prices` leaves it out for a line that asks for a public
@@ -342,6 +347,7 @@ def resolve_effective_product_price(
         flash_sale_ends_at=flash_ends_at,  # type: ignore[arg-type]
         flash_stock_limit=flash_stock_limit,  # type: ignore[arg-type]
         flash_units_remaining=flash_units_remaining,  # type: ignore[arg-type]
+        flash_max_per_user=flash_max_per_user,  # type: ignore[arg-type]
         savings_amount=savings,
         discount_label=label,
         is_campaign_price=is_campaign_price,

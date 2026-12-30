@@ -477,7 +477,8 @@ def validate_voucher_for_checkout(
     if voucher.scope in {"store", "product", "category"} and eligible_subtotal_amount <= 0:
         if voucher.scope == "store":
             label = store_name or "that store"
-            _raise_voucher_error(f"This voucher only applies to items from {label}.")
+            what = "chosen products" if voucher.product_ids or voucher.excluded_product_ids else "items"
+            _raise_voucher_error(f"This voucher only applies to {what} from {label}.")
         if voucher.scope == "product":
             _raise_voucher_error("This voucher does not apply to items in your cart.")
         _raise_voucher_error("This voucher does not apply to items in your cart.")

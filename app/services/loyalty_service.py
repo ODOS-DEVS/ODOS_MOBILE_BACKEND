@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import LoyaltyAccount, LoyaltyTransaction, Order, User
 from app.services.money_text import cedis
 
@@ -436,11 +437,15 @@ def get_account_with_benefits(
         "tier_progress_percent": progress_percent,
         "lifetime_spend": account.lifetime_spend,
         "tier_upgraded_at": account.tier_upgraded_at,
+        # Only what ODOS really gives. Checkout takes the level's discount off when the
+        # switch is on; nothing gives free delivery or birthday points by level yet.
         "benefits": {
-            "discount_percent": tier_benefits["discount_percent"],
+            "discount_percent": (
+                tier_benefits["discount_percent"] if settings.loyalty_tier_discounts_enabled else 0
+            ),
             "points_multiplier": tier_benefits["points_multiplier"],
-            "free_shipping_threshold": tier_benefits["free_shipping_threshold"],
-            "birthday_bonus": tier_benefits["birthday_bonus"],
+            "free_shipping_threshold": None,
+            "birthday_bonus": 0,
         },
         "points_value_ghs": account.total_points / POINTS_PER_GHS_REDEEMED,
     }
