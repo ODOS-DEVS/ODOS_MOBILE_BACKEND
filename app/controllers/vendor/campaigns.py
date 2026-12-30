@@ -285,7 +285,7 @@ def create_vendor_voucher(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That voucher code already exists.",
+            detail="That code is taken, perhaps by a voucher you archived. Choose another one.",
         ) from exc
     db.refresh(voucher)
     _dispatch_admin_voucher_review_alert(db, voucher=voucher, store_title=store.title)
@@ -383,7 +383,7 @@ def update_vendor_voucher(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That voucher code already exists.",
+            detail="That code is taken, perhaps by a voucher you archived. Choose another one.",
         ) from exc
 
     db.refresh(voucher)
