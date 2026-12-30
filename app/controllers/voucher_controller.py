@@ -34,6 +34,7 @@ from app.services.promotion_engine import (
 from app.services.promotion_service import (
     VoucherQuote,
     build_voucher_reward_text,  # noqa: F401  (re-exported)
+    closed_shops,
     validate_voucher_configuration,  # noqa: F401  (re-exported)
     voucher_status,
 )
@@ -247,7 +248,8 @@ def list_user_vouchers(db: Session, user: User) -> list[VoucherWalletRead]:
     for voucher in [*assigned_vouchers, *auto_vouchers]:
         voucher_map[voucher.id] = voucher
 
-    vouchers = list(voucher_map.values())
+    closed = closed_shops(db, [voucher.store_id for voucher in voucher_map.values()])
+    vouchers = [voucher for voucher in voucher_map.values() if voucher.store_id not in closed]
     if not vouchers:
         return []
 
@@ -371,7 +373,7 @@ def list_store_vouchers(
     user: User | None = None,
 ) -> list[StoreVoucherRead]:
     store = db.scalar(select(Store).where(Store.id == store_id))
-    if not store:
+    if not store or closed_shops(db, [store.id]):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
 
     vouchers = list(
@@ -422,7 +424,7 @@ def claim_voucher(db: Session, user: User, voucher_id: str) -> VoucherWalletRead
     overall_count, user_count = _counts_for_voucher(db, voucher.id, user.id)
     now = datetime.now(UTC)
 
-    if voucher_status(voucher, now=now, overall_count=overall_count) != "active":
+    if voucher_status(voucher, now=now, overall_count=overall_count) != "active" or closed_shops(db, [voucher.store_id]):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That promotion is not currently available.",
@@ -474,7 +476,7 @@ def redeem_voucher_code(db: Session, user: User, code: str) -> VoucherWalletRead
         overall_count, _ = _counts_for_voucher(db, voucher.id, user.id)
         sent_to_them = _assignment_for_user(db, voucher.id, user.id) is not None
         active = voucher_status(voucher, now=datetime.now(UTC), overall_count=overall_count) == "active"
-        if active and (voucher.availability != "assigned" or sent_to_them):
+        if active and not closed_shops(db, [voucher.store_id]) and (voucher.availability != "assigned" or sent_to_them):
             return claim_voucher(db, user, str(voucher.id))
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,

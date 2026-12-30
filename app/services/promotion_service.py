@@ -74,6 +74,17 @@ def build_voucher_reward_text(
     return "FREE DELIVERY"
 
 
+def closed_shops(db: Session, store_ids) -> set[str]:
+    """Which of these shops shoppers can't open right now. A suspended shop's
+    vouchers are neither shown nor taken until it is back."""
+    from app.controllers.saved_store_controller import PUBLIC_STORE_STATUSES
+
+    ids = {store_id for store_id in store_ids if store_id}
+    if not ids:
+        return set()
+    return set(db.scalars(select(Store.id).where(Store.id.in_(ids), Store.status.notin_(PUBLIC_STORE_STATUSES))))
+
+
 def voucher_status(voucher: Voucher, *, now: datetime, overall_count: int) -> str:
     if not voucher.is_active:
         return "disabled"
@@ -412,7 +423,7 @@ def validate_voucher_for_checkout(
         _raise_voucher_error("This voucher has expired.")
     if current_status == "limit_reached":
         _raise_voucher_error("This voucher has reached its usage limit.")
-    if current_status == "disabled":
+    if current_status == "disabled" or closed_shops(db, [voucher.store_id]):
         _raise_voucher_error("This voucher is no longer available.")
 
     if voucher.availability == "assigned" and assignment is None:
