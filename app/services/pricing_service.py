@@ -360,7 +360,18 @@ def get_negotiated_price_map(
     if not items or user_id is None:
         return {}
 
+    from app.models.negotiation import NegotiationAgreement
     from app.services.negotiation_service import live_agreement_for
+
+    # Most carts hold nothing that was negotiated. One look instead of one per line.
+    negotiated = set(
+        db.scalars(
+            select(NegotiationAgreement.product_id).where(
+                NegotiationAgreement.customer_user_id == user_id,
+                NegotiationAgreement.product_id.in_({item.product_id for item in items}),
+            )
+        )
+    )
 
     resolved: dict[LineKey, dict[str, object]] = {}
     # Units already claimed against each agreement by earlier lines. The cap
@@ -368,6 +379,8 @@ def get_negotiated_price_map(
     # used to buy all four at a price agreed for 2 (BIZ-008).
     claimed: dict[object, int] = {}
     for item in items:
+        if item.product_id not in negotiated:
+            continue
         agreement = live_agreement_for(
             db,
             customer_user_id=user_id,

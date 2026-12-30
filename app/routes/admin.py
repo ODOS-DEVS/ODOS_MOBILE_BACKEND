@@ -386,7 +386,11 @@ def _parse_optional_datetime(value: str | None) -> datetime | None:
     cleaned = value.strip()
     if not cleaned:
         return None
-    return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Enter a valid date and time.") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @router.get("/auth/bootstrap-status", response_model=AdminBootstrapStatusRead)

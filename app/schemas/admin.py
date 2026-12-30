@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -1183,6 +1183,11 @@ class AdminFlashSaleEventUpsert(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime
     product_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def times_are_in_utc(cls, value: datetime | None) -> datetime | None:
+        return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
     @field_validator("slug", "title", "subtitle", "status", mode="before")
     @classmethod

@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.core.error_reporting import init_error_reporting
 from app.core.log_redaction import hide_tokens_in_logs
 from app.core.redis_client import close_redis, get_redis
+from app.middleware.body_limit import BodyLimitMiddleware
 from app.middleware.event_logging import EventLoggingMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
@@ -206,6 +207,18 @@ async def data_error_handler(_: Request, exc: DataError):
         detail = "We couldn't accept one of those values. Check the form and try again."
     logger.info("Rejected unstorable value: %s", message[:200])
     return JSONResponse(status_code=400, content={"detail": detail})
+
+
+@app.exception_handler(UnicodeEncodeError)
+@app.exception_handler(OverflowError)
+async def impossible_value_handler(request: Request, exc: UnicodeEncodeError | OverflowError):
+    """Half an emoji, a date past the year 9999 or a number like 1e400: nothing
+    here can hold them, and only the caller can put them right."""
+    logger.warning("Rejected impossible value on %s: %s", request.url.path, type(exc).__name__, exc_info=exc)
+    return JSONResponse(
+        status_code=400,
+        content={"detail": "We couldn't accept one of those values. Check the form and try again."},
+    )
 
 
 async def _vendor_order_reminder_loop() -> None:
@@ -449,8 +462,10 @@ async def on_shutdown() -> None:
     close_redis()
 
 # add_middleware prepends, so the last registered layer is the outermost one.
-# UnhandledExceptionMiddleware is registered first and therefore sits *inside*
+# UnhandledExceptionMiddleware is registered before CORS and therefore sits *inside*
 # CORSMiddleware, which is what lets a 500 carry CORS headers back to a browser.
+# Innermost, so that running out of room reaches the route as an ordinary 413.
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(UnhandledExceptionMiddleware)
 app.add_middleware(
     CORSMiddleware,

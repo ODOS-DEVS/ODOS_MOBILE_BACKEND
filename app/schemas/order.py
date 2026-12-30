@@ -8,6 +8,10 @@ from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
 from app.services.image_host_policy import validate_image_url
 
 
+#: Far more than anyone buys at once. Every line is priced against every promotion.
+MAX_CART_LINES = 100
+
+
 class OrderItemCreate(BaseModel):
     product_id: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=255)
@@ -39,7 +43,7 @@ class OrderItemCreate(BaseModel):
 
 class OrderCreate(BaseModel):
     source: Literal["buy_now", "cart"] = "buy_now"
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     subtotal_amount: float = Field(ge=0)
     shipping_amount: float = Field(default=0, ge=0)
     delivery_method: Literal["economy", "express", "same_day", "collect"] = "economy"

@@ -61,6 +61,11 @@ class ServiceCategoryWrite(BaseModel):
     sort_order: int = 0
     is_active: bool = True
 
+    @field_validator("parent_id")
+    @classmethod
+    def blank_means_top_level(cls, value: str | None) -> str | None:
+        return value or None
+
     @field_validator("slug")
     @classmethod
     def normalise_slug(cls, value: str) -> str:
@@ -463,6 +468,11 @@ class AvailabilityExceptionWrite(BaseModel):
     note: str | None = Field(default=None, max_length=255)
     #: Null closes the date for every service the store runs.
     service_id: str | None = None
+
+    @field_validator("service_id")
+    @classmethod
+    def blank_means_every_service(cls, value: str | None) -> str | None:
+        return value or None
 
 
 class AvailabilityExceptionRead(BaseModel):

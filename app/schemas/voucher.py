@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.order import OrderItemCreate
+from app.schemas.order import MAX_CART_LINES, OrderItemCreate
 
 VoucherScope = Literal["odos", "store", "category", "product"]
 VoucherAvailability = Literal["auto", "claim", "assigned", "private"]
@@ -13,7 +13,7 @@ VoucherWalletStatus = Literal["active", "used", "expired"]
 
 class VoucherPreviewRequest(BaseModel):
     voucher_code: str = Field(min_length=2, max_length=40)
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
 
     @field_validator("voucher_code", mode="before")
@@ -23,12 +23,12 @@ class VoucherPreviewRequest(BaseModel):
 
 
 class VoucherSuggestionsRequest(BaseModel):
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
 
 
 class PromotionCalculateRequest(BaseModel):
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
     voucher_code: str | None = Field(default=None, max_length=40)
     include_auto_apply: bool = True
