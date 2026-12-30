@@ -650,3 +650,42 @@ def test_the_shopper_is_told_when_their_code_is_locked(db, basket, road, client_
     for _ in range(5):
         road.hand_over("0000" if code != "0000" else "1111")
     assert (seen()["dropoff_code"], seen()["dropoff_code_locked"]) == (None, True)
+
+
+def test_a_text_never_leaves_without_a_key(monkeypatch):
+    from app.core.config import settings
+    from app.services import arkesel_service
+
+    monkeypatch.setattr(settings, "arkesel_api_key", "")
+    monkeypatch.setattr(arkesel_service.httpx, "post", lambda *a, **k: pytest.fail("it went out"))
+    with pytest.raises(arkesel_service.ArkeselSmsError):
+        arkesel_service.send_sms(phone_number="0200000000", message="hello")
+
+
+def test_what_the_shopper_reads_while_a_rider_has_it(db, basket, road, client_as):  # noqa: F811
+    _zone(db)
+    shopper, order, [owner] = basket(SHOP_A, grouped=False)
+    road.pack(owner, order)
+    client_as(owner).post(f"/api/vendor/orders/{order.id}/request-courier")
+    road.take()
+    road.collect()
+    seen = client_as(shopper).get(f"/api/orders/{order.id}").json()
+    assert seen["tracking_eta"] == "Out for delivery · with your rider"
+    road.tap("start-dropoff")
+    road.tap("arrive-at-customer")
+    road.tap("report-customer-unavailable", reason="customer_unavailable")
+    seen = client_as(shopper).get(f"/api/orders/{order.id}").json()["packages"][0]["delivery"]
+    assert seen["rider_phone"], "they are told to call the rider"
+
+
+def test_a_package_in_a_shop_riders_hands_is_not_rescheduled(db, basket, road, client_as, make_rider):  # noqa: F811
+    _zone(db)
+    shopper, order, [owner] = basket(SHOP_A, grouped=False)
+    road.user, road.rider = make_rider(vendor_id=order.packages[0].store_id)
+    road.pack(owner, order)
+    given = client_as(owner).post(f"/api/vendor/orders/{order.id}/rider", json={"courier_id": str(road.rider.id)})
+    assert given.status_code == 200, given.text
+    road.collect()
+    asked = client_as(shopper).post(f"/api/orders/{order.id}/reschedule", json={"note": "tomorrow"})
+    assert asked.status_code == 409
+    assert order.packages[0].delivery_status == "out_for_delivery"

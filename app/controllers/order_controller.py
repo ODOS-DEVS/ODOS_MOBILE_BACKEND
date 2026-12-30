@@ -1530,7 +1530,7 @@ def request_order_reschedule(
 ) -> Order:
     order = get_order(db, user, order_id)
     from app.services.delivery_lifecycle_service import _lock_order_by_id
-    from app.services.delivery_settlement_service import odos_still_has_it
+    from app.services.delivery_settlement_service import carried_delivery_for_package
 
     order = _lock_order_by_id(db, order.id)
 
@@ -1555,7 +1555,7 @@ def request_order_reschedule(
             detail="Reschedule requests are only available while an order is out for delivery.",
         )
 
-    if any(odos_still_has_it(db, order, target) for target in targets):
+    if any(carried_delivery_for_package(db, order, target) for target in targets):
         # The rider is holding it. Putting it back "at the shop" here would stop
         # every clock while it is still out.
         raise HTTPException(

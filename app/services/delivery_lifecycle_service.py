@@ -45,7 +45,7 @@ from app.controllers.notification_controller import create_notification_event, o
 from app.controllers.wallet_controller import publish_vendor_wallet_updates, settle_vendor_wallets_for_order
 from app.models import Order, OrderPackage, User
 from app.services.loyalty_service import award_order_loyalty_points
-from app.services.order_package_service import ensure_packages, recompute_order_rollup
+from app.services.order_package_service import ensure_packages, order_tracking_eta, recompute_order_rollup
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import dispatch_customer_order_push
@@ -297,16 +297,17 @@ def dispatch_package_with_courier(
     package.delivery_reminder_sent_at = None
     package.reschedule_requested_at = None
     package.reschedule_note = None
-    package.tracking_eta = "Out for delivery · with your ODOS rider"
+    package.tracking_eta = "Out for delivery · with your rider"
 
     recompute_order_rollup(order)
+    order.tracking_eta = order_tracking_eta(order)
     _record_event(
         db,
         order,
         status_value=OUT_FOR_DELIVERY,
         actor_role="courier",
         actor_id=rider_user_id,
-        note=_package_note(order, package, "collected by the ODOS rider"),
+        note=_package_note(order, package, "collected by the rider"),
         event_type="COURIER_PICKED_UP",
         extra_metadata={
             "attempt": package.dispatch_attempt_count,

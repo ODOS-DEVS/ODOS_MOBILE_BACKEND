@@ -18,13 +18,15 @@ from app.services.delivery_tracking_service import eta_minutes_without_calling
 
 S = DeliveryStatus
 
-#: Rider's phone is shared with the shopper only while heading to them.
+#: Rider's phone is shared with the shopper only while bringing their order,
+#: which includes standing outside unable to reach them.
 RIDER_PHONE_TO_SHOPPER = frozenset(
     {
         S.PICKED_UP.value,
         S.EN_ROUTE_TO_CUSTOMER.value,
         S.ARRIVED_AT_CUSTOMER.value,
         S.DELIVERY_VERIFICATION.value,
+        S.CUSTOMER_UNAVAILABLE.value,
     }
 )
 

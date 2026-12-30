@@ -96,8 +96,8 @@ from app.services.order_fulfilment_service import (
     order_was_paid_then_cancelled,
 )
 from app.services.order_package_service import (
-    VENDOR_STAGE_PROGRESS,
     ensure_packages,
+    order_tracking_eta,
     package_for_vendor,
     recompute_order_rollup,
 )
@@ -2473,31 +2473,6 @@ def _package_status_note(order: Order, package, phrase: str) -> str:
     return f"{label} · {phrase}"
 
 
-def _order_tracking_eta(order: Order) -> str | None:
-    """The one line the customer sees at the top of a multi-shop order.
-
-    A per-package ETA is shown against each package in the app; this is the
-    summary above them. It deliberately reports the *slowest* package, because
-    an order is not "arriving today" while one of its three bags is still
-    being packed.
-    """
-    live = [p for p in order.packages if p.vendor_status != "cancelled"]
-    if not live:
-        return None
-    if len(live) == 1:
-        return live[0].tracking_eta
-
-    slowest = min(
-        live, key=lambda p: VENDOR_STAGE_PROGRESS.get(p.vendor_status, 0.0)
-    )
-    dispatched = sum(1 for p in live if p.vendor_status in ("out_for_delivery", "delivered"))
-    if dispatched and dispatched < len(live):
-        return f"{dispatched} of {len(live)} packages on the way"
-    if dispatched == len(live):
-        return "All packages on the way"
-    return slowest.tracking_eta or f"{len(live)} packages · {slowest.vendor_status.replace('_', ' ')}"
-
-
 def update_vendor_order_status(
     db: Session,
     user: User,
@@ -2727,7 +2702,7 @@ def update_vendor_order_status(
     # delivery_status, progress, settlement_status, the dispatch/delivery
     # timestamps — is derived from the packages here, in one place.
     recompute_order_rollup(order)
-    order.tracking_eta = _order_tracking_eta(order)
+    order.tracking_eta = order_tracking_eta(order)
 
     push_title, push_body = customer_order_status_push_copy(
         order_number=order.order_number,

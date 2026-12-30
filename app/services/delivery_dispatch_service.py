@@ -108,7 +108,7 @@ def withdraw_unclaimed_delivery(db: Session, delivery: Delivery) -> None:
     if delivery.courier_id is not None:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
-            detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
+            detail="A rider is collecting this order. Ask for another rider first if you want to send it yourself.",
         )
     now = datetime.now(UTC)
     for offer in offers:

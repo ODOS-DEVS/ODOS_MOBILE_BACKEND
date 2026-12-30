@@ -31,6 +31,9 @@ def send_sms(*, phone_number: str, message: str) -> None:
     if outbox_is_active():
         store_text(phone_number=phone_number, message=message)
         return
+    if not settings.arkesel_is_configured:
+        # Without a key it would be refused anyway, after sending the number and the text out.
+        raise ArkeselSmsError("Text messages aren't set up here.")
     international_number = to_international_ghana_phone(phone_number)
     payload = {
         "sender": settings.arkesel_sender_id.strip(),

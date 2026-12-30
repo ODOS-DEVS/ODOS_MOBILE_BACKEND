@@ -104,7 +104,7 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
         _record_event,
     )
     from app.services.delivery_settlement_service import package_for_delivery
-    from app.services.order_package_service import recompute_order_rollup
+    from app.services.order_package_service import order_tracking_eta, recompute_order_rollup
 
     package = package_for_delivery(db, delivery)
     # Finished or cancelled some other way: that decision stands. A problem the
@@ -122,6 +122,7 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
     package.auto_release_at = None
     package.tracking_eta = None
     recompute_order_rollup(order)
+    order.tracking_eta = order_tracking_eta(order)
     _record_event(
         db,
         order,
