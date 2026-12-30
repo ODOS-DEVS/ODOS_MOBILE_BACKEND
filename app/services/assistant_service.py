@@ -296,7 +296,8 @@ def _serialize_assistant_actions(items: list[Any]) -> list[AssistantActionRead]:
             continue
         label = str(item.get("label", "")).strip()
         route = str(item.get("route", "")).strip()
-        if not label or not route:
+        # The model has read what shops write. A button it offers only goes somewhere inside ODOS.
+        if not label or not re.match(r"/(?!/)[^\\:]*$", route):
             continue
         raw_params = item.get("params")
         params: dict[str, str] | None = None

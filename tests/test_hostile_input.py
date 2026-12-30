@@ -129,6 +129,27 @@ def test_the_assistant_does_not_describe_a_hidden_product(db, client):
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize("route", ["https://evil.example", "//evil.example", "tel:*170#", "javascript:alert(1)", "/\\\\evil.example"])
+def test_the_assistant_offers_no_button_out_of_the_app(route):
+    from app.services.assistant_service import _serialize_assistant_actions
+
+    inside = {"label": "Order", "route": "/(root)/screens/profileScreens/orders/[orderId]", "params": {"orderId": "1"}}
+    assert [a.label for a in _serialize_assistant_actions([{"label": "Refund", "route": route}, inside])] == ["Order"]
+
+
+def test_a_customer_name_is_not_a_sum_in_the_export(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.controllers import customer_segmentation_controller as controller
+
+    person = SimpleNamespace(email="a@b.co", name='=HYPERLINK("https://evil.example"),x', lifetime_spend=1, churn_risk_score=0)
+    monkeypatch.setattr(controller, "require_admin", lambda user: None)
+    monkeypatch.setattr(controller.CustomerSegmentationService, "get_segment_users", lambda *a, **k: [person])
+    segment = next(iter(controller.CustomerSegment)).name
+    row = controller.export_segment_for_campaign(db, None, segment)["csv"].splitlines()[1]
+    assert row == f"""a@b.co,"'=HYPERLINK(""https://evil.example""),x",{segment},1,0"""
+
+
 # --- Photos -----------------------------------------------------------------
 
 
