@@ -174,6 +174,7 @@ class TestHoldSummary:
 
         assert summary["amount_held"] == 500.0
         assert summary["awaiting_confirmation"] is True
+        assert booking.awaiting_confirmation is True
         assert summary["auto_release_at"] is not None
 
     def test_shows_nothing_held_once_released(self, wallet):
@@ -186,7 +187,11 @@ class TestHoldSummary:
 
         assert summary["amount_held"] == 0.0
         assert summary["awaiting_confirmation"] is False
+        assert booking.awaiting_confirmation is False
         assert summary["released_at"] is not None
+
+    def test_a_free_job_has_no_payment_to_confirm(self):
+        assert make_booking(amount_paid=0.0).awaiting_confirmation is False
 
 
 class TestEscrowInvariants:

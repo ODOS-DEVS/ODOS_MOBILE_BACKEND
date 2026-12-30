@@ -772,6 +772,9 @@ class BookingRead(BaseModel):
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
     has_review: bool = False
+    #: Whether the customer is still to say the work is done, so a list can ask
+    #: for that rather than for a review. Null from a server older than the field.
+    awaiting_confirmation: bool | None = None
     #: Who is going, when the provider has said. Null is the normal state and
     #: the only one a one-person trade ever has. Defaulted so a client that
     #: has never seen the field keeps parsing the payload.

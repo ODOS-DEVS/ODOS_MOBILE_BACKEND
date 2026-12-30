@@ -1057,6 +1057,11 @@ class Booking(Base):
         """
         return self.review is not None
 
+    @property
+    def awaiting_confirmation(self) -> bool:
+        """The work is done and ODOS still holds what was paid for it."""
+        return self.status == "completed" and self.earnings_released_at is None and self.amount_paid > 0
+
 
 class BookingAddon(Base):
     """An add-on as purchased, priced at the time of booking."""
