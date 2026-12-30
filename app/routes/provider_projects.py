@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.provider_projects import (
@@ -13,8 +13,10 @@ from app.controllers.provider_projects import (
     list_my_projects,
     update_project,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.models.service import ProviderProject
 from app.models.user import User
 from app.schemas.service import ProjectRead, ProjectWrite
 
@@ -28,8 +30,16 @@ def get_my_projects(current_user: CurrentUser, db: Session = Depends(get_db)):
 
 
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
-def post_project(payload: ProjectWrite, current_user: CurrentUser, db: Session = Depends(get_db)):
-    return create_project(db, current_user, payload)
+def post_project(
+    payload: ProjectWrite,
+    current_user: CurrentUser,
+    db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+):
+    return idempotency.create_once(
+        db, ProviderProject, "vendor-project", current_user.id, idempotency_key,
+        lambda: create_project(db, current_user, payload),
+    )
 
 
 @router.put("/{project_id}", response_model=ProjectRead)

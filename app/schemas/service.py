@@ -403,6 +403,13 @@ class ServiceDetailRead(ServiceSummaryRead):
     #: Published past work: this listing's first, then the provider's general projects.
     projects: list[ProjectRead] = []
 
+
+class OwnServiceRead(ServiceDetailRead):
+    """A listing read by its own provider, who has to see why it was sent back."""
+
+    rejection_reason: str | None = None
+
+
 class ServiceWrite(BaseModel):
     """Provider-supplied listing fields.
 

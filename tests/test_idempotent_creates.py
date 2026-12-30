@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from app.core import idempotency
+from app.core.auth import get_current_user
+from app.core.database import get_db
+from app.main import app
+from app.models import Store
 
 
 class _FakeRedis:
@@ -30,6 +35,24 @@ def redis(monkeypatch):
     fake = _FakeRedis()
     monkeypatch.setattr(idempotency, "get_redis", lambda: fake)
     return fake
+
+
+@pytest.fixture
+def seller(db, make_user):
+    seller = make_user("vendor")
+    store = Store(id=f"st-{seller.id}", slug=f"st-{seller.id}", title="QA", image_key="qa", vendor_user_id=seller.id)
+    store.offerings = ["services"]
+    db.add(store)
+    db.flush()
+    return seller
+
+
+@pytest.fixture
+def client(db, seller):
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: seller
+    yield TestClient(app)
+    app.dependency_overrides.clear()
 
 
 def test_first_request_creates_and_a_repeat_gets_the_same_record(redis):
@@ -71,3 +94,27 @@ def test_the_routes_use_it():
 
     assert "idempotency.claim" in inspect.getsource(vendor.add_vendor_product)
     assert "idempotency.claim" in inspect.getsource(services.post_service)
+
+
+def test_a_repeat_of_a_small_create_adds_nothing(redis, db, seller, client):
+    """A team member, whose first answer was lost on the way back."""
+    asked = {"full_name": "Yaw Mensah"}
+    key = {"Idempotency-Key": "k6"}
+    first = client.post("/api/vendor/services/team/members", json=asked, headers=key)
+    again = client.post("/api/vendor/services/team/members", json=asked, headers=key)
+    assert (first.status_code, again.status_code) == (201, 201), again.text
+    assert first.json()["id"] == again.json()["id"]
+    assert len(client.get("/api/vendor/services/team/members").json()) == 1
+
+    client.delete(f"/api/vendor/services/team/members/{first.json()['id']}")
+    assert client.post("/api/vendor/services/team/members", json=asked, headers=key).json()["id"] != first.json()["id"]
+
+
+def test_the_provider_reads_why_a_listing_was_sent_back(db, seller, client):
+    from app.controllers.admin.services import set_service_admin_status
+
+    made = client.post("/api/vendor/services", json={"title": "Wedding gown", "pricing_model": "quote", "booking_type": "quote"})
+    assert made.status_code == 201, made.text
+    listing = made.json()["id"]
+    set_service_admin_status(db, listing, "rejected", reason="Say which cloth you use.")
+    assert client.get(f"/api/vendor/services/{listing}").json()["rejection_reason"] == "Say which cloth you use."

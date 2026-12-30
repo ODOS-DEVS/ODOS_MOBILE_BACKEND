@@ -78,9 +78,11 @@ from app.controllers.service_controller import (
     update_team_member,
     withdraw_booking_dispute,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user, get_optional_current_user
 from app.core.database import get_db
 from app.models import User
+from app.models.service import ProviderTeamMember, ServiceAddon, ServicePackage
 from app.schemas.service import (
     AvailabilityExceptionRead,
     AvailabilityExceptionWrite,
@@ -96,6 +98,7 @@ from app.schemas.service import (
     DisputeOpenWrite,
     DisputeRead,
     DisputeRespondWrite,
+    OwnServiceRead,
     ProviderApplicationWrite,
     ProviderServicesState,
     PublicTeamMemberRead,
@@ -534,7 +537,7 @@ def get_my_services(
     return list_provider_services(db, current_user)
 
 
-@vendor_router.post("", response_model=ServiceDetailRead, status_code=status.HTTP_201_CREATED)
+@vendor_router.post("", response_model=OwnServiceRead, status_code=status.HTTP_201_CREATED)
 def post_service(
     payload: ServiceWrite,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -542,8 +545,6 @@ def post_service(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     # A retried create returns the listing the first attempt made (A5-R6).
-    from app.core import idempotency
-
     # Kept apart from `current_user`, which can't be read once a save has failed.
     seller_id = current_user.id
     earlier = idempotency.claim("vendor-service", seller_id, idempotency_key)
@@ -561,7 +562,7 @@ def post_service(
     return created
 
 
-@vendor_router.get("/{service_id}", response_model=ServiceDetailRead)
+@vendor_router.get("/{service_id}", response_model=OwnServiceRead)
 def get_my_service(
     service_id: str,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -578,7 +579,7 @@ def get_my_service(
     return get_owned_service(db, service_id, current_user)
 
 
-@vendor_router.patch("/{service_id}", response_model=ServiceDetailRead)
+@vendor_router.patch("/{service_id}", response_model=OwnServiceRead)
 def patch_service(
     service_id: str,
     payload: ServiceWrite,
@@ -588,7 +589,7 @@ def patch_service(
     return update_provider_service(db, service_id, payload, current_user)
 
 
-@vendor_router.post("/{service_id}/status", response_model=ServiceDetailRead)
+@vendor_router.post("/{service_id}/status", response_model=OwnServiceRead)
 def post_service_status(
     service_id: str,
     new_status: Annotated[str, Query(alias="status")],
@@ -685,8 +686,12 @@ def post_service_package(
     payload: ServicePackageWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_service_package(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServicePackage, "vendor-service-package", current_user.id, idempotency_key,
+        lambda: create_service_package(db, service_id, payload, current_user),
+    )
 
 
 @vendor_router.put(
@@ -738,8 +743,12 @@ def post_service_addon(
     payload: ServiceAddonWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_service_addon(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServiceAddon, "vendor-service-addon", current_user.id, idempotency_key,
+        lambda: create_service_addon(db, service_id, payload, current_user),
+    )
 
 
 @vendor_router.put(
@@ -1010,8 +1019,12 @@ def post_team_member(
     payload: TeamMemberWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_team_member(db, payload, current_user)
+    return idempotency.create_once(
+        db, ProviderTeamMember, "vendor-team-member", current_user.id, idempotency_key,
+        lambda: create_team_member(db, payload, current_user),
+    )
 
 
 @vendor_router.patch("/team/members/{member_id}", response_model=TeamMemberRead)
