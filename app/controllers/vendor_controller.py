@@ -3586,6 +3586,7 @@ def _delivery_settings_read(store, config, db: Session | None = None) -> VendorD
         default_express_fee=config.express_fee,
         default_same_day_fee=config.same_day_fee,
         default_free_delivery_threshold=config.free_shipping_threshold,
+        distance_pricing=terms is not None,
         badge=terms.badge(store) if terms else store_delivery_badge(store, config),
         max_fee=MAX_VENDOR_DELIVERY_FEE,
         max_free_delivery_threshold=MAX_FREE_DELIVERY_THRESHOLD,

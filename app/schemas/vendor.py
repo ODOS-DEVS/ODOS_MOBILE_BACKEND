@@ -269,6 +269,9 @@ class VendorDeliverySettingsRead(BaseModel):
     default_express_fee: float
     default_same_day_fee: float
     default_free_delivery_threshold: float
+    #: While on, an empty day, fast or free-delivery field follows the distance,
+    #: and the flat defaults above only reach older versions of the app.
+    distance_pricing: bool = False
 
     #: What the customer sees on this shop's card right now.
     badge: str | None = None
