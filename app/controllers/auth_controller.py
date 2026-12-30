@@ -342,6 +342,10 @@ _LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
 _LOGIN_LOCKOUT_SECONDS = 15 * 60
 
+#: More addresses than this in one window is not people mistyping. Then the ones
+#: furthest from a lock are dropped first, and a running lock is never dropped.
+_LOGIN_MAX_TRACKED = 10_000
+
 _unknown_account_hash: str | None = None
 
 
@@ -388,6 +392,22 @@ def _register_failed_login(email: str) -> None:
     if state["count"] >= _LOGIN_MAX_ATTEMPTS:
         state["locked_until"] = now + _LOGIN_LOCKOUT_SECONDS
     _login_attempt_state[email] = state
+    if len(_login_attempt_state) > _LOGIN_MAX_TRACKED:
+        _forget_old_login_attempts(now)
+
+
+def _forget_old_login_attempts(now: float) -> None:
+    """Any address can be typed at the login form, so what is remembered is kept bounded."""
+    for email, state in list(_login_attempt_state.items()):
+        if state["locked_until"] <= now and now - state["window_started_at"] > _LOGIN_ATTEMPT_WINDOW_SECONDS:
+            _login_attempt_state.pop(email, None)
+    # Down to nine tenths, so a full record is not sorted again at every try.
+    spare = len(_login_attempt_state) - _LOGIN_MAX_TRACKED * 9 // 10
+    if spare > 0:
+        unlocked = [item for item in list(_login_attempt_state.items()) if item[1]["locked_until"] <= now]
+        unlocked.sort(key=lambda item: (item[1]["count"], item[1]["window_started_at"]))
+        for email, _ in unlocked[:spare]:
+            _login_attempt_state.pop(email, None)
 
 
 def _clear_login_attempts(email: str) -> None:
