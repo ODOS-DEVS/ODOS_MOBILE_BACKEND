@@ -216,8 +216,9 @@ def create_vendor_campaign(
 def _created_by(store: Store):
     """Campaigns this shop made itself.
 
-    Those are linked to this shop alone. ODOS links shops to its own campaigns
-    the same way, and being featured in one is no right to read or rewrite it.
+    ODOS links shops to its own campaigns the same way, and being featured in one is no
+    right to read or rewrite it. Older rows don't say who made them, but a shop's own
+    are linked to it alone.
     """
     others = aliased(MerchandisingCampaignStore)
     return (
@@ -228,6 +229,7 @@ def _created_by(store: Store):
         )
         .where(
             MerchandisingCampaignStore.store_id == store.id,
+            MerchandisingCampaign.made_by_odos.is_(False),
             MerchandisingCampaign.allow_vendor_opt_in.is_(False),
             MerchandisingCampaign.include_entire_marketplace.is_(False),
             ~exists().where(

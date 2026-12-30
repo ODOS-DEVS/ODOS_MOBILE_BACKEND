@@ -99,6 +99,11 @@ def test_real_names_are_kept_and_hidden_characters_are_not(client, typed, kept):
     assert answer.json()["full_name"] == kept
 
 
+def test_a_reason_is_a_plain_sentence(client):
+    refused = sign_up(client, full_name="evil.com").json()
+    assert refused["detail"] == refused["errors"][0]["msg"] == "A name can't contain a web address."
+
+
 def test_sign_up_ignores_what_only_odos_decides(client):
     answer = sign_up(client, role="admin", is_verified=True, vendor_status="approved", admin_permission="super_admin")
     body = answer.json()

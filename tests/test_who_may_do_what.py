@@ -66,14 +66,28 @@ def _campaign(db, *stores: Store, **extra) -> MerchandisingCampaign:
     return campaign
 
 
-def test_a_shop_featured_by_odos_cannot_read_or_rewrite_the_campaign(db, client):
+def test_a_shop_featured_by_odos_cannot_read_or_rewrite_the_campaign(db, client, make_user):
+    admin = make_user("admin")
+    admin.admin_permission = "super_admin"
     seller, store = _seller(db)
     _, other = _seller(db)
-    for campaign in (_campaign(db, store, other), _campaign(db, store, allow_vendor_opt_in=True)):
+    alone = client.post(
+        "/api/admin/merchandising-campaigns",
+        headers=_as(admin),
+        json={"title": "Harmattan sale", "slug": uuid.uuid4().hex, "status": "draft", "store_ids": [store.id]},
+    )
+    assert alone.status_code in (200, 201), alone.text
+    copy = client.post(f"/api/admin/merchandising-campaigns/{alone.json()['id']}/duplicate", headers=_as(admin)).json()
+    for campaign in (
+        _campaign(db, store, other),
+        _campaign(db, store, allow_vendor_opt_in=True),
+        db.get(MerchandisingCampaign, uuid.UUID(alone.json()["id"])),
+        db.get(MerchandisingCampaign, uuid.UUID(copy["id"])),
+    ):
         path = f"/api/vendor/campaigns/{campaign.id}"
         assert client.get(path, headers=_as(seller)).status_code == 404
         assert client.put(path, headers=_as(seller), json={"title": "Mine now"}).status_code == 404
-        assert campaign.title == "Harmattan sale"
+        assert campaign.title.startswith("Harmattan sale")
     assert client.get("/api/vendor/campaigns", headers=_as(seller)).json() == []
 
 

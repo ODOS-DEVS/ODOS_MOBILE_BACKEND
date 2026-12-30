@@ -331,6 +331,7 @@ async def create_admin_campaign(
         submission_deadline=payload.submission_deadline,
         requires_proposed_price=bool(payload.requires_proposed_price),
         min_discount_percent=payload.min_discount_percent,
+        made_by_odos=True,
     )
     if banner_file is not None and banner_file.filename:
         campaign.banner_image_url = await save_image_upload(
@@ -547,6 +548,7 @@ def duplicate_admin_campaign(
         hide_out_of_stock=source.hide_out_of_stock,
         include_entire_marketplace=source.include_entire_marketplace,
         allow_vendor_opt_in=source.allow_vendor_opt_in,
+        made_by_odos=True,
     )
     db.add(clone)
     db.flush()

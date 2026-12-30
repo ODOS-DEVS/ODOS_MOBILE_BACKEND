@@ -116,6 +116,11 @@ SHOPPER_ALERTS_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
 
+def _plain(message: str) -> str:
+    """Our own sentence, without the "Value error, " pydantic puts before it."""
+    return message.strip().removeprefix("Value error, ")
+
+
 def _field_errors(detail: object) -> list[dict[str, object]] | None:
     """Field-located errors, kept alongside the flattened `detail` message.
 
@@ -132,7 +137,7 @@ def _field_errors(detail: object) -> list[dict[str, object]] | None:
             errors.append(
                 {
                     "loc": [str(part) for part in item.get("loc") or []],
-                    "msg": item["msg"],
+                    "msg": _plain(item["msg"]),
                     "type": str(item.get("type") or "value_error"),
                 }
             )
@@ -147,7 +152,7 @@ def _detail_to_message(detail: object) -> str:
         if isinstance(first, dict):
             msg = first.get("msg")
             if isinstance(msg, str) and msg.strip():
-                return msg.strip()
+                return _plain(msg)
         return "Please check the submitted values."
     if isinstance(detail, dict):
         message = detail.get("message")
