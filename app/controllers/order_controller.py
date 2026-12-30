@@ -974,7 +974,7 @@ def activate_order_after_payment(
         db,
         user,
         kind="order_placed",
-        title="Order placed successfully",
+        title="Order placed",
         body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
         icon="bag-handle-outline",
         accent="neutral",

@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Both sides hear of some steps. The provider's kind ends in `_seller`, so an
+# app can file it with the shop's notices; the booking opens the same way.
+
 
 def _notify(
     db: Session,
@@ -173,7 +176,7 @@ def notify_booking_accepted(db: Session, booking: Booking) -> None:
         _customer(db, booking),
         kind="booking_accepted",
         title="Booking accepted",
-        body=f"Your provider accepted {booking.booking_number}. Pay to lock in the time.",
+        body=f"Your provider accepted {booking.booking_number}. Pay to keep your time.",
         icon="checkmark-circle-outline",
         accent="success",
         booking=booking,
@@ -201,7 +204,7 @@ def notify_free_booking(db: Session, booking: Booking) -> None:
     _notify(
         db,
         _provider(db, booking),
-        kind="booking_confirmed",
+        kind="booking_confirmed_seller",
         title="New booking",
         body=f"{booking.booking_number} is in your calendar. It is free, so there is no payment to wait for.",
         icon="calendar-outline",
@@ -253,7 +256,7 @@ def notify_booking_expired(db: Session, booking: Booking) -> None:
     _notify(
         db,
         _provider(db, booking),
-        kind="booking_expired",
+        kind="booking_expired_seller",
         title="Booking expired",
         body=(
             f"The customer didn't pay for {number} in time. That time is free again."
@@ -312,9 +315,9 @@ def notify_booking_confirmed(db: Session, booking: Booking) -> None:
     _notify(
         db,
         _provider(db, booking),
-        kind="booking_confirmed",
+        kind="booking_confirmed_seller",
         title="Booking confirmed and paid",
-        body=f"{booking.booking_number} is paid. Funds release once the customer confirms.",
+        body=f"{booking.booking_number} is paid. ODOS sends you the money once the customer confirms the work.",
         icon="shield-checkmark-outline",
         accent="success",
         booking=booking,
@@ -328,10 +331,10 @@ def notify_work_completed(db: Session, booking: Booking) -> None:
         db,
         _customer(db, booking),
         kind="booking_completed",
-        title="Confirm your service",
+        title="Is the work done?",
         body=(
             f"Your provider marked {booking.booking_number} complete. "
-            "Confirm to release the payment."
+            "Confirm it to pay them."
         ),
         icon="hand-left-outline",
         accent="info",
@@ -362,7 +365,7 @@ def notify_booking_cancelled(db: Session, booking: Booking, *, by_role: str) -> 
     _notify(
         db,
         recipient,
-        kind="booking_cancelled",
+        kind="booking_cancelled_seller" if by_role == "customer" else "booking_cancelled",
         title="Booking cancelled",
         body=f"{who} cancelled {booking.booking_number}.",
         icon="close-circle-outline",
@@ -523,14 +526,14 @@ def notify_dispute_resolved(
             "been returned to the customer."
         )
 
-    for user, body in (
-        (_customer(db, booking), customer_body),
-        (_provider(db, booking), provider_body),
+    for user, body, kind in (
+        (_customer(db, booking), customer_body, "booking_dispute_resolved"),
+        (_provider(db, booking), provider_body, "booking_dispute_resolved_seller"),
     ):
         _notify_about(
             db,
             user,
-            kind="booking_dispute_resolved",
+            kind=kind,
             title="Dispute resolved",
             body=body,
             icon="shield-checkmark-outline",

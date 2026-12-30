@@ -399,7 +399,7 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
             courier_id=courier.id,
             withdrawal_request_id=request.id,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="Withdrawal requested",
             amount=-amount,
             balance_after=wallet.available_balance,
         )
@@ -410,9 +410,9 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
         db,
         user,
         kind="withdrawal_requested",
-        title="Withdrawal request submitted",
+        title="We have your withdrawal request",
         body=(
-            f"We've queued your {cedis(amount)} withdrawal for review."
+            f"ODOS is checking your {cedis(amount)} withdrawal before sending it."
             if courier.status != COURIER_SUSPENDED
             else f"We have your request for {cedis(amount)}. Your account is suspended, so ODOS checks it "
             "before paying. The money is still yours."

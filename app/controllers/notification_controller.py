@@ -96,16 +96,19 @@ def _audience_filter(user: User) -> tuple:
     included vendor rows the list then hid (INT-001).
 
     A rider's withdrawals share their kinds with a shop's, so anything that
-    opens in the rider app stays, whatever its kind.
+    opens in the rider app stays, whatever its kind. So does the answer to a
+    shop application: a turned-down applicant is not a vendor, and it is theirs.
     """
     if _is_approved_vendor(user):
         return ()
     return (
         or_(
             NotificationEvent.route_type.like("courier!_%", escape="!"),
+            NotificationEvent.kind == "vendor_rejected",
             and_(
                 NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
                 NotificationEvent.kind.not_like("vendor_%"),
+                func.coalesce(NotificationEvent.route_type, "").not_like("vendor!_%", escape="!"),
             ),
         ),
     )
@@ -176,8 +179,8 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             db,
             user,
             kind="email_verified",
-            title="Email verified successfully",
-            body="Your account is fully verified and ready for secure shopping.",
+            title="Your email is verified",
+            body="You can now use everything on ODOS.",
             icon="mail-outline",
             accent="success",
             action_label="View profile",
@@ -199,7 +202,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             db,
             user,
             kind="order_placed",
-            title="Order placed successfully",
+            title="Order placed",
             body=f"Order #{order.order_number} was placed.",
             icon="bag-handle-outline",
             accent="neutral",
@@ -215,7 +218,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
                 user,
                 kind="order_delivered",
                 title="Order delivered",
-                body=f"Order #{order.order_number} has arrived successfully.",
+                body=f"Order #{order.order_number} has arrived.",
                 icon="checkmark-done-outline",
                 accent="success",
                 action_label="View receipt",

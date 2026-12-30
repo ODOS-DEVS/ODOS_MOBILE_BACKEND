@@ -218,7 +218,8 @@ def _notify(
         event = create_notification_event(
             db,
             recipient,
-            kind=kind,
+            # Both sides get the same words, so the kind says whose side it is.
+            kind=f"{kind}_seller" if recipient_id == negotiation.vendor_user_id else kind,
             title=title,
             body=body,
             icon="pricetag-outline",
@@ -627,7 +628,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
         kind="negotiation_agreed",
         title="Price agreed",
         body=f"{product.title} at {_money(agreement.agreed_unit_price)} each for "
-        f"{agreement.quantity}. Awaiting the shopper's checkout.",
+        f"{agreement.quantity}. Waiting for the shopper to check out.",
         accent="success",
     )
     return serialize_negotiation(db, negotiation)

@@ -912,7 +912,7 @@ def create_wallet_checkout(
     db.refresh(order)
     _dispatch_order_push(
         user=current_user,
-        title="Order placed successfully",
+        title="Order placed",
         body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
         order=order,
         notification_event=placed_event,

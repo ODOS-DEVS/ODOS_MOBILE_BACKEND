@@ -653,7 +653,7 @@ def confirm_delivery_by_customer(
             db,
             order,
             title="Order delivered",
-            body=f"Order #{order.order_number} has arrived successfully.",
+            body=f"Order #{order.order_number} has arrived.",
         )
 
     db.commit()

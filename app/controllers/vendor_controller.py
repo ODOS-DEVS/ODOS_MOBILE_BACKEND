@@ -2970,9 +2970,9 @@ def notify_vendor_order_departure(
         departure_event = create_notification_event(
             db,
             order.user,
-            kind="vendor_departing",
-            title="Your seller is heading out",
-            body=f"Order #{order.order_number} is being brought to you right now!",
+            kind=ORDER_STATUS_UPDATE_KIND,
+            title="The shop is on its way to you",
+            body=f"Order #{order.order_number} is on its way from the shop.",
             icon="bicycle-outline",
             accent="info",
             action_label="Track order",
@@ -2983,8 +2983,8 @@ def notify_vendor_order_departure(
         )
         dispatch_customer_order_push(
             user=order.user,
-            title="Your seller is heading out",
-            body=f"Order #{order.order_number} is being brought to you right now!",
+            title="The shop is on its way to you",
+            body=f"Order #{order.order_number} is on its way from the shop.",
             order=order,
             notification_event=departure_event,
         )
@@ -3654,7 +3654,7 @@ def reject_vendor_application(
         db,
         application.user,
         kind="vendor_rejected",
-        title="Vendor application needs changes",
+        title="Your shop application needs changes",
         body=reason,
         icon="close-circle-outline",
         accent="warning",

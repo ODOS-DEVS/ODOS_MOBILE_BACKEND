@@ -35,7 +35,6 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         # The shop's own lifecycle
         "vendor_approved",
         "vendor_rejected",
-        "vendor_departing",
         "store_reference",
         # Orders, from the side that has to pack them
         "vendor_order_received",

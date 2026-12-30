@@ -687,25 +687,25 @@ def settle_vendor_wallets_for_order(
                 db,
                 vendor_user,
                 kind="wallet_credit",
-                title="Sale settled to your wallet",
+                title="Money from a sale is in your wallet",
                 body=(
                     (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet "
+                        f"{credited_amount:.2f} to your wallet "
                         f"({wallet.currency} {allocation['net_amount']:.2f} for the items "
                         f"+ {wallet.currency} {delivery_fee:.2f} delivery)."
                     )
                     if delivery_fee > 0
                     else (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet "
+                        f"{credited_amount:.2f} to your wallet "
                         f"({wallet.currency} {allocation['net_amount']:.2f} for the items "
                         f"- {wallet.currency} {-delivery_fee:.2f} for the delivery you offered)."
                     )
                     if delivery_fee < 0
                     else (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet."
+                        f"{credited_amount:.2f} to your wallet."
                     )
                 ),
                 icon="wallet-outline",
@@ -1273,7 +1273,7 @@ def create_vendor_withdrawal_request(
             vendor_user_id=current_user.id,
             withdrawal_request_id=withdrawal_request.id,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="Withdrawal requested",
             amount=-amount,
             balance_after=wallet.available_balance,
         )
@@ -1284,9 +1284,9 @@ def create_vendor_withdrawal_request(
             db,
             current_user,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="We have your withdrawal request",
             body=(
-                f"We've queued your {wallet.currency} {amount:.2f} withdrawal for review."
+                f"ODOS is checking your {wallet.currency} {amount:.2f} withdrawal before sending it."
             ),
             icon="cash-outline",
             accent="neutral",
