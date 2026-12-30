@@ -211,6 +211,13 @@ def test_no_position_from_before_the_rider_accepted(db, live, client_as):
     assert track["rider"]["latitude"] is None and track["rider"]["updated_at"] is None
 
 
+def test_a_position_abroad_is_not_shown(db, live, client_as):
+    assert _ping(client_as(live.rider_user), (48.8, 2.3)).status_code == 204
+    track = _track(client_as, db, live)
+    assert track["is_live"] is False and track["eta_minutes"] is None
+    assert track["rider"]["latitude"] is None
+
+
 def test_a_second_rider_starts_their_own_clock(db, live, make_rider, client_as):
     """Released and taken by someone else: the acceptance time is theirs."""
     from app.controllers.courier_controller import claim_delivery_offer

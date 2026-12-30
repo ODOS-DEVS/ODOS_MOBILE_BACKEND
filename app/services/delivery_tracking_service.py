@@ -21,6 +21,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.core.ghana_regions import is_in_ghana
 from app.models import ACTIVE_STATUSES, Courier, Delivery, DeliveryEvent, DeliveryStatus, Order, Store, User
 from app.services import routing_service
 from app.services.delivery_steps import public_step_label, shop_step_label
@@ -59,6 +60,8 @@ def live_position(delivery: Delivery, courier: Courier | None) -> routing_servic
         or courier.location_updated_at < delivery.accepted_at
         or courier.current_latitude is None
         or courier.current_longitude is None
+        # A phone that has lost its way, or is made to lie, has no arrival time to give.
+        or not is_in_ghana(courier.current_latitude, courier.current_longitude)
     ):
         return None
     return courier.current_latitude, courier.current_longitude
