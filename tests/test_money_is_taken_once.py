@@ -441,6 +441,12 @@ def test_the_first_wallet_is_made_once(engine, saved):
     assert len(set(_at_once(engine, 5, make))) == 1
 
 
+def test_a_new_shop_opening_its_earnings_twice_at_once_gets_one_wallet(engine, saved):
+    _, person = saved
+    vendor_id = person("vendor").id
+    assert _at_once(engine, 5, lambda db: vendor_wallets._load_vendor_wallet(db, vendor_id).vendor_user_id) == [vendor_id] * 5
+
+
 def test_a_voucher_does_not_let_go_of_the_wallet(db, make_user, shop, monkeypatch):
     """Noting the voucher committed, which unlocked a balance that was still being checked."""
     _, product = shop
