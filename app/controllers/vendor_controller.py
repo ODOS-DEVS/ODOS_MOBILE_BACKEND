@@ -3121,10 +3121,23 @@ async def update_vendor_store(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
+    # The website and the app send every field back on each save. One this shop saved
+    # before the check existed must not stop it changing its hours or its logo.
+    links = {
+        "instagram_url": instagram_url,
+        "facebook_url": facebook_url,
+        "tiktok_url": tiktok_url,
+        "twitter_url": twitter_url,
+        "whatsapp_url": whatsapp_url,
+        "website_url": website_url,
+    }
     _refuse_links_that_run(
-        instagram_url, facebook_url, tiktok_url, twitter_url, whatsapp_url, website_url
+        *(link for column, link in links.items() if (link or "").strip() != (getattr(store, column) or ""))
     )
-    _refuse_contact_that_acts(phone, email)
+    _refuse_contact_that_acts(
+        phone if (phone or "").strip() != (store.phone or "") else None,
+        email if (email or "").strip() != (store.email or "") else None,
+    )
     _refuse_unusable_shop_details(
         store,
         phone=phone,
