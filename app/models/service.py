@@ -1192,6 +1192,13 @@ class ServiceQuotation(Base):
         lazy="selectin", viewonly=True
     )
 
+    service: Mapped["Service"] = relationship(lazy="selectin", viewonly=True)
+
+    @property
+    def service_title(self) -> str | None:
+        """What the price is for. The public listing can't answer that while it is paused or in review."""
+        return self.service.title if self.service is not None else None
+
     @property
     def customer_name(self) -> str | None:
         """Who is asking.

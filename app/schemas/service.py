@@ -1261,6 +1261,7 @@ class QuotationRead(BaseModel):
     package_id: uuid.UUID | None = None
     #: Who is asking, and which tier they started from. The provider's queue
     #: showed a brief with neither, so three enquiries were indistinguishable.
+    service_title: str | None = None
     customer_name: str | None = None
     package_title: str | None = None
     currency: str
