@@ -18,16 +18,13 @@ Legal & Policies screen, which is the third.
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
+from app.core.config import settings
+
 router = APIRouter(tags=["public"], include_in_schema=False)
 
-# Must match constants/legal.ts in the mobile app, so the in-app route and the
-# hosted page reach the same monitored inbox.
-#
-# Split by purpose: a question about an order and a question about the privacy
-# policy want different people, and an App Store reviewer opening the Support
-# URL should not land in a legal inbox.
-SUPPORT_EMAIL = "odos.support@gmail.com"
-LEGAL_EMAIL = "odos.infos@gmail.com"
+# The mailboxes emails point at too, so every place names the same address.
+SUPPORT_EMAIL = settings.support_email
+LEGAL_EMAIL = settings.legal_email
 
 _STYLE = """
 :root {

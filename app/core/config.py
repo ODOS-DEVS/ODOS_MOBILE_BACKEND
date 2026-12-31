@@ -94,6 +94,11 @@ class Settings(BaseSettings):
     brevo_api_key: str = ""
     brevo_sender_name: str = "ODOS"
     brevo_sender_email: str = ""
+    #: The mailbox people write to, shown in emails and on the support page.
+    #: Replies to every email go here, so somebody must be reading it.
+    support_email: str = "support@odos.market"
+    #: Questions about the policies.
+    legal_email: str = "legal@odos.market"
     #: Brevo's transactional-send endpoint. Configurable for one reason: local
     #: development could not otherwise complete a signup at all. Email goes over
     #: Brevo's HTTP API rather than SMTP, so a mail catcher has nothing to

@@ -73,7 +73,7 @@ def test_a_blank_reason_still_says_something_useful():
 
 def test_a_nameless_store_does_not_render_an_empty_sentence():
     subject, html, _ = _rendered(store="   ")
-    assert "your store" in subject or "your store" in html
+    assert "your shop" in subject or "your shop" in html
 
 
 def test_the_reason_travels_on_the_applications_own_payload():
