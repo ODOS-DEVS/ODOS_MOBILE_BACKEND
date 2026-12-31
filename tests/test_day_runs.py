@@ -105,6 +105,7 @@ def test_a_whole_day_from_booking_to_the_last_door(db, day, road):  # noqa: F811
     trip = db.scalar(select(DeliveryTrip))
     db.refresh(trip)
     assert trip.status == "done"
+    assert runs._booking(db, db.scalar(select(DayBooking)))["finished"] is True
     from tests.test_trips import _paid
 
     assert _paid(db, road.rider) == trip.rider_pay_amount

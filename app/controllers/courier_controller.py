@@ -346,8 +346,13 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
     offers = db.scalars(query).all()
     if not courier.vendor_id:
         offers = [o for o in offers if not _has_own_interest(db, user, o.delivery_id)]
-        # One question at a time. The next is asked once this one is answered.
-        offers.sort(key=lambda o: (o.requested_by != "shop", o.created_at, str(o.id)))
+        # One question at a time. The next is asked once this one is answered, or
+        # its minute went by unanswered.
+        offers.sort(
+            key=lambda o: (
+                str(courier.id) in o.missed_courier_ids, o.requested_by != "shop", o.created_at, str(o.id)
+            )
+        )
         offers = offers[:1]
     return [_serialize_offer(db, offer) for offer in offers]
 
@@ -822,7 +827,7 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         RiderStepRead,
     )
     from app.services import delivery_codes as codes
-    from app.services.delivery_settlement_service import failed_trip_needs_review, failed_trip_pay
+    from app.services.delivery_settlement_service import extra_pay, failed_trip_needs_review, failed_trip_pay
     from app.services.delivery_steps import rider_step
 
     order = delivery.order
@@ -858,6 +863,7 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         failed_trip_pay_checked=(
             trip_pay is not None and delivery.failed_trip_review != "paid" and failed_trip_needs_review(db, delivery)
         ),
+        extra_pay=extra_pay(db, delivery),
         rider_pay_amount=delivery.rider_pay_amount,
         distance_km=delivery.distance_km,
         fleet=delivery.fleet,
@@ -1055,8 +1061,10 @@ def _apply_step(
         db, delivery, intent, actor_type="courier", actor_user_id=user.id, context=context or None
     )
     if intent in {"fail_delivery", "report_customer_unavailable"}:
+        # Taking it back needs no second explanation of the same problem.
+        if payload.note or payload.reason != delivery.failure_reason:
+            delivery.failure_note = payload.note
         delivery.failure_reason = payload.reason
-        delivery.failure_note = payload.note
         delivery.attempt_count = (delivery.attempt_count or 0) + 1
         # This attempt's code is dead; a later attempt gets a new one.
         from app.services.delivery_codes import end_dropoff_attempt

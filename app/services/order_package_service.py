@@ -364,7 +364,12 @@ def order_tracking_eta(order: Order) -> str | None:
     slowest = min(
         live, key=lambda p: VENDOR_STAGE_PROGRESS.get(p.vendor_status, 0.0)
     )
-    dispatched = sum(1 for p in live if p.vendor_status in ("out_for_delivery", "delivered"))
+    # One the rider brought back is on the shop's shelf, whatever the shop's own stage says.
+    out = [p for p in live if p.delivery_status != RESCHEDULED]
+    delivered = sum(1 for p in out if p.vendor_status == "delivered")
+    dispatched = delivered + sum(1 for p in out if p.vendor_status == "out_for_delivery")
+    if 0 < delivered < len(live):
+        return f"{delivered} of {len(live)} packages delivered"
     if dispatched and dispatched < len(live):
         return f"{dispatched} of {len(live)} packages on the way"
     if dispatched == len(live):

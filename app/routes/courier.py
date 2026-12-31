@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -26,9 +26,10 @@ from app.controllers.courier_controller import (
     verify_dropoff,
     verify_pickup,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user
 from app.core.database import get_db
-from app.models import User
+from app.models import CourierWithdrawalRequest, User
 from app.schemas.courier import (
     CourierApplicationCreate,
     CourierApplicationRead,
@@ -63,6 +64,7 @@ from app.services.courier_wallet_service import (
     create_withdrawal,
     earnings,
     list_withdrawals,
+    serialize_withdrawal,
     wallet_transactions,
 )
 from app.services.delivery_handover_service import HandoverCodeRejected
@@ -323,10 +325,15 @@ def post_wallet_withdrawal(
     payload: CourierWithdrawalCreate,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     """Ask ODOS to pay part of the wallet to MoMo. The amount is held at once;
     an admin pays it by hand and marks it paid."""
-    return create_withdrawal(db, current_user, _working_rider(db, current_user), payload)
+    made = idempotency.create_once(
+        db, CourierWithdrawalRequest, "courier-withdrawal", current_user.id, idempotency_key,
+        lambda: create_withdrawal(db, current_user, _working_rider(db, current_user), payload),
+    )
+    return serialize_withdrawal(db.get(CourierWithdrawalRequest, made.id))
 
 
 def _code_refused(exc: HandoverCodeRejected) -> JSONResponse:

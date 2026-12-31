@@ -103,6 +103,15 @@ def report_lost(
         trip_service.close_if_over(db, trip)
 
     courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    if courier is not None:
+        notify_user(
+            db, db.get(User, courier.user_id), kind="delivery_cancelled", title="A package was reported lost",
+            body=(
+                f"ODOS closed order #{order.order_number} as lost, so there's no pay for it. "
+                "If you still have the package, call ODOS now."
+            ),
+            accent="warning", route_type="courier_delivery", route_target_id=str(delivery.id),
+        )
     if suspend and courier is not None:
         suspend_courier(db, admin, courier, "A package you collected was reported lost")
     db.flush()

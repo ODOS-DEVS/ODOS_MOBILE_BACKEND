@@ -219,6 +219,8 @@ class DeliveryRead(BaseModel):
     #: What the rider gets for bringing it back when the customer wasn't there.
     #: Null when nothing is due: a shop's own rider, no pay set, or the rider's side.
     failed_trip_pay: OptionalPriceOut = None
+    #: Already paid beside rider_pay_amount: waiting at the shop, or a trip called off there.
+    extra_pay: PriceOut = 0
     #: ODOS looks at this trip before paying it: the phone wasn't seen at the address.
     failed_trip_pay_checked: bool = False
     distance_km: float | None = None

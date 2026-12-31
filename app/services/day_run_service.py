@@ -155,7 +155,9 @@ def days_open(db: Session, courier: Courier, *, now: datetime | None = None) -> 
 
 def _booking(db: Session, booking: DayBooking) -> dict:
     zone = db.get(DeliveryZone, booking.zone_id)
+    trip = db.get(DeliveryTrip, booking.trip_id) if booking.trip_id else None
     return {
+        "finished": trip is not None and trip.status == "done",
         "id": booking.id, "date": booking.run_date, "area": zone.name if zone else "", "status": booking.status,
         "at_least": float(zone.day_min_pay) if zone else 0.0, "trip_id": booking.trip_id,
     }

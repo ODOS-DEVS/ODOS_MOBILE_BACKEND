@@ -197,13 +197,15 @@ def _has_event(db: Session, delivery: Delivery, event: str) -> bool:
     )
 
 
-def _credit_of(db: Session, delivery: Delivery, kind: str) -> CourierWalletTransaction | None:
-    return db.scalar(
-        select(CourierWalletTransaction).where(
-            CourierWalletTransaction.delivery_id == delivery.id,
-            CourierWalletTransaction.kind == kind,
-        )
+def _credit_of(
+    db: Session, delivery: Delivery, kind: str, *, courier_id: uuid.UUID | None = None
+) -> CourierWalletTransaction | None:
+    query = select(CourierWalletTransaction).where(
+        CourierWalletTransaction.delivery_id == delivery.id, CourierWalletTransaction.kind == kind
     )
+    if courier_id is not None:
+        query = query.where(CourierWalletTransaction.courier_id == courier_id)
+    return db.scalar(query)
 
 
 def settlement_for_delivery(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:
@@ -213,11 +215,13 @@ def settlement_for_delivery(db: Session, delivery: Delivery) -> CourierWalletTra
 def _credit(
     db: Session, delivery: Delivery, courier: Courier, amount: float, *, kind: str, title: str, event: str
 ) -> CourierWalletTransaction | None:
-    """Put money in the rider's wallet, once per delivery and kind."""
+    """Put money in the rider's wallet, once per delivery and kind. A package
+    that changes hands can keep two riders waiting, or be handed over twice:
+    each is paid for their own part."""
     # Lock, then look (D22): a credit committed by a request we waited on is
     # visible after the lock. The unique index backs it up.
     wallet = lock_courier_wallet(db, courier.id)
-    if _credit_of(db, delivery, kind) is not None:
+    if _credit_of(db, delivery, kind, courier_id=courier.id if kind in PAID_TO_EACH_RIDER else None) is not None:
         return None
 
     wallet.available_balance = round_money(float(wallet.available_balance or 0) + amount)
@@ -403,6 +407,7 @@ def tell_rider_earned(db: Session, deliveries: list[Delivery]) -> None:
 #: A shop that keeps a rider standing. Free for ten minutes, then paid for every
 #: five begun, up to a limit so nobody is better off waiting than riding.
 KIND_WAITING, KIND_WASTED, KIND_TAKEN_OVER = "waiting", "wasted_trip", "taken_over"
+PAID_TO_EACH_RIDER = frozenset({KIND_WAITING, KIND_TAKEN_OVER})
 WAIT_FREE, WAIT_STEP = timedelta(minutes=10), timedelta(minutes=5)
 WAIT_PAY, WAIT_PAY_MOST = 1.0, 10.0
 
@@ -435,7 +440,7 @@ def credit_waiting_time(db: Session, delivery: Delivery) -> CourierWalletTransac
         .join(Delivery, Delivery.id == CourierWalletTransaction.delivery_id)
         .where(
             Delivery.trip_id == delivery.trip_id, Delivery.vendor_id == delivery.vendor_id,
-            CourierWalletTransaction.kind == KIND_WAITING,
+            CourierWalletTransaction.kind == KIND_WAITING, CourierWalletTransaction.courier_id == courier.id,
         )
         .limit(1)
     ):
@@ -453,9 +458,40 @@ def credit_wasted_trip(db: Session, delivery: Delivery) -> CourierWalletTransact
     amount = round_money(float(delivery.rider_pay_amount) * settings.failed_trip_pay_percent / 100)
     if amount <= 0:
         return None
-    return _credit(
+    credit = _credit(
         db, delivery, courier, amount, kind=KIND_WASTED, title="Called off at the shop",
         event="rider_credited_wasted_trip",
+    )
+    if credit is not None:
+        from app.services.delivery_notifications import notify_user
+
+        notify_user(
+            db, db.get(User, courier.user_id), kind="courier_earning", title=f"You earned GH₵{amount:.2f}",
+            body=(
+                f"Order #{delivery.order.order_number} was called off while you were at the shop. "
+                f"GH₵{amount:.2f} for the trip is in your ODOS wallet."
+            ),
+            icon="wallet-outline", accent="success", action_label="View earnings", route_type="courier_earnings",
+            route_target_id=str(delivery.id),
+        )
+    return credit
+
+
+def extra_pay(db: Session, delivery: Delivery) -> float:
+    """What this rider got for this delivery beside its own pay: time spent
+    waiting at the shop, or a trip there for nothing."""
+    from sqlalchemy import func
+
+    return round_money(
+        float(
+            db.scalar(
+                select(func.coalesce(func.sum(CourierWalletTransaction.amount), 0)).where(
+                    CourierWalletTransaction.delivery_id == delivery.id,
+                    CourierWalletTransaction.courier_id == delivery.courier_id,
+                    CourierWalletTransaction.kind.in_((KIND_WAITING, KIND_WASTED)),
+                )
+            )
+        )
     )
 
 
