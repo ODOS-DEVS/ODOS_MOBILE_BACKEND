@@ -7,11 +7,16 @@ _WHERE_WORDS = (
     "in", "at", "close", "around", "along", "off", "by", "across", "between", "under", "adjacent", "directly", "just",
 )
 
+#: In words. More than this is a sentence and not the name of a place.
+_LONGEST_NAME = 5
+
 
 def near_words(landmark: str) -> str:
-    """ "Melcom" is "Near Melcom"; "behind Melcom" already says where."""
+    """ "Melcom" is "Near Melcom"; "behind Melcom" already says where, and a whole
+    sentence, as some older addresses have, is left as it was written."""
     text = landmark.strip()
-    if text.split(maxsplit=1)[0].lower().strip(",") in _WHERE_WORDS:
+    words = text.split()
+    if len(words) > _LONGEST_NAME or words[0].lower().strip(",") in _WHERE_WORDS:
         return text[0].upper() + text[1:]
     return f"Near {text}"
 

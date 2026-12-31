@@ -7,6 +7,15 @@ from app.core.address_words import near_words, spoken_line
 from app.models import Order
 from app.schemas.account import AddressCreate, AddressUpdate
 from app.schemas.order import OrderCreate
+from tests.conftest import requires_db
+from tests.test_delivery_stage1 import (  # noqa: F401  (fixtures)
+    clean_zones,
+    dispatch_on,
+    make_paid_order,
+    make_rider,
+    make_vendor,
+)
+from tests.test_delivery_stage2 import _verify_pickup, _zone, sentinel_codes  # noqa: F401  (fixtures)
 
 WHO = {"full_name": "Ama Mensah", "phone": "0241234567", "city": "Kasoa", "region": "Central"}
 ORDER = {
@@ -19,7 +28,7 @@ ORDER = {
 
 @pytest.mark.parametrize(
     ("typed", "said"),
-    [("Melcom", "Near Melcom"), ("behind Melcom", "Behind Melcom"), ("Opposite the church", "Opposite the church"), ("Nearline shop", "Near Nearline shop")],
+    [("Melcom", "Near Melcom"), ("behind Melcom", "Behind Melcom"), ("Opposite the church", "Opposite the church"), ("Nearline shop", "Near Nearline shop"), ("Reception is on the ground floor", "Reception is on the ground floor")],
 )
 def test_a_landmark_says_where(typed, said):
     assert near_words(typed) == said
@@ -76,3 +85,32 @@ def test_everything_is_said_once(parts, line):
 def test_an_order_reads_as_one_line():
     order = Order(address_street="Near Melcom", address_landmark="Melcom", address_area="Iron City")
     assert order.address_line == "Near Melcom, Iron City"
+
+
+@requires_db
+def test_the_rider_gets_all_of_it_once_they_carry_the_order(db, make_vendor, make_paid_order, make_rider):
+    from types import SimpleNamespace
+
+    from app.controllers.courier_controller import claim_delivery_offer, fetch_active_delivery
+    from app.services.order_package_service import ensure_packages
+    from tests.test_delivery_stage1 import _ready
+
+    vendor_user, store = make_vendor(mode="odos")
+    _zone(db)
+    rider_user, courier = make_rider()
+    order = make_paid_order(vendor_user, store)
+    order.address_street = "x" * 200
+    order.address_landmark = "opposite Melcom"
+    order.address_area = "Iron City"
+    order.address_gps_code = "CG-143-2301"
+    ensure_packages(db, order)[0].delivery_fee = 15.0
+    db.flush()
+    offer, delivery = _ready(db, order, vendor_user)
+    claim_delivery_offer(db, rider_user, offer.id)
+    db.refresh(delivery)
+    assert "Melcom" not in str(fetch_active_delivery(db, rider_user).model_dump())
+
+    _verify_pickup(db, SimpleNamespace(rider_user=rider_user, delivery=delivery))
+    seen = fetch_active_delivery(db, rider_user).model_dump()
+    line = f"Opposite Melcom, {'x' * 200}, Iron City, GhanaPost CG-143-2301, Accra, Greater Accra"
+    assert seen["dropoff"]["address"] == seen["dropoff_address"] == line
