@@ -681,6 +681,7 @@ def _serialize_vendor_order(
         address_street=order.address_street,
         address_city=order.address_city,
         address_region=order.address_region,
+        address_line=order.address_line,
         payment_label=order.payment_label,
         product_count=sum(item.quantity for item in matching_items),
         total_amount=round(sum(item.line_total for item in matching_items), 2),

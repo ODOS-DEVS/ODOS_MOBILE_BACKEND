@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.address_words import clean_gps_code, fill_street
 from app.core.ghana_regions import require_ghana_region
 from app.core.place_name import clean_place_name, refuse_link
 
@@ -28,6 +29,11 @@ class AddressCreate(BaseModel):
     place_id: str | None = Field(default=None, max_length=160)
     is_default: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def use_the_landmark_for_a_street(cls, data: object) -> object:
+        return fill_street(data, "street", "landmark")
+
     @field_validator(
         "label", "full_name", "phone", "street", "gps_code", "city", "region",
         "area", "house_number", "landmark", "delivery_instructions",
@@ -43,23 +49,16 @@ class AddressCreate(BaseModel):
     @field_validator("gps_code")
     @classmethod
     def validate_gps_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip().upper().replace(" ", "")
-        if not cleaned:
-            return None
-        if len(cleaned) < 4:
-            raise ValueError("Enter a valid GhanaPost GPS code.")
-        return cleaned
+        return clean_gps_code(value)
 
     @field_validator("city")
     @classmethod
     def check_city(cls, value: str | None) -> str | None:
         return None if value is None else clean_place_name(value)
 
-    @field_validator("area")
+    @field_validator("area", "house_number", "landmark")
     @classmethod
-    def check_area(cls, value: str | None) -> str | None:
+    def check_place_words(cls, value: str | None) -> str | None:
         return None if value is None else refuse_link(value)
 
     @field_validator("region")
@@ -113,6 +112,23 @@ class AddressUpdate(BaseModel):
     place_id: str | None = Field(default=None, max_length=160)
     is_default: bool | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def use_the_landmark_for_a_street(cls, data: object) -> object:
+        return fill_street(data, "street", "landmark")
+
+    @field_validator("street", "full_name", "phone", "city", "region")
+    @classmethod
+    def keep_what_an_address_needs(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("An address can't be saved without this.")
+        return value
+
+    @field_validator("gps_code")
+    @classmethod
+    def tidy_gps_code(cls, value: str | None) -> str | None:
+        return clean_gps_code(value)
+
     @field_validator(
         "label", "full_name", "phone", "street", "gps_code", "city", "region",
         "area", "house_number", "landmark", "delivery_instructions",
@@ -130,9 +146,9 @@ class AddressUpdate(BaseModel):
     def check_city(cls, value: str | None) -> str | None:
         return None if value is None else clean_place_name(value)
 
-    @field_validator("area")
+    @field_validator("area", "house_number", "landmark")
     @classmethod
-    def check_area(cls, value: str | None) -> str | None:
+    def check_place_words(cls, value: str | None) -> str | None:
         return None if value is None else refuse_link(value)
 
     @field_validator("region")

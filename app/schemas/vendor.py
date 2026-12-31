@@ -935,6 +935,7 @@ class VendorOrderRead(BaseModel):
     address_street: str | None = None
     address_city: str | None = None
     address_region: str | None = None
+    address_line: str | None = None
     payment_label: str | None = None
     product_count: int
     total_amount: float

@@ -4,10 +4,10 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.address_words import clean_gps_code, fill_street
 from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
 from app.core.place_name import refuse_link
 from app.services.image_host_policy import validate_image_url
-
 
 #: Far more than anyone buys at once. Every line is priced against every promotion.
 MAX_CART_LINES = 100
@@ -59,6 +59,11 @@ class OrderCreate(BaseModel):
     address_street: str = Field(min_length=1, max_length=255)
     address_city: str = Field(min_length=1, max_length=120)
     address_region: str = Field(min_length=1, max_length=120)
+    #: What it is near stands in for the street when there isn't one.
+    address_landmark: str | None = Field(default=None, max_length=255)
+    address_house_number: str | None = Field(default=None, max_length=40)
+    address_area: str | None = Field(default=None, max_length=120)
+    address_gps_code: str | None = Field(default=None, max_length=32)
     delivery_instructions: str | None = Field(default=None, max_length=280)
     #: Where the shopper put the pin. Optional: a written address is enough.
     address_latitude: float | None = None
@@ -76,6 +81,10 @@ class OrderCreate(BaseModel):
         "address_street",
         "address_city",
         "address_region",
+        "address_landmark",
+        "address_house_number",
+        "address_area",
+        "address_gps_code",
         "delivery_instructions",
         "payment_type",
         "payment_label",
@@ -92,10 +101,20 @@ class OrderCreate(BaseModel):
         cleaned_value = value.strip()
         return cleaned_value or None
 
-    @field_validator("address_city")
+    @model_validator(mode="before")
     @classmethod
-    def check_town(cls, value: str) -> str:
-        return refuse_link(value)
+    def use_the_landmark_for_a_street(cls, data: object) -> object:
+        return fill_street(data, "address_street", "address_landmark")
+
+    @field_validator("address_city", "address_landmark", "address_house_number", "address_area")
+    @classmethod
+    def check_place(cls, value: str | None) -> str | None:
+        return None if value is None else refuse_link(value)
+
+    @field_validator("address_gps_code")
+    @classmethod
+    def tidy_gps_code(cls, value: str | None) -> str | None:
+        return clean_gps_code(value)
 
     @field_validator("address_region")
     @classmethod
@@ -397,6 +416,8 @@ class OrderRead(BaseModel):
     address_street: str
     address_city: str
     address_region: str
+    #: Everything that finds the door but the town and region, in one line.
+    address_line: str | None = None
     payment_type: str
     payment_label: str
     payment_network: str | None

@@ -201,7 +201,7 @@ def create_delivery_for_package(
         or None,
         dropoff_address=", ".join(
             part
-            for part in (order.address_street, order.address_city, order.address_region)
+            for part in (order.address_line, order.address_city, order.address_region)
             if part
         )
         or None,

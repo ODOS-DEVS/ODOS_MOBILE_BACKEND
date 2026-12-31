@@ -930,6 +930,7 @@ class AdminOrderDetailRead(AdminOrderRead):
     address_street: str
     address_city: str
     address_region: str
+    address_line: str | None = None
     payment_type: str
     payment_label: str
     payment_provider: str
