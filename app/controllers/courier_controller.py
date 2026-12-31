@@ -606,7 +606,8 @@ def _came_by(db: Session, delivery: Delivery) -> str | None:
     if given is None:
         return None
     if given.event == "assign":
-        return "shop" if given.actor_type == "vendor" else "odos"
+        # Taking a day's run is the rider's own yes, for every order on it.
+        return {"vendor": "shop", "courier": "day"}.get(given.actor_type, "odos")
     offer_id = (given.context or {}).get("offer_id")
     offer = db.get(DeliveryOffer, uuid.UUID(offer_id)) if offer_id else None
     # A shop's request that the rider let pass goes on to others, on the same
@@ -952,8 +953,12 @@ def fetch_delivery(db: Session, user: User, delivery_id: uuid.UUID) -> DeliveryT
     events = db.scalars(
         select(DeliveryEvent)
         .where(DeliveryEvent.delivery_id == delivery.id)
-        .order_by(DeliveryEvent.occurred_at.asc())
     ).all()
+    # Steps saved together share one time: then the order of the steps, and the pay after the step it is for.
+    steps = [s.value for s in DeliveryStatus]
+    events = sorted(events, key=lambda e: (
+        e.occurred_at, steps.index(e.to_status) if e.to_status in steps else 0, e.event.startswith("rider_"),
+    ))
     return DeliveryTimelineRead(
         delivery=_serialize_delivery(db, delivery),
         events=[DeliveryEventRead.model_validate(event) for event in events],

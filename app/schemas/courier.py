@@ -228,8 +228,8 @@ class DeliveryRead(BaseModel):
     distance_km: float | None = None
     fleet: str = "odos"
     #: How the rider came to have it: "offer" (went out to riders and they took
-    #: it), "asked" (the shop picked them and they said yes), "shop" or "odos"
-    #: (given to them outright by either).
+    #: it), "asked" (the shop picked them and they said yes), "day" (on a run they
+    #: booked and took), "shop" or "odos" (given to them outright by either).
     came_by: str | None = None
     #: When it ended, however it ended. Null while it is still running.
     finished_at: datetime | None = None
