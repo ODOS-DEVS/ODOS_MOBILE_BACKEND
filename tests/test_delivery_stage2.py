@@ -13,9 +13,11 @@ import itertools
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 
 import pytest
 from fastapi import HTTPException
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -492,6 +494,31 @@ def test_pay_missing_is_flagged_not_credited(db, run, client_as, rbac_admin):
         "credited_at": None, "pay_missing": True,
         "failed_trip_review": None, "failed_trip_amount": None, "arrival_distance_m": None,
     }
+
+
+def test_a_photo_the_storage_drops_can_be_sent_again(db, run, client_as, monkeypatch):
+    from app.services import media_service
+
+    def dropped(*args, **kwargs):
+        raise media_service.requests.exceptions.ChunkedEncodingError("Connection reset by peer")
+
+    monkeypatch.setattr(media_service.requests, "post", dropped)
+    for name, value in {
+        "s3_bucket": "", "cloudinary_cloud_name": "test", "cloudinary_api_key": "test", "cloudinary_api_secret": "test",
+    }.items():
+        monkeypatch.setattr(media_service.settings, name, value)
+    r = run()
+    _verify_pickup(db, r)
+    photo = BytesIO()
+    Image.new("RGB", (64, 64), "white").save(photo, "JPEG")
+    res = client_as(r.rider_user).post(
+        f"/api/courier/deliveries/{r.delivery.id}/dropoff-photo",
+        files={"photo": ("door.jpg", photo.getvalue(), "image/jpeg")},
+    )
+    assert res.status_code == 502, res.text
+    assert "try again" in res.json()["detail"]
+    db.refresh(r.delivery)
+    assert r.delivery.dropoff_photo_key is None and r.delivery.status != "customer_unavailable"
 
 
 def test_photo_drop_then_shopper_confirms_pays_the_rider(db, run, client_as, monkeypatch):

@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -77,6 +78,7 @@ STORAGE_REQUEST_TIMEOUT_SECONDS = 90
 _READ_CHUNK_BYTES = 1024 * 1024
 
 UPLOAD_FAILED = "We couldn't store that file right now. Please try again."
+DOCUMENT_UNAVAILABLE = "We couldn't open that document right now."
 
 _AUDIO_SIGNATURES: tuple[tuple[int, bytes], ...] = (
     (4, b"ftyp"),  # m4a / mp4 / aac in an MP4 container
@@ -299,6 +301,15 @@ def _cloudinary_request_error(response: requests.Response) -> HTTPException:
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=UPLOAD_FAILED)
 
 
+async def _post_to_cloudinary(url: str, *, failed: str = UPLOAD_FAILED, **request: Any) -> requests.Response:
+    """A connection that drops or takes too long is an answer to try again, not a fault of ours."""
+    try:
+        return await asyncio.to_thread(requests.post, url, timeout=STORAGE_REQUEST_TIMEOUT_SECONDS, **request)
+    except requests.RequestException as exc:
+        logger.warning("Cloudinary could not be reached: %s", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=failed) from exc
+
+
 async def save_image_upload(upload: UploadFile, folder: str) -> str:
     _require_storage_configuration()
 
@@ -361,8 +372,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
         "folder": target["asset_folder"],
     }
 
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         _cloudinary_upload_url(),
         data={
             **upload_payload,
@@ -376,7 +386,6 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
                 content_type,
             )
         },
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
 
     if not response.ok:
@@ -471,8 +480,7 @@ async def _upload_raw_to_cloudinary(
         "folder": target["asset_folder"],
     }
 
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/{resource_type}/upload",
         data={
             **upload_payload,
@@ -480,7 +488,6 @@ async def _upload_raw_to_cloudinary(
             "signature": _sign_cloudinary_payload(upload_payload),
         },
         files={"file": (filename, file_bytes, content_type)},
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
 
     if not response.ok:
@@ -605,8 +612,7 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
         # on every delivery URL, including the one Cloudinary returns.
         "type": "authenticated",
     }
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/upload",
         data={
             **upload_payload,
@@ -614,7 +620,6 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
             "signature": _sign_cloudinary_payload(upload_payload),
         },
         files={"file": (filename, file_bytes, content_type)},
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
     if not response.ok:
         raise _cloudinary_request_error(response)
@@ -690,7 +695,7 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
             logger.exception("Could not read private document %s", object_key)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="We couldn't open that document right now.",
+                detail=DOCUMENT_UNAVAILABLE,
             ) from exc
         return body, content_type
 
@@ -707,15 +712,14 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
         "expires_at": str(int(time.time()) + _DOCUMENT_DOWNLOAD_TTL_SECONDS),
         "type": "authenticated",
     }
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/download",
+        failed=DOCUMENT_UNAVAILABLE,
         data={
             **payload,
             "api_key": settings.cloudinary_api_key,
             "signature": _sign_cloudinary_payload(payload),
         },
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == 404:
         # A key with nothing behind it is a missing document, not a broken
@@ -731,7 +735,7 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="We couldn't open that document right now.",
+            detail=DOCUMENT_UNAVAILABLE,
         )
 
     content_type = response.headers.get("content-type", "application/octet-stream")
