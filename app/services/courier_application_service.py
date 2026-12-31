@@ -178,10 +178,36 @@ def submit_application(
         for kind in DOCUMENT_KINDS
     }
 
-    application = db.scalar(
-        select(CourierApplication).where(CourierApplication.user_id == user.id).with_for_update()
+    lock = (
+        select(CourierApplication)
+        .where(CourierApplication.user_id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
-    if application is not None and _status_value(application.status) == CourierStatus.APPROVED.value:
+    application = db.scalar(lock)
+    if application is None:
+        # Two of the same rider's first submits can both read "none"; whichever
+        # INSERT lands is the one application, and the loser's locked SELECT then
+        # updates it instead of hitting the unique user_id as a 500. The columns
+        # here only satisfy NOT NULL -- everything is overwritten below.
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        db.execute(
+            pg_insert(CourierApplication)
+            .values(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                full_name=payload.full_name,
+                phone_number=phone,
+                vehicle_type=vehicle_type,
+                region=payload.region,
+                city=payload.city,
+            )
+            .on_conflict_do_nothing(index_elements=["user_id"])
+        )
+        application = db.scalar(lock)
+
+    if _status_value(application.status) == CourierStatus.APPROVED.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="You're already an approved ODOS rider.",
@@ -193,22 +219,20 @@ def submit_application(
         )
 
     now = datetime.now(UTC)
-    if application is None:
-        application = CourierApplication(user_id=user.id, submitted_at=now)
-        db.add(application)
-
     application.full_name = payload.full_name
     application.phone_number = phone
     application.vehicle_type = vehicle_type
     application.plate_number = payload.plate_number
-    application.ghana_card_number = payload.ghana_card_number
-    application.id_document_url = payload.id_document_url
-    application.licence_number = payload.licence_number
-    application.licence_document_url = payload.licence_document_url
-    application.licence_expires_at = payload.licence_expires_at
-    application.vehicle_photo_url = payload.vehicle_photo_url
+    # Re-submitting without an identity detail or document keeps the one already
+    # on file, so an older app build that omits a field can't wipe the Ghana Card
+    # number, licence or photos a review already has.
+    application.ghana_card_number = payload.ghana_card_number or application.ghana_card_number
+    application.id_document_url = payload.id_document_url or application.id_document_url
+    application.licence_number = payload.licence_number or application.licence_number
+    application.licence_document_url = payload.licence_document_url or application.licence_document_url
+    application.licence_expires_at = payload.licence_expires_at or application.licence_expires_at
+    application.vehicle_photo_url = payload.vehicle_photo_url or application.vehicle_photo_url
     for field, supplied in document_keys.items():
-        # Re-submitting without a document keeps the one already on file.
         if supplied is not None:
             setattr(application, field, supplied)
     application.region = payload.region
