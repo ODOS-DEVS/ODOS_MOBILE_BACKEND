@@ -147,6 +147,8 @@ class TripPartRead(BaseModel):
     delivery_id: uuid.UUID
     number: int
     shop: str | None
+    #: What the shop knows it by. One stop can hold several orders.
+    order_number: str | None = None
 
 
 class TripStopRead(BaseModel):

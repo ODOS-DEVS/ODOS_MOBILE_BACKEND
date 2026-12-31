@@ -764,7 +764,7 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
         TripStopRead(
             kind="shop", delivery_id=group[0].id, name=group[0].pickup_name, area=group[0].pickup_address,
             latitude=group[0].pickup_latitude, longitude=group[0].pickup_longitude,
-            packages=[_package_number(job, d) for d in group], parts=_parts(job, group),
+            packages=sorted(_package_number(job, d) for d in group), parts=_parts(job, group),
             item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in group),
             state="done" if all(d.picked_up_at for d in group) else "todo",
         )
@@ -780,7 +780,7 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
                 kind="door", delivery_id=first.id, name=name if all_collected else None, area=first.dropoff_area,
                 latitude=first.dropoff_latitude if all_collected else None,
                 longitude=first.dropoff_longitude if all_collected else None,
-                packages=[_package_number(job, d) for d in kept], parts=_parts(job, kept),
+                packages=sorted(_package_number(job, d) for d in kept), parts=_parts(job, kept),
                 item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in kept),
                 state=_door_state(group), earned=_earned(group),
             )
@@ -796,7 +796,13 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
 
 
 def _parts(job: list[Delivery], group: list[Delivery]) -> list[TripPartRead]:
-    return [TripPartRead(delivery_id=d.id, number=_package_number(job, d), shop=d.pickup_name) for d in group]
+    parts = [
+        TripPartRead(
+            delivery_id=d.id, number=_package_number(job, d), shop=d.pickup_name, order_number=d.order.order_number
+        )
+        for d in group
+    ]
+    return sorted(parts, key=lambda part: part.number)
 
 
 def _package_number(job: list[Delivery], delivery: Delivery) -> int:

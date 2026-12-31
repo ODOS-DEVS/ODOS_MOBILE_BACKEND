@@ -174,6 +174,7 @@ def test_one_rider_one_code_one_visit(db, basket, road, client_as):  # noqa: F81
     assert step["trip"]["stops"][2]["latitude"] is None, "the customer's pin waits until all is collected"
     door = step["trip"]["stops"][2]
     assert [p["number"] for p in door["parts"]] == door["packages"] and all(p["shop"] for p in door["parts"])
+    assert {p["order_number"] for s in step["trip"]["stops"] for p in s["parts"]} == {order.order_number}
     road.tap("start-pickup")
     road.tap("arrive-at-pickup")
     first = road.collect()
