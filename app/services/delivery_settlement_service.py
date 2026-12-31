@@ -297,17 +297,19 @@ def failed_trip_needs_review(db: Session, delivery: Delivery) -> bool:
     Otherwise a rider alone, or with a shopper, could earn by never delivering."""
     if delivery.arrival_distance_m is None or delivery.arrival_distance_m > ARRIVED_WITHIN_M:
         return True
-    return bool(
-        db.scalar(
-            select(CourierWalletTransaction.id)
-            .where(
-                CourierWalletTransaction.order_id == delivery.order_id,
-                CourierWalletTransaction.kind == KIND_FAILED_TRIP,
-                CourierWalletTransaction.delivery_id != delivery.id,
-            )
-            .limit(1)
+    paid_before = (
+        select(CourierWalletTransaction.id)
+        .join(Delivery, Delivery.id == CourierWalletTransaction.delivery_id)
+        .where(
+            CourierWalletTransaction.order_id == delivery.order_id,
+            CourierWalletTransaction.kind == KIND_FAILED_TRIP,
+            Delivery.id != delivery.id,
         )
     )
+    if delivery.trip_id is not None:
+        # Packages from two shops, brought back on one trip, are one failed trip.
+        paid_before = paid_before.where(Delivery.trip_id.is_distinct_from(delivery.trip_id))
+    return bool(db.scalar(paid_before.limit(1)))
 
 
 def credit_courier_for_failed_trip(db: Session, delivery: Delivery) -> CourierWalletTransaction | None:

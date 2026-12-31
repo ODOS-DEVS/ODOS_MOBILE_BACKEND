@@ -655,6 +655,25 @@ def test_a_whole_trip_brought_back_can_be_sent_again(db, basket, road, client_as
         assert again.status_code == 200, again.text
 
 
+def test_a_trip_refused_at_the_door_pays_for_every_package_brought_back(db, basket, road, client_as):  # noqa: F811
+    _zone(db)
+    _, order, owners = basket()
+    _ready(road, order, owners)
+    road.take()
+    road.collect()
+    road.collect()
+    road.tap("start-dropoff")
+    here = {"latitude": HOME[0], "longitude": HOME[1], "accuracy": 10}
+    assert road.as_rider("patch", "/location", here).status_code == 204
+    road.tap("arrive-at-customer")
+    assert road.tap("fail-delivery", reason="customer_refused").status_code == 200
+    for owner in owners:
+        assert client_as(owner).post(f"/api/vendor/orders/{order.id}/confirm-return").status_code == 200
+    back = db.scalars(select(Delivery).where(Delivery.order_id == order.id)).all()
+    assert [d.failed_trip_review for d in back] == [None, None]
+    assert _paid(db, road.rider) == round(sum(round(d.rider_pay_amount / 2, 2) for d in back), 2)
+
+
 def test_the_shopper_is_told_when_their_code_is_locked(db, basket, road, client_as):  # noqa: F811
     _zone(db)
     shopper, order, [owner] = basket(SHOP_A, grouped=False)
