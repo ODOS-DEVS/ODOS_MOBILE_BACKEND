@@ -884,6 +884,7 @@ def settle_cancelled_package(
         order.status = st.ORDER_CANCELLED
         order.cancellation_status = st.CANCEL_COMPLETED
         order.cancelled_at = datetime.now(UTC)
+        order.tracking_eta = None
     elif package is not None:
         # When every other shop has already delivered, this was the last thing
         # outstanding: the order is finished, and can be returned and reviewed.
