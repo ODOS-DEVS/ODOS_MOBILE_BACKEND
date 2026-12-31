@@ -439,6 +439,8 @@ class CourierWalletTransactionRead(BaseModel):
     kind: str
     amount: PriceOut
     delivery_id: uuid.UUID | None
+    #: One order from two shops is paid in two parts, alike but for this.
+    shop: str | None = None
     note: str | None
     created_at: datetime
 

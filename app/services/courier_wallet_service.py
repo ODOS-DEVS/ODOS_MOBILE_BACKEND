@@ -220,6 +220,8 @@ def wallet_transactions(db: Session, courier: Courier, *, limit: int, offset: in
         limit,
         offset,
     )
+    paid_for = {t.delivery_id for t in rows if t.delivery_id}
+    shops = dict(db.execute(select(Delivery.id, Delivery.pickup_name).where(Delivery.id.in_(paid_for))).all())
     return CourierWalletTransactionPage(
         items=[
             CourierWalletTransactionRead(
@@ -227,6 +229,7 @@ def wallet_transactions(db: Session, courier: Courier, *, limit: int, offset: in
                 kind=t.kind,
                 amount=round_money(t.amount),
                 delivery_id=t.delivery_id,
+                shop=shops.get(t.delivery_id),
                 note=t.title,
                 created_at=t.created_at,
             )

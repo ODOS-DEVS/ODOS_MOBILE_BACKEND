@@ -196,6 +196,8 @@ def test_one_rider_one_code_one_visit(db, basket, road, client_as):  # noqa: F81
     assert order.status == "delivered" and {p.delivery_status for p in order.packages} == {"delivered"}
     assert road.now() is None
     assert _paid(db, road.rider) == trip.rider_pay_amount
+    parts = [t for t in road.as_rider("get", "/wallet/transactions").json()["items"] if t["kind"] == "delivery_settlement"]
+    assert len({t["shop"] for t in parts}) == len(parts) == 2, "the two parts say which shop each is for"
     db.refresh(road.rider)
     assert road.rider.total_deliveries == 1, "one door is one delivery"
     db.refresh(trip)
