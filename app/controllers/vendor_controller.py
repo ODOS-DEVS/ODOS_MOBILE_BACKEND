@@ -19,6 +19,7 @@ from app.core.auth import require_admin
 from app.core.config import settings
 from app.core.person_name import clean_person_name
 from app.core.phone import extract_phone_digits, normalize_ghana_phone
+from app.core.place_name import clean_place_name
 from app.core.product_taxonomy import resolve_product_taxonomy
 from app.models import (
     Market,
@@ -899,6 +900,13 @@ def _application_text(value: str, missing: str) -> str:
     return text
 
 
+def _town(value: str) -> str:
+    try:
+        return clean_place_name(value)
+    except ValueError as problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(problem)) from problem
+
+
 async def submit_vendor_application(
     db: Session,
     user: User,
@@ -957,7 +965,7 @@ async def submit_vendor_application(
     business_name = _application_text(business_name, "Enter your business name.")
     store_name = _application_text(store_name, "Enter the name customers will see.")
     region = _application_text(region, "Choose your region.")
-    city = _application_text(city, "Enter your city or town.")
+    city = _town(city)
     if len(business_description.strip()) < 20:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -3174,7 +3182,10 @@ async def update_vendor_store(
     store.whatsapp_url = whatsapp_url.strip() if whatsapp_url else None
     store.website_url = website_url.strip() if website_url else None
     store.region = _shop_text(region, 2, "Choose your region.")
-    store.city = _shop_text(city, 2, "Choose your city or town.")
+    # A town saved before this rule must not stop the shop's other settings from saving.
+    town = _shop_text(city, 2, "Choose your city or town.")
+    if town != store.city:
+        store.city = _town(town)
     if is_on_vacation is not None:
         store.is_on_vacation = is_on_vacation
     store.vacation_message = vacation_message.strip() if vacation_message else None

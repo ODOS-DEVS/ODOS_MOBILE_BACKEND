@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
+from app.core.place_name import refuse_link
 from app.services.image_host_policy import validate_image_url
 
 
@@ -90,6 +91,11 @@ class OrderCreate(BaseModel):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
+
+    @field_validator("address_city")
+    @classmethod
+    def check_town(cls, value: str) -> str:
+        return refuse_link(value)
 
     @field_validator("address_region")
     @classmethod

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from app.core.password_policy import PasswordRejected, validate_password
 from app.core.person_name import clean_person_name, holds_a_link
 from app.core.phone import is_valid_ghana_phone, normalize_ghana_phone
+from app.core.place_name import clean_place_name
 from app.models import UserRole, VendorStatus
 
 
@@ -353,6 +354,13 @@ class UserUpdate(BaseModel):
         if len(re.findall(r"[^\W\d_]", cleaned, flags=re.UNICODE)) < 2:
             raise ValueError("Enter a real town or region name.")
         return cleaned
+
+    @field_validator("city")
+    @classmethod
+    def check_city(cls, value: str | None) -> str | None:
+        return None if value is None else clean_place_name(value)
+
+
 class UserRead(BaseModel):
     id: uuid.UUID
     full_name: str

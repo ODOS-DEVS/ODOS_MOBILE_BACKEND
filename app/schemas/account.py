@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.ghana_regions import require_ghana_region
+from app.core.place_name import clean_place_name, refuse_link
 
 
 class AddressCreate(BaseModel):
@@ -50,6 +51,16 @@ class AddressCreate(BaseModel):
         if len(cleaned) < 4:
             raise ValueError("Enter a valid GhanaPost GPS code.")
         return cleaned
+
+    @field_validator("city")
+    @classmethod
+    def check_city(cls, value: str | None) -> str | None:
+        return None if value is None else clean_place_name(value)
+
+    @field_validator("area")
+    @classmethod
+    def check_area(cls, value: str | None) -> str | None:
+        return None if value is None else refuse_link(value)
 
     @field_validator("region")
     @classmethod
@@ -113,6 +124,16 @@ class AddressUpdate(BaseModel):
             return value
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("city")
+    @classmethod
+    def check_city(cls, value: str | None) -> str | None:
+        return None if value is None else clean_place_name(value)
+
+    @field_validator("area")
+    @classmethod
+    def check_area(cls, value: str | None) -> str | None:
+        return None if value is None else refuse_link(value)
 
     @field_validator("region")
     @classmethod
