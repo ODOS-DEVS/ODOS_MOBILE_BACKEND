@@ -22,6 +22,8 @@ from app.schemas.support_email import (
     SupportEmailSetAsideUpdate,
     SupportEmailStatusUpdate,
     SupportEmailThreadRead,
+    SupportSavedReplyRead,
+    SupportSavedReplyWrite,
 )
 
 router = APIRouter(prefix="/admin/support-emails", tags=["support-email"])
@@ -41,6 +43,26 @@ def list_support_emails(_: Reader, db: Db, q: Annotated[str | None, Query(max_le
 def get_support_desk(_: Reader, db: Db):
     """Who is on the desk, how fast email is answered, and whether it is still arriving."""
     return ctl.desk(db)
+
+
+@router.get("/saved-replies", response_model=list[SupportSavedReplyRead])
+def list_saved_replies(_: Reader, db: Db):
+    return ctl.list_saved_replies(db)
+
+
+@router.post("/saved-replies", response_model=SupportSavedReplyRead, status_code=201)
+def add_saved_reply(payload: SupportSavedReplyWrite, admin: Responder, db: Db):
+    return ctl.save_reply(db, admin, payload)
+
+
+@router.put("/saved-replies/{reply_id}", response_model=SupportSavedReplyRead)
+def change_saved_reply(reply_id: uuid.UUID, payload: SupportSavedReplyWrite, admin: Responder, db: Db):
+    return ctl.save_reply(db, admin, payload, reply_id)
+
+
+@router.delete("/saved-replies/{reply_id}", status_code=204)
+def delete_saved_reply(reply_id: uuid.UUID, admin: Responder, db: Db):
+    ctl.delete_saved_reply(db, admin, reply_id)
 
 
 @router.get("/attachments/{attachment_id}")

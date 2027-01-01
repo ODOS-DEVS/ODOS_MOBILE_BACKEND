@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 
 class SupportEmailThreadRead(BaseModel):
@@ -131,3 +131,14 @@ class SupportDeskRead(BaseModel):
     typical_reply_seconds: int | None = None
     oldest_waiting_since: datetime | None = None
     mailbox: SupportMailboxRead
+
+
+class SupportSavedReplyWrite(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5_000)]
+
+
+class SupportSavedReplyRead(SupportSavedReplyWrite):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID

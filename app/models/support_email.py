@@ -134,6 +134,20 @@ class SupportEmailAttachment(Base):
     message: Mapped[SupportEmailMessage] = relationship(back_populates="attachments")
 
 
+class SupportSavedReply(Base):
+    """A reply the team keeps to use again, in chats and emails."""
+
+    __tablename__ = "support_saved_replies"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(80), nullable=False)
+    #: {name} stands for the customer's first name.
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class SupportMailboxFolder(Base):
     """How far the support mailbox has been read, and whether it still can be."""
 

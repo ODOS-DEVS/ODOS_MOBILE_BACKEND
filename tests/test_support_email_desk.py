@@ -682,9 +682,12 @@ def test_every_door_is_shut_to_people_outside_the_desk(db):
         ("patch", f"{base}/{thread.id}/status", {"json": {"status": "resolved"}}),
         ("post", f"{base}/{thread.id}/assign", {"json": {"admin_user_id": str(any_id)}}),
         ("patch", f"{base}/{thread.id}/spam", {"json": {"spam": True}}),
+        ("get", f"{base}/saved-replies", {}), ("post", f"{base}/saved-replies", {"json": {"title": "a", "body": "b"}}),
+        ("put", f"{base}/saved-replies/{any_id}", {"json": {"title": "a", "body": "b"}}),
+        ("delete", f"{base}/saved-replies/{any_id}", {}),
     ]
-    paths = {route.path for route in app.routes if route.path.startswith("/api/admin/support-emails")}
-    assert len(paths) == len(calls), "a new door needs a line here"
+    doors = [route for route in app.routes if route.path.startswith("/api/admin/support-emails")]
+    assert len(doors) == len(calls), "a new door needs a line here"
     for outsider in (_person(db), _admin(db, "inventory")):
         client = _client(db, outsider)
         assert [getattr(client, method)(url, **kw).status_code for method, url, kw in calls] == [403] * len(calls)
@@ -705,3 +708,17 @@ def test_a_reply_with_a_file_over_http(db, sent, storage):
     assert served.content == b"%PDF-1"
     assert served.headers["x-content-type-options"] == "nosniff"
     assert re.match(r"inline; filename\*=UTF-8''caf%C3%A9", served.headers["content-disposition"])
+
+
+def test_saved_replies_are_shared_by_the_team(db):
+    base = "/api/admin/support-emails/saved-replies"
+    client = _client(db, _admin(db))
+    assert "Ask for the order number" in [reply["title"] for reply in client.get(base).json()]
+    added = client.post(base, json={"title": " Late  rider ", "body": "Hello {name},\n\nSorry."}).json()
+    assert (added["title"], added["body"]) == ("Late rider", "Hello {name},\n\nSorry.")
+    assert client.put(f"{base}/{added['id']}", json={"title": "Late", "body": "x"}).json()["title"] == "Late"
+    client = _client(db, _admin(db))
+    assert added["id"] in [reply["id"] for reply in client.get(base).json()], "a colleague sees it too"
+    assert client.delete(f"{base}/{added['id']}").status_code == 204
+    assert client.delete(f"{base}/{added['id']}").status_code == 404
+    assert client.post(base, json={"title": "  ", "body": "x"}).status_code == 422
