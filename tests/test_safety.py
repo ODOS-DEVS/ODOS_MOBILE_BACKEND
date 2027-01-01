@@ -259,6 +259,22 @@ def test_service_reviews_follow_the_same_rules(api, db, make_user, service):
     assert (service.rating, service.review_count) == (3, 2)
 
 
+def test_a_reported_service_can_be_taken_down(api, db, make_user, service):
+    reader, admin = make_user(), make_user(role="admin")
+    admin.admin_permission = "super_admin"
+    service.status = "active"
+    db.flush()
+    assert _report(api, reader, "service", service.id, reason="misleading").status_code == 201
+    report = api.get("/api/admin/reports", headers=_as(admin)).json()["items"][0]
+    assert (report["target_type"], report["snapshot"]["title"]) == ("service", service.title)
+    resolve = f"/api/admin/reports/{report['id']}/resolve"
+    assert api.post(resolve, headers=_as(admin), json={"action": "hide"}).json()["status"] == "hidden"
+    db.refresh(service)
+    assert service.status == "rejected"
+    assert "after a report" in service.rejection_reason
+    assert _report(api, reader, "service", service.id).status_code == 404
+
+
 # --- Reporting ---------------------------------------------------------------
 
 

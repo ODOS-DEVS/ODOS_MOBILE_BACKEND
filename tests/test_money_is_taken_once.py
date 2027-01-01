@@ -203,6 +203,19 @@ def test_checking_an_old_payment_never_reopens_its_order(db, make_user, shop, se
     assert payment.status == "paid"
 
 
+def test_finance_hears_once_about_money_that_does_not_match(db, make_user, shop, monkeypatch):
+    _, product = shop
+    order, payment = _open_checkout(db, make_user(), _basket([(product(), 690.0, 1)]))
+    said = []
+    monkeypatch.setattr(payments, "notify_admins_by_sms", lambda _db, **told: said.append(told))
+    for _ in range(2):
+        _answer(db, payment, "success", 100)
+    assert order.payment_status == "failed"
+    assert len(said) == 1
+    assert order.order_number in said[0]["message"]
+    assert "1.00" in said[0]["message"]
+
+
 def test_the_order_says_what_the_shop_sells(db, make_user, shop):
     _, product = shop
     lamp = product()

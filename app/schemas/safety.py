@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-ReportTarget = Literal["chat_message", "chat_thread", "review", "service_review", "store", "product"]
+ReportTarget = Literal["chat_message", "chat_thread", "review", "service_review", "store", "product", "service"]
 ReportReason = Literal[
     "rude", "scam", "sexual_or_violent", "misleading", "not_allowed", "private_details", "spam", "other"
 ]

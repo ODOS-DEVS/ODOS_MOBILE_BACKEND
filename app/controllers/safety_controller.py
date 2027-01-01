@@ -22,6 +22,7 @@ from app.models import (
     ContentReport,
     Product,
     Review,
+    Service,
     ServiceReview,
     Store,
     User,
@@ -136,6 +137,17 @@ def _describe_target(
             "title": store.title,
             "body": store.description,
             "images": [url for url in (store.image_url, store.image_banner_url) if url],
+        }
+
+    if target_type == "service":
+        service = db.get(Service, target_id)
+        if service is None or service.status != "active":
+            raise _gone("service")
+        return service.vendor_user_id, service.store_id, {
+            "title": service.title,
+            "body": service.description or service.summary,
+            "price": float(service.base_price),
+            "images": [image.image_url for image in service.images if image.image_url],
         }
 
     product = db.get(Product, target_id)
@@ -342,6 +354,7 @@ def _set_hidden(db: Session, admin: User, report: ContentReport, hidden: bool) -
     already deleted needs nothing more."""
     from app.controllers.admin.commerce import moderate_admin_review
     from app.controllers.admin.products import update_admin_product_status
+    from app.controllers.admin.services import set_service_admin_status
     from app.controllers.service_controller import recompute_service_review_metrics
 
     if report.target_type == "review":
@@ -375,6 +388,20 @@ def _set_hidden(db: Session, admin: User, report: ContentReport, hidden: bool) -
         if db.get(Product, report.target_id):
             update_admin_product_status(
                 db, admin, report.target_id, AdminProductStatusUpdate(status="hidden")
+            )
+    elif report.target_type == "service":
+        if not has_any_permission(db, admin, ["services.moderate"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Hiding a service needs the Moderate services permission.",
+            )
+        if db.get(Service, report.target_id):
+            # Sent back, not paused: a paused service can be switched on again by its provider.
+            set_service_admin_status(
+                db,
+                report.target_id,
+                "rejected",
+                reason="ODOS took this service down after a report. Correct it, then send it for review again.",
             )
     else:
         raise HTTPException(
