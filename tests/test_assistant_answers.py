@@ -112,6 +112,13 @@ def test_two_are_set_side_by_side(db, shop):
     assert ask(db, "how much is the second one", shown=[small.id, big.id]).reply == "It costs **GH₵80**."
 
 
+def test_two_names_for_one_product_still_compare_two(db, shop):
+    both = shop.stock("Zorblat Mirror Black and Gold", 50, rating=5)
+    plain = shop.stock("Zorblat Mirror Gold", 80, rating=1)
+    found = ask(db, "compare black zorblat and gold zorblat")
+    assert found.comparison.product_ids == [both.id, plain.id]
+
+
 def test_questions_about_the_product_on_the_screen(db, shop):
     product = shop.stock("Zorblat Gown", 50, stock=3, size_options=["S", "M"], color_options=["Blue"], is_returnable=False)
     about = {"type": "product", "product_id": product.id, "store_id": shop.id}
