@@ -88,6 +88,8 @@ from app.controllers.vendor_fleet_controller import (
 )
 from app.controllers.wallet_controller import (
     _serialize_vendor_withdrawal_request as serialize_withdrawal_request,
+)
+from app.controllers.wallet_controller import (
     create_vendor_withdrawal_request,
     fetch_vendor_wallet,
     list_vendor_payout_institutions,

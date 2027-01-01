@@ -10,7 +10,6 @@ from app.core.phone import is_valid_ghana_phone, normalize_ghana_phone
 from app.core.place_name import clean_place_name
 from app.models import UserRole, VendorStatus
 
-
 EARLIEST_BIRTH_YEAR = 1900
 
 
@@ -306,7 +305,7 @@ class UserUpdate(BaseModel):
     @field_validator("date_of_birth")
     @classmethod
     def check_birth_date(cls, value: date | None) -> date | None:
-        if value and not (EARLIEST_BIRTH_YEAR <= value.year and value <= date.today()):
+        if value and not (value.year >= EARLIEST_BIRTH_YEAR and value <= date.today()):
             raise ValueError("Enter your real date of birth.")
         return value
 

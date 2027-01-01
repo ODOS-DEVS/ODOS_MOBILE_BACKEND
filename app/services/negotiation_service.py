@@ -297,4 +297,6 @@ def retake_agreements_for_paid_order(db: Session, order) -> bool:
             )
         ).all()
     )
-    return all([take_agreement(db, order, one, honour_lapsed=True) for one in sorted(wanted - held)])
+    # Every one is taken, also after one fails: `all` on its own would stop there.
+    taken = [take_agreement(db, order, one, honour_lapsed=True) for one in sorted(wanted - held)]
+    return all(taken)
