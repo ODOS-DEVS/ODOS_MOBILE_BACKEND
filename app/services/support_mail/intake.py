@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -30,13 +31,15 @@ from app.models.support_email import (
 from app.models.user import User
 from app.services.email_design import support_email
 from app.services.image_validation import safe_upload_filename
-from app.services.media_service import store_private_file
+from app.services.media_service import remove_private_document, store_private_file
 from app.services.support_desk import admin_for_new_thread, can_answer
-from app.services.support_mail.parsing import IncomingAttachment, IncomingEmail, one_line, plain_subject
+from app.services.support_mail.parsing import IncomingEmail, one_line, plain_subject
 
 logger = logging.getLogger(__name__)
 
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+#: The rest are listed, and are in Gmail.
+MAX_FILES_KEPT = 20
 #: A new email with the same subject joins the last conversation within this time.
 SAME_SUBJECT_WITHIN = timedelta(days=30)
 ATTACHMENT_FOLDER = "support/email"
@@ -60,7 +63,8 @@ def store_email(
 ) -> SupportEmailThread | None:
     """The conversation this email changed, or None when there was nothing to do.
 
-    The caller commits.
+    Its files are kept first, with `keep_files`, because that is slow and this
+    holds the conversation still. The caller commits.
     """
     known = db.scalar(select(SupportEmailMessage).where(SupportEmailMessage.message_id == mail.message_id))
     if known:
@@ -75,7 +79,7 @@ def store_email(
         return None
     in_spam = in_spam or (from_us and not outbound)
     others = [address for address in mail.recipients if address not in ours]
-    if not mail.from_email or (outbound and not others):
+    if outbound and not others:
         return None
 
     customer_email = others[0] if outbound else mail.from_email
@@ -88,13 +92,17 @@ def store_email(
         thread = SupportEmailThread(
             subject=mail.subject,
             customer_email=customer_email,
-            customer_name=mail.from_name,
+            customer_name=mail.from_name or (None if customer_email else "Unknown sender"),
             customer_user_id=account.id if account else None,
             set_aside=SPAM if in_spam else AUTOMATIC if mail.automatic else None,
             unread_count=0,
+            message_count=0,
             last_message_at=received_at,
         )
         db.add(thread)
+    elif in_spam and not thread.set_aside and mail.sender_confirmed and mail.from_email == thread.customer_email:
+        # Gmail's spam filter caught somebody we are already talking to.
+        in_spam = False
 
     message = SupportEmailMessage(
         thread=thread,
@@ -109,13 +117,31 @@ def store_email(
         quoted=mail.quoted,
         sender_confirmed=None if outbound else mail.sender_confirmed,
         delivery=SENT if outbound else None,
+        in_spam=in_spam,
         sent_at=received_at,
     )
-    message.attachments = [_keep(position, file) for position, file in enumerate(mail.attachments)]
+    message.attachments = [
+        SupportEmailAttachment(
+            position=position,
+            filename=file.filename,
+            content_type=file.content_type,
+            size=len(file.data),
+            storage_key=file.storage_key,
+        )
+        for position, file in enumerate(mail.attachments)
+    ]
     db.add(message)
+    thread.message_count += 1
 
     if outbound:
-        mark_answered(thread, message)
+        # Read after an email the customer wrote later, it doesn't answer that one.
+        later = select(func.min(SupportEmailMessage.sent_at), func.count()).where(
+            SupportEmailMessage.thread_id == thread.id,
+            SupportEmailMessage.direction == INBOUND,
+            SupportEmailMessage.sent_at > received_at,
+        )
+        since, unanswered = db.execute(later).one()
+        mark_answered(thread, message, waiting_since=since, unanswered=unanswered)
     else:
         _mark_received(db, thread, message, automatic=mail.automatic, in_spam=in_spam)
     db.flush()
@@ -136,6 +162,8 @@ def _find_thread(
         )
         if thread:
             return thread
+    if not customer_email:
+        return None
     recent = db.scalars(
         select(SupportEmailThread)
         .where(
@@ -179,25 +207,46 @@ def touch(thread: SupportEmailThread, message: SupportEmailMessage) -> None:
     thread.last_message_text = words or ("Sent a file" if message.attachments else "")
 
 
-def mark_answered(thread: SupportEmailThread, message: SupportEmailMessage) -> None:
-    """A reply reached the customer: how long they waited, and that they no longer are."""
+def mark_answered(
+    thread: SupportEmailThread,
+    message: SupportEmailMessage,
+    *,
+    waiting_since: datetime | None = None,
+    unanswered: int = 0,
+) -> None:
+    """A reply reached the customer: how long they waited, and that they no longer are.
+
+    Unless they have written again since, which the reply could not have answered.
+    """
     if thread.waiting_since:
         message.answered_after_seconds = max(0, int((message.sent_at - thread.waiting_since).total_seconds()))
     touch(thread, message)
-    thread.status = WAITING_ON_CUSTOMER
+    thread.status = WAITING_ON_ADMIN if unanswered else WAITING_ON_CUSTOMER
     thread.set_aside = None
-    thread.waiting_since = None
+    thread.waiting_since = waiting_since
     thread.resolved_at = None
-    thread.unread_count = 0
+    thread.unread_count = unanswered
 
 
 def _taken_out_of_spam(db: Session, message: SupportEmailMessage, in_spam: bool) -> SupportEmailThread | None:
     """Somebody pressed "Not spam" in Gmail, so the same email came back in the inbox."""
-    thread = message.thread
-    if in_spam or thread.set_aside != SPAM:
+    if in_spam or not message.in_spam:
         return None
-    return_to_queue(db, thread, thread.last_message_at)
+    message.in_spam = False
+    thread = _locked(db, message.thread_id)
+    thread.unread_count = max(0, thread.unread_count - 1)  # Counted when it first came.
+    _mark_received(db, thread, message, automatic=False, in_spam=False)
+    db.flush()
     return thread
+
+
+def _locked(db: Session, thread_id: uuid.UUID) -> SupportEmailThread:
+    return db.scalars(
+        select(SupportEmailThread)
+        .where(SupportEmailThread.id == thread_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
 
 
 def return_to_queue(db: Session, thread: SupportEmailThread, now: datetime) -> None:
@@ -212,20 +261,26 @@ def private_filename(name: str) -> str:
     return safe_upload_filename(name, extension)
 
 
-def _keep(position: int, file: IncomingAttachment) -> SupportEmailAttachment:
+def is_stored(db: Session, message_id: str) -> bool:
+    return db.scalar(select(SupportEmailMessage.id).where(SupportEmailMessage.message_id == message_id)) is not None
+
+
+def keep_files(mail: IncomingEmail) -> None:
     """A file we can't keep is still listed, and is still in Gmail."""
-    key = None
-    if len(file.data) <= MAX_ATTACHMENT_BYTES:
+    for file in mail.attachments[:MAX_FILES_KEPT]:
+        if len(file.data) > MAX_ATTACHMENT_BYTES:
+            continue
         try:
-            key = asyncio.run(
+            file.storage_key = asyncio.run(
                 store_private_file(file.data, private_filename(file.filename), file.content_type, ATTACHMENT_FOLDER)
             )
         except Exception as exc:
             logger.warning("A support email attachment could not be stored (%s)", type(exc).__name__)
-    return SupportEmailAttachment(
-        position=position,
-        filename=file.filename,
-        content_type=file.content_type,
-        size=len(file.data),
-        storage_key=key,
-    )
+
+
+def discard_files(mail: IncomingEmail) -> None:
+    """The email wasn't stored after all, so nothing would ever point at its files."""
+    for file in mail.attachments:
+        if file.storage_key:
+            remove_private_document(file.storage_key)
+            file.storage_key = None

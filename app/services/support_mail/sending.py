@@ -7,6 +7,8 @@ import re
 import smtplib
 import ssl
 from dataclasses import dataclass, field
+from email import policy
+from email.headerregistry import HeaderRegistry, UnstructuredHeader
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 from html import escape
@@ -92,15 +94,31 @@ def send(mail: OutgoingEmail) -> str:
     raise NotSent("Sending email isn't set up on this server.")
 
 
+class _MessageIds(UnstructuredHeader):
+    """One Message-ID to a line. Python encodes any longer than 78 characters, as Outlook's
+    are, and then no mail app recognises the conversation."""
+
+    def fold(self, *, policy: policy.EmailPolicy) -> str:
+        return f"{self.name}: " + f"{policy.linesep} ".join(str(self).split()) + policy.linesep
+
+
+_HEADERS = HeaderRegistry()
+for _name in ("in-reply-to", "references"):
+    _HEADERS.map_to_type(_name, _MessageIds)
+_POLICY = policy.SMTP.clone(header_factory=_HEADERS)
+
+
 def as_message(mail: OutgoingEmail) -> EmailMessage:
-    message = EmailMessage()
+    message = EmailMessage(policy=_POLICY)
     message["From"] = formataddr((SENDER_NAME, support_email()))
     message["To"] = formataddr((mail.to_name or "", mail.to_email))
     message["Subject"] = mail.subject
     message["Message-ID"] = mail.message_id
     if mail.answers:
-        message["In-Reply-To"] = mail.answers
-        message["References"] = " ".join(dict.fromkeys([*mail.references[-20:], mail.answers]))
+        earlier = [reference for reference in (*mail.references[-20:], mail.answers) if reference.isascii()]
+        if mail.answers.isascii():
+            message["In-Reply-To"] = mail.answers
+        message["References"] = " ".join(dict.fromkeys(earlier))
     message.set_content(mail.text)
     message.add_alternative(mail.html, subtype="html")
     for filename, content_type, data in mail.files:

@@ -94,15 +94,17 @@ def _mail(body="Where is it?", *, sender="ama@example.com", subject="Where is my
 
 
 def _arrive(db, mail=None, at=NOW, **extra):
-    thread = intake.store_email(db, mail or _mail(), received_at=at, **extra)
+    mail = mail or _mail()
+    intake.keep_files(mail)
+    thread = intake.store_email(db, mail, received_at=at, **extra)
     db.flush()
     return thread
 
 
 def _reply(db, admin, thread, body="It is on its way.", *, key=None, seen=None, files=()):
-    newest = ctl._detail(db, admin, thread).messages[-1].id
+    seen = thread.message_count if seen is None else seen
     return ctl.reply(
-        db, admin, thread.id, body=body, client_key=key or uuid.uuid4().hex, seen_message_id=seen or newest,
+        db, admin, thread.id, body=body, client_key=key or uuid.uuid4().hex, seen_count=seen,
         files=[UploadFile(io.BytesIO(data), filename=name) for name, data in files],
     )
 
@@ -229,7 +231,7 @@ def test_files_are_kept_privately_and_a_failure_loses_nothing(db, storage, monke
         raise HTTPException(status_code=502)
 
     monkeypatch.setattr(intake, "store_private_file", down)
-    thread = _arrive(db, _mail(sender="b@example.com", attachments=files[:1]))
+    thread = _arrive(db, _mail(sender="b@example.com", attachments=[IncomingAttachment("photo.png", "image/png", PNG)]))
     assert ctl._detail(db, _admin(db), thread).messages[0].attachments[0].available is False
 
 
@@ -331,10 +333,79 @@ def test_pressing_send_twice_sends_once(db, sent):
 
 def test_two_people_cannot_answer_the_same_email(db, sent):
     thread = _arrive(db)
-    seen = ctl._detail(db, _admin(db), thread).messages[-1].id
+    seen = thread.message_count
     _reply(db, _admin(db), thread, seen=seen)
     assert _refused(_reply, db, _admin(db), thread, seen=seen) == 409
     assert len(sent) == 1
+
+
+def test_an_email_read_late_is_never_taken_for_answered(db, sent):
+    """Written before our reply, but only read from Gmail after it."""
+    now = datetime.now(UTC)
+    thread, admin = _arrive(db, at=now - timedelta(hours=1)), _admin(db)
+    _reply(db, admin, thread)
+    on_screen = thread.message_count
+    _arrive(db, _mail("Wait, wrong address!"), at=now - timedelta(seconds=30))
+    db.commit()
+    assert (thread.status, thread.unread_count) == ("waiting_on_admin", 1)
+    assert _refused(_reply, db, admin, thread, seen=on_screen) == 409
+    assert thread.status == "waiting_on_admin" and len(sent) == 1
+
+
+def test_an_answer_from_gmail_read_late_does_not_answer_a_newer_email(db):
+    first = _mail()
+    thread = _arrive(db, first)
+    later = NOW + timedelta(minutes=9)
+    _arrive(db, _mail("And another thing"), at=later)
+    from_gmail = _mail("Yes", sender="support@odos.market", recipients=["ama@example.com"], references=[first.message_id])
+    _arrive(db, from_gmail, at=NOW + timedelta(minutes=5))
+    assert (thread.status, thread.waiting_since, thread.unread_count) == ("waiting_on_admin", later, 1)
+
+
+def test_a_changed_reply_is_not_mistaken_for_the_one_that_went(db, sent):
+    thread, admin = _arrive(db), _admin(db)
+    _reply(db, admin, thread, "First", key="same-key-1")
+    assert _refused(_reply, db, admin, thread, "Changed", key="same-key-1") == 409
+    other = _arrive(db, _mail(sender="kofi@example.com"))
+    assert _refused(_reply, db, admin, other, "First", key="same-key-1") == 409
+    assert len(sent) == 1
+
+
+def test_sending_again_needs_the_newest_email_in_view(db, monkeypatch):
+    def refuse(_mail):
+        raise sending.NotSent("No.")
+
+    monkeypatch.setattr(sending, "send", refuse)
+    thread, admin = _arrive(db), _admin(db)
+    failed = _reply(db, admin, thread).messages[-1]
+    _arrive(db, _mail("Forget it, I found it"), at=datetime.now(UTC))
+    assert _refused(ctl.send_again, db, admin, thread.id, failed.id, seen_count=2) == 409
+
+
+def test_a_known_customer_in_gmails_spam_still_waits_on_us(db, sent):
+    thread = _arrive(db)
+    _reply(db, _admin(db), thread)
+    _arrive(db, _mail("Hello?", sender_confirmed=True), at=datetime.now(UTC), in_spam=True)
+    assert (thread.status, thread.set_aside) == ("waiting_on_admin", None)
+
+
+def test_an_unproven_email_in_spam_waits_once_gmail_is_told_it_is_not(db, sent):
+    thread = _arrive(db)
+    _reply(db, _admin(db), thread)
+    mail = _mail("Hello?", sender_confirmed=False)
+    _arrive(db, mail, at=datetime.now(UTC), in_spam=True)
+    assert (thread.status, thread.unread_count) == ("waiting_on_customer", 1)
+    _arrive(db, mail)
+    assert (thread.status, thread.unread_count) == ("waiting_on_admin", 1)
+    assert _arrive(db, mail) is None
+
+
+def test_an_email_with_no_sender_is_listed_but_cannot_be_answered(db, sent):
+    thread = _arrive(db, _mail(sender="", from_name=None))
+    assert thread.customer_name == "Unknown sender" and thread.status == "waiting_on_admin"
+    assert _arrive(db, _mail(sender="", from_name=None)).id != thread.id, "two strangers are not one person"
+    assert ctl._detail(db, _admin(db), thread).earlier == []
+    assert _refused(_reply, db, _admin(db), thread) == 400
 
 
 @pytest.mark.parametrize("error, state", [(sending.NotSent("No."), "failed"), (sending.MayHaveBeenSent(), "unconfirmed"),
@@ -354,10 +425,10 @@ def test_a_reply_that_did_not_go_keeps_the_customer_waiting_and_can_go_again(db,
     failed = detail.messages[-1]
     assert failed.delivery == state and failed.delivery_problem
     assert detail.thread.status == "waiting_on_admin"
-    again = ctl.send_again(db, admin, thread.id, failed.id)
+    again = ctl.send_again(db, admin, thread.id, failed.id, seen_count=2)
     assert (again.messages[-1].delivery, again.thread.status) == ("sent", "waiting_on_customer")
     assert box[0].message_id == box[1].message_id, "the customer's inbox can spot the copy"
-    ctl.send_again(db, admin, thread.id, failed.id)
+    ctl.send_again(db, admin, thread.id, failed.id, seen_count=2)
     assert len(box) == 2, "one that arrived is not sent again"
 
 
@@ -451,6 +522,16 @@ def test_smtp_failures_say_whether_it_may_have_gone(monkeypatch, step, error, ex
     monkeypatch.setattr(smtplib, "SMTP", type("Broken", (_Smtp,), {"fails": {step: error}}))
     with pytest.raises(expected):
         sending.send(_outgoing())
+
+
+def test_long_message_ids_reach_the_customer_as_they_are():
+    """Outlook's run to 80 characters, and Python encodes anything that long."""
+    ids = [f"<{letter * 76}@outlook.example.com>" for letter in "ab"]
+    raw = sending.as_message(_outgoing(answers=ids[1], references=ids * 12)).as_bytes()
+    head = raw.split(b"\r\n\r\n")[0].decode()
+    assert f"In-Reply-To: {ids[1]}\r\n" in head and "=?utf-8?q?=3C" not in head
+    assert head.split("References: ")[1].split("\r\n")[:2] == [ids[0], f" {ids[1]}"]
+    assert max(map(len, raw.split(b"\r\n"))) < 998
 
 
 def test_smtp_sends_a_proper_answer(monkeypatch):
@@ -562,6 +643,18 @@ def test_deleting_an_account_takes_the_person_out_of_their_emails(db, storage):
     assert message.body == "Where is it?"
 
 
+@pytest.mark.parametrize("proven", [True, False])
+def test_deleting_an_account_finds_what_they_wrote_before_joining_only_if_the_address_is_theirs(db, proven):
+    thread = _arrive(db)
+    assert thread.customer_user_id is None
+    customer = _person(db, email="ama@example.com")
+    customer.is_verified = proven
+    db.flush()
+    delete_account(db, customer)
+    db.expire_all()
+    assert (db.get(SupportEmailThread, thread.id).customer_email != "ama@example.com") is proven
+
+
 # --- Over HTTP ---------------------------------------------------------------
 
 
@@ -584,8 +677,8 @@ def test_every_door_is_shut_to_people_outside_the_desk(db):
     calls = [
         ("get", base, {}), ("get", f"{base}/desk", {}), ("get", f"{base}/{thread.id}", {}),
         ("get", f"{base}/attachments/{any_id}", {}),
-        ("post", f"{base}/{thread.id}/reply", {"data": {"body": "x", "client_key": "12345678", "seen_message_id": str(any_id)}}),
-        ("post", f"{base}/{thread.id}/messages/{any_id}/send-again", {}),
+        ("post", f"{base}/{thread.id}/reply", {"data": {"body": "x", "client_key": "12345678", "seen_count": 1}}),
+        ("post", f"{base}/{thread.id}/messages/{any_id}/send-again", {"json": {"seen_count": 1}}),
         ("patch", f"{base}/{thread.id}/status", {"json": {"status": "resolved"}}),
         ("post", f"{base}/{thread.id}/assign", {"json": {"admin_user_id": str(any_id)}}),
         ("patch", f"{base}/{thread.id}/spam", {"json": {"spam": True}}),
@@ -600,10 +693,10 @@ def test_every_door_is_shut_to_people_outside_the_desk(db):
 def test_a_reply_with_a_file_over_http(db, sent, storage):
     thread, admin = _arrive(db), _admin(db)
     client = _client(db, admin)
-    newest = client.get(f"/api/admin/support-emails/{thread.id}").json()["messages"][-1]["id"]
+    seen = client.get(f"/api/admin/support-emails/{thread.id}").json()["thread"]["message_count"]
     answer = client.post(
         f"/api/admin/support-emails/{thread.id}/reply",
-        data={"body": "Here", "client_key": "abcdefgh1", "seen_message_id": newest},
+        data={"body": "Here", "client_key": "abcdefgh1", "seen_count": seen},
         files=[("files", ("café receipt.pdf", b"%PDF-1", "application/pdf"))],
     )
     assert answer.status_code == 200, answer.text

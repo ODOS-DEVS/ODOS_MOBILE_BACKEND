@@ -205,7 +205,7 @@ def reply(
     *,
     body: str,
     client_key: str,
-    seen_message_id: uuid.UUID,
+    seen_count: int,
     files: list[UploadFile],
 ) -> SupportEmailDetailRead:
     words = clean(body).strip()
@@ -216,14 +216,21 @@ def reply(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"That reply is too long. Keep it under {MAX_REPLY_CHARS:,} characters.",
         )
-    if _already_sent(db, client_key):
+    names = [one_line(file.filename or "", 200) or "file" for file in files]
+    if _already_sent(db, client_key, thread_id, words, names):
         return _detail(db, user, _load(db, thread_id))
-    _refuse_if_out_of_date(db, _load(db, thread_id), seen_message_id)
+    thread = _load(db, thread_id)
+    if not thread.customer_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This email came without an address to answer. Open it in the support Gmail.",
+        )
+    _refuse_if_out_of_date(db, thread, seen_count)
     attachments = _keep_files(files)
 
     # Again, now that nobody else can add to it.
     thread = _load(db, thread_id, lock=True)
-    _refuse_if_out_of_date(db, thread, seen_message_id)
+    _refuse_if_out_of_date(db, thread, seen_count)
     message = SupportEmailMessage(
         thread_id=thread.id,
         direction=OUTBOUND,
@@ -238,6 +245,7 @@ def reply(
         attachments=attachments,
     )
     db.add(message)
+    thread.message_count += 1
     if not thread.assigned_admin_user_id:
         thread.assigned_admin_user_id, thread.assigned_admin_at = user.id, message.sent_at
     try:
@@ -245,12 +253,15 @@ def reply(
     except IntegrityError:
         # The same press of Send, arriving twice at once.
         db.rollback()
+        _already_sent(db, client_key, thread_id, words, names)
         return _detail(db, user, _load(db, thread_id))
     _deliver(db, user, message.id)
     return _detail(db, user, _load(db, thread_id))
 
 
-def send_again(db: Session, user: User, thread_id: uuid.UUID, message_id: uuid.UUID) -> SupportEmailDetailRead:
+def send_again(
+    db: Session, user: User, thread_id: uuid.UUID, message_id: uuid.UUID, *, seen_count: int
+) -> SupportEmailDetailRead:
     thread = _load(db, thread_id, lock=True)
     message = db.get(SupportEmailMessage, message_id)
     if not message or message.thread_id != thread.id:
@@ -258,6 +269,7 @@ def send_again(db: Session, user: User, thread_id: uuid.UUID, message_id: uuid.U
     if _delivery_of(message) not in (FAILED, UNCONFIRMED):
         db.rollback()
         return _detail(db, user, _load(db, thread_id))
+    _refuse_if_out_of_date(db, thread, seen_count)
     message.delivery, message.delivery_problem, message.sent_at = SENDING, None, datetime.now(UTC)
     db.commit()
     _deliver(db, user, message.id)
@@ -268,12 +280,12 @@ def _deliver(db: Session, user: User, message_id: uuid.UUID) -> None:
     """Sends outside any transaction, then records what happened."""
     message = db.get(SupportEmailMessage, message_id)
     thread = message.thread
-    asked = db.scalar(
+    received = db.scalars(
         select(SupportEmailMessage)
         .where(SupportEmailMessage.thread_id == thread.id, SupportEmailMessage.direction == INBOUND)
         .order_by(SupportEmailMessage.sent_at.desc())
-        .limit(1)
-    )
+    ).all()
+    asked, answering = (received[0] if received else None), [email.id for email in received]
     subject = thread.subject or "Your message to ODOS"
     author = message.author or user
     mail = sending.OutgoingEmail(
@@ -311,18 +323,15 @@ def _deliver(db: Session, user: User, message_id: uuid.UUID) -> None:
     message.delivery, message.delivery_problem, message.message_id = outcome, problem, sent_as
     if outcome == SENT:
         message.sent_at = datetime.now(UTC)
-        newest_in = asked.sent_at if asked else None
-        later = db.scalar(
-            select(func.min(SupportEmailMessage.sent_at)).where(
+        # Anything that came in while this was on its way is still unanswered.
+        since, unanswered = db.execute(
+            select(func.min(SupportEmailMessage.sent_at), func.count()).where(
                 SupportEmailMessage.thread_id == thread_id,
                 SupportEmailMessage.direction == INBOUND,
-                SupportEmailMessage.sent_at > newest_in,
+                SupportEmailMessage.id.not_in(answering),
             )
-        ) if newest_in else None
-        mark_answered(thread, message)
-        if later:
-            # They wrote again while this was on its way, and that is still unanswered.
-            thread.status, thread.waiting_since, thread.unread_count = WAITING_ON_ADMIN, later, 1
+        ).one()
+        mark_answered(thread, message, waiting_since=since, unanswered=unanswered)
     _audit(db, user, thread, "support_email.reply", outcome=outcome)
     db.commit()
     announce(db, thread)
@@ -450,15 +459,13 @@ def _load(db: Session, thread_id: uuid.UUID, *, lock: bool = False) -> SupportEm
     return thread
 
 
-def _refuse_if_out_of_date(db: Session, thread: SupportEmailThread, seen_message_id: uuid.UUID) -> None:
-    """Two people must not answer the same email, nor anyone answer without the latest in view."""
-    newest = db.scalar(
-        select(SupportEmailMessage.id)
-        .where(SupportEmailMessage.thread_id == thread.id)
-        .order_by(SupportEmailMessage.sent_at.desc(), SupportEmailMessage.created_at.desc())
-        .limit(1)
-    )
-    if newest and newest != seen_message_id:
+def _refuse_if_out_of_date(db: Session, thread: SupportEmailThread, seen_count: int) -> None:
+    """Two people must not answer the same email, nor anyone answer without all of it in view.
+
+    Counted rather than compared by time: an email can be read here after a reply
+    that was sent later than it.
+    """
+    if thread.message_count != seen_count:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -466,8 +473,16 @@ def _refuse_if_out_of_date(db: Session, thread: SupportEmailThread, seen_message
         )
 
 
-def _already_sent(db: Session, client_key: str) -> bool:
-    return db.scalar(select(SupportEmailMessage.id).where(SupportEmailMessage.client_key == client_key)) is not None
+def _already_sent(db: Session, client_key: str, thread_id: uuid.UUID, words: str, files: list[str]) -> bool:
+    earlier = db.scalar(select(SupportEmailMessage).where(SupportEmailMessage.client_key == client_key))
+    if not earlier:
+        return False
+    if (earlier.thread_id, earlier.body, [file.filename for file in earlier.attachments]) != (thread_id, words, files):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your first version of this reply already went through. Read it before you send another.",
+        )
+    return True
 
 
 def _delivery_of(message: SupportEmailMessage) -> str | None:
@@ -501,6 +516,7 @@ def _thread_read(thread: SupportEmailThread) -> SupportEmailThreadRead:
         waiting_since=thread.waiting_since,
         resolved_at=thread.resolved_at,
         unread_count=thread.unread_count,
+        message_count=thread.message_count,
         last_message_text=thread.last_message_text,
         last_message_at=thread.last_message_at,
         created_at=thread.created_at,
@@ -549,7 +565,7 @@ def _detail(db: Session, user: User, thread: SupportEmailThread) -> SupportEmail
     ).all()
     earlier = db.scalars(
         select(SupportEmailThread)
-        .where(SupportEmailThread.customer_email == thread.customer_email, SupportEmailThread.id != thread.id)
+        .where(SupportEmailThread.customer_email == thread.customer_email, SupportEmailThread.id != thread.id, SupportEmailThread.customer_email != "")
         .order_by(SupportEmailThread.last_message_at.desc())
         .limit(5)
     ).all()

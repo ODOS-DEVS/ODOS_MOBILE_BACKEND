@@ -20,6 +20,8 @@ class SupportEmailThreadRead(BaseModel):
     waiting_since: datetime | None = None
     resolved_at: datetime | None = None
     unread_count: int = 0
+    #: Sent back with a reply, to show that all of it had been read.
+    message_count: int = 0
     last_message_text: str = ""
     last_message_at: datetime
     created_at: datetime
@@ -93,6 +95,10 @@ class SupportEmailDetailRead(BaseModel):
     customer: SupportCustomerRead | None = None
     earlier: list[SupportEmailEarlierRead] = []
     history: list[SupportEmailHistoryRead] = []
+
+
+class SupportEmailSendAgain(BaseModel):
+    seen_count: int
 
 
 class SupportEmailStatusUpdate(BaseModel):

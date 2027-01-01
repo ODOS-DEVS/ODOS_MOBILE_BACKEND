@@ -21,7 +21,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.support_email import SupportEmailThread, SupportMailboxFolder
 from app.services.email_design import support_email
-from app.services.support_mail.intake import our_addresses, store_email
+from app.services.support_mail.intake import discard_files, is_stored, keep_files, our_addresses, store_email
 from app.services.support_mail.parsing import addressed_to, parse_email, sent_by
 
 logger = logging.getLogger(__name__)
@@ -32,8 +32,8 @@ FOLDERS = {"all": rb"\All", "spam": rb"\Junk"}
 TIMEOUT_SECONDS = 30
 #: One run stops here and the next carries on, so a flood can't hold the job.
 EMAILS_PER_RUN = 50
-#: How far back the first run looks.
-FIRST_LOOK_BACK = timedelta(days=7)
+#: How far back the first run looks, and how far before the last good run if Gmail renumbers.
+LOOK_BACK = timedelta(days=7)
 #: After this many failures an email is listed by its headers alone, so it is
 #: seen by a person and does not hold up everyone who wrote after it.
 TRIES = 5
@@ -112,26 +112,30 @@ def _read_folder(
         raise MailboxProblem("Gmail wouldn't open one of its folders.")
     folder = _folder(db, name)
     validity = int((connection.response("UIDVALIDITY")[1] or [b"0"])[0] or 0)
-    if folder.uid_validity != validity:
+    if validity and folder.uid_validity != validity:
         # The numbers were reset, or this is the first run. Emails already stored are recognised.
         folder.uid_validity, folder.last_uid, folder.stuck_uid, folder.stuck_tries = validity, 0, None, 0
+    last_uid, since = folder.last_uid, (folder.checked_at or datetime.now(UTC)) - LOOK_BACK
+    db.commit()
 
-    for uid in _new_emails(connection, folder)[:EMAILS_PER_RUN]:
-        try:
-            thread = _read_email(db, connection, uid, in_spam=name == "spam", give_up=_has_failed_enough(folder, uid))
-            folder.last_uid, folder.stuck_uid, folder.stuck_tries = uid, None, 0
-            db.commit()
-        except (OSError, imaplib.IMAP4.error):
-            raise
-        except Exception as exc:
-            db.rollback()
-            logger.exception("An email to support could not be stored")
-            folder = _folder(db, name)
-            folder.uid_validity = validity
+    for uid in _new_emails(connection, last_uid, since)[:EMAILS_PER_RUN]:
+        give_up = _has_failed_enough(folder, uid)
+        db.commit()  # Gmail can be slow, and a database connection is scarce.
+        thread = None
+        raw, received_at = _take(connection, uid, headers_only=give_up)
+        if raw is not None:
+            # Counted before it is tried, so an email that kills this process is given up on too.
             folder.stuck_tries = folder.stuck_tries + 1 if folder.stuck_uid == uid else 1
             folder.stuck_uid = uid
             db.commit()
-            raise MailboxProblem("A new email couldn't be stored. It will be tried again.") from exc
+            try:
+                thread = _store(db, raw, received_at, in_spam=name == "spam", headers_only=give_up)
+            except Exception as exc:
+                db.rollback()
+                logger.exception("An email to support could not be stored")
+                raise MailboxProblem("A new email couldn't be stored. It will be tried again.") from exc
+        folder.last_uid, folder.stuck_uid, folder.stuck_tries = uid, None, 0
+        db.commit()
         if thread is not None:
             _announce(db, thread)
     folder.checked_at, folder.problem, folder.problem_since = datetime.now(UTC), None, None
@@ -142,11 +146,10 @@ def _has_failed_enough(folder: SupportMailboxFolder, uid: int) -> bool:
     return folder.stuck_uid == uid and folder.stuck_tries >= TRIES
 
 
-def _new_emails(connection: imaplib.IMAP4, folder: SupportMailboxFolder) -> list[int]:
-    if folder.last_uid:
-        criteria = f"UID {folder.last_uid + 1}:*"
+def _new_emails(connection: imaplib.IMAP4, last_uid: int, since: datetime) -> list[int]:
+    if last_uid:
+        criteria = f"UID {last_uid + 1}:*"
     else:
-        since = datetime.now(UTC) - FIRST_LOOK_BACK
         month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][since.month - 1]
         criteria = f"SINCE {since.day:02d}-{month}-{since.year}"
     ok, found = connection.uid("SEARCH", None, criteria)
@@ -154,28 +157,37 @@ def _new_emails(connection: imaplib.IMAP4, folder: SupportMailboxFolder) -> list
         raise MailboxProblem("Gmail wouldn't list the new emails.")
     numbers = sorted(int(number) for number in (found[0] or b"").split())
     # "5:*" answers with the newest email even when that is number 4.
-    return [number for number in numbers if number > folder.last_uid]
+    return [number for number in numbers if number > last_uid]
 
 
-def _read_email(
-    db: Session, connection: imaplib.IMAP4, uid: int, *, in_spam: bool, give_up: bool
-) -> SupportEmailThread | None:
+def _take(connection: imaplib.IMAP4, uid: int, *, headers_only: bool) -> tuple[bytes | None, datetime]:
+    """An email written to support. None for anybody else's, which is left unopened:
+    everything sent to any @odos.market address lands in this Gmail, and so does Google's own mail."""
     headers, received_at = _fetch(connection, uid, "BODY.PEEK[HEADER]")
     if headers is None:
-        return None
-    # Everything sent to any @odos.market address lands in this Gmail, and so does
-    # Google's own mail. Only support's is ours to read, so the rest is left unopened.
+        return None, received_at
     if support_email().lower() not in addressed_to(headers) and sent_by(headers) not in our_addresses():
-        return None
-    if give_up:
-        mail = parse_email(headers, with_content=False)
+        return None, received_at
+    return (headers, received_at) if headers_only else _fetch(connection, uid, "BODY.PEEK[]")
+
+
+def _store(
+    db: Session, raw: bytes, received_at: datetime, *, in_spam: bool, headers_only: bool
+) -> SupportEmailThread | None:
+    mail = parse_email(raw, with_content=not headers_only)
+    if headers_only:
         mail.body = UNREADABLE
-    else:
-        raw, _ = _fetch(connection, uid, "BODY.PEEK[]")
-        if raw is None:
-            return None
-        mail = parse_email(raw)
-    return store_email(db, mail, received_at=received_at, in_spam=in_spam)
+    is_new = not is_stored(db, mail.message_id)
+    db.commit()
+    thread = None
+    try:
+        if is_new:
+            keep_files(mail)
+        thread = store_email(db, mail, received_at=received_at, in_spam=in_spam)
+        return thread
+    finally:
+        if thread is None:
+            discard_files(mail)
 
 
 def _fetch(connection: imaplib.IMAP4, uid: int, part: str) -> tuple[bytes | None, datetime]:

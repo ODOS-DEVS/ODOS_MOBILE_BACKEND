@@ -18,6 +18,7 @@ from app.schemas.chat import SupportAssignPayload
 from app.schemas.support_email import (
     SupportDeskRead,
     SupportEmailDetailRead,
+    SupportEmailSendAgain,
     SupportEmailSetAsideUpdate,
     SupportEmailStatusUpdate,
     SupportEmailThreadRead,
@@ -69,19 +70,21 @@ def reply_to_support_email(
     db: Db,
     body: Annotated[str, Form()],
     client_key: Annotated[str, Form(min_length=8, max_length=64)],
-    seen_message_id: Annotated[uuid.UUID, Form()],
+    seen_count: Annotated[int, Form()],
     files: Annotated[list[UploadFile] | None, File()] = None,
 ):
     limit_chat_message(admin)
     return ctl.reply(
-        db, admin, thread_id, body=body, client_key=client_key, seen_message_id=seen_message_id, files=files or []
+        db, admin, thread_id, body=body, client_key=client_key, seen_count=seen_count, files=files or []
     )
 
 
 @router.post("/{thread_id}/messages/{message_id}/send-again", response_model=SupportEmailDetailRead)
-def send_reply_again(thread_id: uuid.UUID, message_id: uuid.UUID, admin: Responder, db: Db):
+def send_reply_again(
+    thread_id: uuid.UUID, message_id: uuid.UUID, payload: SupportEmailSendAgain, admin: Responder, db: Db
+):
     limit_chat_message(admin)
-    return ctl.send_again(db, admin, thread_id, message_id)
+    return ctl.send_again(db, admin, thread_id, message_id, seen_count=payload.seen_count)
 
 
 @router.patch("/{thread_id}/status", response_model=SupportEmailDetailRead)

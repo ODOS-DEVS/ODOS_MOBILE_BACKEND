@@ -20,7 +20,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.controllers.courier_controller import forget_position
@@ -284,11 +284,15 @@ def _erase_seller(db: Session, user: User) -> list[str]:
     return list(dict.fromkeys(documents))
 
 
-def _erase_support_email(db: Session, user: User, marker: str) -> list[str]:
+def _erase_support_email(db: Session, user: User, marker: str, proven_email: str | None) -> list[str]:
     """What they wrote to support stays, as their chats do, without who wrote it
-    or the files they sent."""
+    or the files they sent. That includes what they wrote before they had an account,
+    but only from an address they proved is theirs."""
     nobody = f"deleted-{marker}@odos.invalid"
-    threads = db.scalars(select(SupportEmailThread).where(SupportEmailThread.customer_user_id == user.id)).all()
+    theirs = SupportEmailThread.customer_user_id == user.id
+    if proven_email:
+        theirs = or_(theirs, SupportEmailThread.customer_email == proven_email.lower())
+    threads = db.scalars(select(SupportEmailThread).where(theirs)).all()
     files: list[str] = []
     for thread in threads:
         thread.customer_email, thread.customer_name = nobody, "Deleted user"
@@ -313,6 +317,7 @@ def delete_account(db: Session, user: User) -> None:
     holes because a customer left.
     """
     marker = uuid.uuid4().hex[:12]
+    proven_email = user.email if user.is_verified else None
 
     # Email and phone are unique columns, so they must be replaced rather than
     # nulled -- two deleted accounts would otherwise collide. .invalid is
@@ -362,7 +367,7 @@ def delete_account(db: Session, user: User) -> None:
         update(ContentReport).where(ContentReport.reporter_user_id == user.id).values(note=None)
     )
 
-    documents = _erase_rider(db, user) + _erase_seller(db, user) + _erase_support_email(db, user, marker)
+    documents = _erase_rider(db, user) + _erase_seller(db, user) + _erase_support_email(db, user, marker, proven_email)
     db.commit()
     realtime_manager.close_user_sync(str(user.id))
     remove_profile_photo(db, photo)

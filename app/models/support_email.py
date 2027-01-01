@@ -57,6 +57,8 @@ class SupportEmailThread(Base):
     waiting_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     unread_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Grows with every message. What an answer was written against, whatever order emails arrive in.
+    message_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_message_text: Mapped[str] = mapped_column(String(300), nullable=False, default="")
     last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -91,6 +93,8 @@ class SupportEmailMessage(Base):
     quoted: Mapped[str] = mapped_column(Text, nullable=False, default="")
     #: Whether the mail service confirmed the sender's address. None: it did not say.
     sender_confirmed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: Gmail has it in Spam.
+    in_spam: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     #: Who at ODOS wrote it. Empty on a reply sent from Gmail itself.
     author_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True

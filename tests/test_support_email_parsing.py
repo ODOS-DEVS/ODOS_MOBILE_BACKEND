@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import time
 from email.message import EmailMessage
 
 import pytest
 
-from app.services.support_mail.parsing import parse_email, plain_subject, split_quoted, words_of_html
+from app.services.support_mail.parsing import (
+    addressed_to,
+    parse_email,
+    plain_subject,
+    sent_by,
+    split_quoted,
+    words_of_html,
+)
 
 GOOGLE = "mx.google.com; dkim=pass header.i=@gmail.com header.s=1; dmarc=pass (p=NONE) header.from=gmail.com"
 
@@ -122,6 +130,62 @@ def test_without_dmarc_the_signature_must_be_the_senders_own():
     verdict = b"Authentication-Results: mx.google.com; dkim=pass header.i=@%s header.s=1; spf=pass\r\n"
     assert parse_email(verdict % b"example.com" + _raw()).sender_confirmed is True
     assert parse_email(verdict % b"improvmx.net" + _raw()).sender_confirmed is False
+
+
+@pytest.mark.parametrize("trick", [b"smtp.mailfrom=dmarc=pass@evil.example", b'smtp.mailfrom=";dmarc=pass;"@evil.example',
+                                   b"spf=pass (google.com: ; dmarc=pass ) smtp.mailfrom=x"])
+def test_words_a_forger_chose_are_not_gmails_verdict(trick):
+    for real, expected in ((b"dmarc=fail (p=NONE) header.from=example.com", False), (b"arc=none", False)):
+        verdict = b"Authentication-Results: mx.google.com; spf=pass " + trick + b"; " + real + b"\r\n"
+        assert parse_email(verdict + _raw()).sender_confirmed is expected
+
+
+@pytest.mark.parametrize("written, address", [
+    ("Ama [VIP] <j@x.com>", "j@x.com"), ("Ama; Shop <j@x.com>", "j@x.com"), ("Ama @ Shop <J@x.com>", "j@x.com"),
+    ('"support@odos.market" <j@x.com>', "j@x.com"), ('"a <b@c.de>" <j@x.com>', "j@x.com"), ("j@x.com", "j@x.com"),
+    ("j@x.com (Ama)", "j@x.com"), ("Ama, Shop j@x.com", "j@x.com"), ("nobody", ""),
+])
+def test_the_sender_is_found_however_the_name_is_written(written, address):
+    raw = f"From: {written}\r\nTo: support@odos.market\r\n\r\nhi".encode()
+    assert parse_email(raw).from_email == address == sent_by(raw)
+
+
+def test_a_senders_name_in_another_alphabet_is_read():
+    raw = b"From: =?utf-8?b?S3dhbWUgw4k=?= <k@x.com>\r\n\r\nhi"
+    assert (parse_email(raw).from_name, parse_email(raw).from_email) == ("Kwame \u00c9", "k@x.com")
+
+
+def test_an_email_to_us_is_recognised_in_a_broken_header():
+    for written in ("Odos [help] <support@odos.market>", "Odos; <support@odos.market>", "a b support@odos.market, ,<"):
+        assert "support@odos.market" in addressed_to(f"To: {written}\r\n\r\n".encode()), written
+
+
+def test_words_on_both_sides_of_a_photo_are_kept():
+    """How Apple Mail writes it."""
+    raw = (
+        b"From: a@b.co\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nThis came:\r\n"
+        b"--x\r\nContent-Type: image/png; name=a.png\r\n\r\n\x89PNG\r\n--x\r\nContent-Type: text/plain\r\n\r\nI want blue.\r\n--x--\r\n"
+    )
+    mail = parse_email(raw)
+    assert mail.body == "This came:\n\nI want blue." and [f.filename for f in mail.attachments] == ["a.png"]
+
+
+def test_an_email_that_is_only_a_file():
+    mail = parse_email(b"From: a@b.co\r\nContent-Type: application/pdf; name=id.pdf\r\n\r\n%PDF-1.4")
+    assert (mail.body, mail.attachments[0].filename) == ("", "id.pdf")
+
+
+@pytest.mark.parametrize("html", ["<head><style>p{}</style><body><p>Hi</p>", "<head><head><title>x</title></head><p>Hi</p>", "<p>Hi</p><style>x"])
+def test_untidy_html_still_reads(html):
+    assert words_of_html(html) == "Hi"
+
+
+@pytest.mark.parametrize("piece", ["x<b>", "<blockquote>x", "<a href=http://x.y>", "<td>x", "&amp;", "<", "From: a\n", "<br>"])
+def test_a_hostile_email_cannot_hold_up_the_mailbox(piece):
+    started = time.perf_counter()
+    parse_email(b"From: a@b.co\r\nContent-Type: text/html\r\n\r\n" + (piece * (4_000_000 // len(piece))).encode())
+    parse_email(b"From: a@b.co\r\nContent-Type: text/plain\r\n\r\n" + (piece * (4_000_000 // len(piece))).encode())
+    assert time.perf_counter() - started < 15
 
 
 def test_files_come_with_their_names_and_dots_do_not():

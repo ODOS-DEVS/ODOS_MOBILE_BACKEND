@@ -39,6 +39,7 @@ class FakeGmail:
         self.validity = 7
         self.password = "abcdefgh"
         self.opened = []
+        self.searched = []
         self.down = False
 
     def __call__(self, _host, ssl_context, timeout):
@@ -64,6 +65,7 @@ class FakeGmail:
 
     def uid(self, command, *args):
         if command == "SEARCH":
+            self.searched.append(args[1])
             uids = sorted(self.current)
             if args[1].startswith("UID "):
                 first = int(args[1][4:].split(":")[0])
@@ -162,6 +164,68 @@ def test_gmail_renumbering_the_mailbox_repeats_and_loses_nothing(db, gmail, inbo
     inbox.update({1: _email(1), 2: _email(2)})
     mailbox.read_support_mailbox()
     assert _stored(db) == ["<m1@example.com>", "<m2@example.com>"]
+
+
+def test_a_renumbering_followed_by_a_bad_email_loses_nothing(db, gmail, inbox, monkeypatch):
+    inbox[90] = _email(1)
+    mailbox.read_support_mailbox()
+    gmail.validity = 8
+    inbox.clear()
+    inbox.update({1: _email(2), 2: _email(3)})
+    monkeypatch.setattr(mailbox, "store_email", lambda *a, **k: (_ for _ in ()).throw(ValueError()))
+    mailbox.read_support_mailbox()
+    monkeypatch.undo()
+    monkeypatch.setattr(mailbox.imaplib, "IMAP4_SSL", gmail)
+    monkeypatch.setattr(mailbox, "SessionLocal", lambda: _Borrowed(db))
+    monkeypatch.setattr(settings, "support_mailbox_user", "odos.support@gmail.com")
+    monkeypatch.setattr(settings, "support_mailbox_password", "abcd efgh")
+    mailbox.read_support_mailbox()
+    assert _stored(db) == ["<m1@example.com>", "<m2@example.com>", "<m3@example.com>"]
+
+
+def test_after_a_long_silence_a_renumbered_mailbox_is_read_from_where_it_stopped(db, gmail):
+    mailbox.read_support_mailbox()
+    stopped = datetime.now(UTC) - timedelta(days=40)
+    db.get(SupportMailboxFolder, "all").checked_at = stopped
+    db.flush()
+    gmail.validity = 8
+    mailbox.read_support_mailbox()
+    assert gmail.searched[-2] == f"SINCE {(stopped - mailbox.LOOK_BACK):%d-%b-%Y}"
+
+
+def test_an_email_that_kills_the_process_is_given_up_on(db, inbox, monkeypatch):
+    real = mailbox.parse_email
+
+    def parse(raw, **options):
+        if options.get("with_content", True):
+            raise SystemExit
+        return real(raw, **options)
+
+    monkeypatch.setattr(mailbox, "parse_email", parse)
+    inbox[1] = _email(1)
+    for _ in range(mailbox.TRIES):
+        with pytest.raises(SystemExit):
+            mailbox.read_support_mailbox()
+    mailbox.read_support_mailbox()
+    assert _stored(db) == ["<m1@example.com>"]
+
+
+def test_gmail_being_down_is_not_held_against_an_email(db, gmail, inbox, monkeypatch):
+    inbox[1] = _email(1)
+    monkeypatch.setattr(mailbox, "_fetch", lambda *a: (_ for _ in ()).throw(TimeoutError()))
+    for _ in range(mailbox.TRIES + 1):
+        mailbox.read_support_mailbox()
+    assert db.get(SupportMailboxFolder, "all").stuck_tries == 0
+
+
+def test_files_of_an_email_that_was_not_stored_are_thrown_away(db, inbox, monkeypatch):
+    thrown = []
+    monkeypatch.setattr(mailbox, "keep_files", lambda mail: None)
+    monkeypatch.setattr(mailbox, "discard_files", lambda mail: thrown.append(mail.message_id))
+    monkeypatch.setattr(mailbox, "store_email", lambda *a, **k: (_ for _ in ()).throw(ValueError()))
+    inbox[1] = _email(1)
+    mailbox.read_support_mailbox()
+    assert thrown == ["<m1@example.com>"]
 
 
 def test_a_flood_is_taken_in_turns(db, inbox, monkeypatch):
