@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.controllers.delivery_controller import get_delivery_quote
 from app.controllers.order_controller import get_order, list_orders
 from app.controllers.vendor_controller import fetch_vendor_dashboard, list_vendor_orders
 from app.controllers.voucher_controller import list_user_vouchers
 from app.models import User
-from app.schemas.delivery import DeliveryQuoteRequest
-from app.services.assistant_catalog_search import build_catalog_search_context, parse_max_price_cedis
+from app.services import assistant_shopping as shopping
+from app.services.assistant_request import read
 
 MAX_TOOL_LOOP = 5
 
@@ -80,23 +80,6 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
-        "name": "estimate_delivery",
-        "description": "Estimate delivery options and fees for a Ghana region and cart subtotal.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "region": {
-                    "type": "string",
-                    "description": "Delivery region, e.g. Greater Accra, Ashanti",
-                },
-                "subtotal_cedis": {
-                    "type": "number",
-                    "description": "Cart subtotal in GH₵ (default 100)",
-                },
-            },
-        },
-    },
-    {
         "name": "get_vendor_dashboard",
         "description": "Get live vendor dashboard stats: pending orders, products, wallet balance. Vendor accounts only.",
         "parameters": {"type": "object", "properties": {}},
@@ -156,44 +139,19 @@ def execute_assistant_tool(
 ) -> dict[str, Any]:
     try:
         if name == "search_products":
-            query = str(args.get("query", "")).strip() or "products"
-            max_price = args.get("max_price_cedis")
-            if max_price is None:
-                max_price = parse_max_price_cedis(query)
-            result = build_catalog_search_context(
-                db,
-                query,
-                store_id=store_id,
-                store_name=store_name,
-            )
-            if max_price is not None:
-                filtered = [product for product in result.products if product.price <= float(max_price)]
-                if filtered:
-                    result.products = filtered
+            wanted = read(str(args.get("query", "")))
+            if args.get("max_price_cedis") is not None:
+                wanted = replace(wanted, high=float(args["max_price_cedis"]))
+            found = shopping.find(db, wanted, store_id=store_id)
             return {
-                "products": [_json_safe(product) for product in result.products[:5]],
-                "context": result.context_text,
+                "products": [_json_safe(product) for product in found.products],
+                "how_many_fit": found.total,
+                "not_matched": list(found.gave_up),
                 "scoped_store_id": store_id,
             }
 
         if name == "search_stores":
-            query = str(args.get("query", "")).strip()
-            # Stay on the focused store unless the shopper clearly wants other shops.
-            broaden = any(
-                token in query.lower()
-                for token in ("other store", "other stores", "another store", "all stores", "near me")
-            )
-            result = build_catalog_search_context(
-                db,
-                f"stores {query}",
-                store_id=None if broaden else store_id,
-                store_name=None if broaden else store_name,
-            )
-            return {
-                "stores": [_json_safe(store) for store in result.stores[:5]],
-                "context": result.context_text,
-                "scoped_store_id": None if broaden else store_id,
-            }
+            return {"stores": [_json_safe(shop) for shop in shopping.shops(db, read(str(args.get("query", ""))).words)]}
 
         if name == "list_orders":
             signed_in = _require_user(user, name)
@@ -228,7 +186,7 @@ def execute_assistant_tool(
                 "tracking_eta": order.tracking_eta,
                 "delivery_method": order.delivery_method,
                 "address": {
-                    "street": order.address_line,
+                    "street": order.address_street,
                     "city": order.address_city,
                     "region": order.address_region,
                 },
@@ -236,7 +194,7 @@ def execute_assistant_tool(
                     {
                         "title": item.title,
                         "quantity": item.quantity,
-                        "price": float(item.price),
+                        "price": float(item.unit_price),
                         "store_id": item.store_id,
                     }
                     for item in order.items
@@ -257,15 +215,6 @@ def execute_assistant_tool(
                     for voucher in vouchers[:10]
                 ]
             }
-
-        if name == "estimate_delivery":
-            region = str(args.get("region") or "Greater Accra").strip()
-            subtotal = float(args.get("subtotal_cedis") or 100)
-            quote = get_delivery_quote(
-                DeliveryQuoteRequest(subtotal=subtotal, region=region),
-                db,
-            )
-            return _json_safe(quote)
 
         if name == "get_vendor_dashboard":
             signed_in = _require_user(user, name)

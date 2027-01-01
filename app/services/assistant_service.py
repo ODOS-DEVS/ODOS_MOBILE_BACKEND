@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -18,23 +19,16 @@ from app.schemas.assistant import (
     AssistantChatRequest,
     AssistantChatResponse,
     AssistantMessageInput,
-    AssistantProductRead,
-    AssistantStoreRead,
 )
+from app.services import assistant_brain as brain
 from app.services.assistant_actions import derive_suggested_actions
-from app.services.assistant_catalog_search import (
-    CatalogSearchResult,
-    build_catalog_search_context,
-    is_flash_sale_intent,
-    is_product_recommendation_intent,
-    is_store_fact_intent,
-)
 from app.services.assistant_context import AssistantUserSnapshot, build_assistant_user_context
 from app.services.assistant_escalation import detect_escalation
 from app.services.assistant_memory import (
     append_conversation_message,
     get_or_create_conversation,
     history_from_conversation,
+    last_shown_products,
 )
 from app.services.assistant_reference import (
     format_reference_context_block,
@@ -48,6 +42,11 @@ from app.services.assistant_tools import (
 
 logger = logging.getLogger(__name__)
 
+FACTS_HEADING = (
+    "What ODOS looked up for this question. The products, shops, services and orders in it appear as cards under your "
+    "reply, so don't list them again. Agree with these facts:"
+)
+
 ODOS_APP_GUIDE = """
 You are ODOS Assistant — a warm, clear, trusted in-app guide for ODOS, a Ghana-focused marketplace app.
 
@@ -56,6 +55,7 @@ Personality:
 - Answer ONLY what was asked. Lead with the precise answer in the first sentence.
 - Keep replies short: usually 1–3 sentences. Do not pad with unrelated product picks, store lists, or upsells.
 - If the user asks for a count, fact, or how-to, give that answer first. Do not recommend products unless they asked to shop or find items.
+- Say "shop", never "store".
 - Use GH₵ for money (e.g. GH₵120.00).
 - Never invent order numbers, voucher codes, balances, store counts, store names, ETAs, or policies. Use ONLY live context/tools below.
 - Use the exact vendor store name from "Vendor dashboard (live)" context — never invent names like "Avantex" or generic placeholders.
@@ -81,12 +81,11 @@ You have live tools — call them when you need fresh data instead of guessing:
 - search_products, search_stores — catalog discovery
 - list_orders, get_order — customer order lookup (signed-in only)
 - get_voucher_wallet — saved vouchers
-- estimate_delivery — delivery fees by region
 - get_vendor_dashboard, list_vendor_orders — vendor accounts only
 
 After using tools, respond in the required JSON format below.
 
-When the user asks to find products, deals, or flash sales, use tools or catalog search results below.
+When the user asks to find products, deals, or flash sales, use the facts ODOS looked up, or tools.
 Recommend 1–3 specific items by name and price ONLY when they asked for recommendations or product discovery.
 Do not invent products, store counts, or store names not present in live context/tools.
 For questions like "how many stores are on ODOS", use marketplace stats / tools and answer with the number — do not attach product suggestions.
@@ -116,12 +115,10 @@ Deep links — use suggested_actions with optional params for one-tap navigation
 - Vendor dashboard: route "/vendor/dashboard"
 - Sign in: route "/(root)/(auth)/signin"
 
-Delivery on ODOS:
-- Standard (3–5 business days), Express (1–2 days), Same-day in Greater Accra when the address qualifies.
-- Exact delivery fee is always shown at checkout.
-
-Returns:
-- Start from Returns in the account, or message the shop about one item.
+Delivery, returns and payment on ODOS:
+- Day delivery comes on a rider's afternoon round, on the day shown at checkout. Fast delivery sets off once the order is packed, where available. Collecting from one shop is free where the shop offers it.
+- The exact fee and day always show at checkout, before paying. Never quote either yourself.
+- No cash on delivery. ODOS holds the money until the order arrives. Returns can be asked for within 14 days.
 
 When the user needs a person (payment dispute, account block, damaged item escalation), set escalated_to_support true and include the support chat action.
 
@@ -153,6 +150,7 @@ Personality:
 - Answer ONLY what was asked. Lead with the precise answer in the first sentence.
 - Keep replies short: usually 1–3 sentences. Do not pad with unrelated product picks, store lists, or upsells.
 - If the user asks for a count, fact, or how-to, give that answer first. Do not recommend products unless they asked to shop or find items.
+- Say "shop", never "store".
 - Use GH₵ for money (e.g. GH₵120.00).
 - Never invent order numbers, voucher codes, balances, store counts, store names, ETAs, or policies. Use ONLY the live context already provided to you.
 - Use the exact vendor store name from "Vendor dashboard (live)" context — never invent names or generic placeholders.
@@ -314,203 +312,26 @@ def _serialize_assistant_actions(items: list[Any]) -> list[AssistantActionRead]:
     return actions[:4]
 
 
-def _build_chat_response(
-    *,
-    reply: str,
-    actions: list[AssistantActionRead],
-    escalated: bool = False,
-    products: list[AssistantProductRead] | None = None,
-    stores: list[AssistantStoreRead] | None = None,
-    conversation_id: str | None = None,
-    message_id: str | None = None,
-) -> AssistantChatResponse:
-    return AssistantChatResponse(
-        reply=reply,
-        suggested_actions=actions[:4],
-        escalated_to_support=escalated,
-        products=products or [],
-        stores=stores or [],
-        conversation_id=conversation_id,
-        message_id=message_id,
-    )
+def _message_metadata(response: AssistantChatResponse) -> dict[str, Any]:
+    return response.model_dump(mode="json", exclude={"reply", "conversation_id", "message_id"})
 
 
-def _message_metadata(
-    *,
-    actions: list[AssistantActionRead],
-    products: list[AssistantProductRead],
-    stores: list[AssistantStoreRead],
-    escalated: bool,
-) -> dict[str, Any]:
-    return {
-        "suggested_actions": [action.model_dump() for action in actions],
-        "products": [product.model_dump() for product in products],
-        "stores": [store.model_dump() for store in stores],
-        "escalated_to_support": escalated,
-    }
+def _facts_for_ai(own: AssistantChatResponse) -> str:
+    """What ODOS itself found, for an AI service to put into words. Its cards go under whatever the AI says."""
+    lines = [own.reply]
+    lines += [
+        f"- Product: {item.title} | {brain.money(item.price)} | shop: {item.store_name or 'unknown'} | rating: {item.rating or 'none'} | id: {item.id}"
+        for item in own.products
+    ]
+    lines += [f"- Shop: {item.title} | {item.category or ''} | {item.market_title or ''} | id: {item.id}" for item in own.stores]
+    lines += [f"- Service: {item.title} | by {item.provider_name or 'a provider'}" for item in own.services]
+    if own.comparison:
+        lines += [f"- {row.label}: {' / '.join(row.values)}" for row in own.comparison.rows]
+    return "\n".join(lines)
 
 
-def _fallback_reply(
-    payload: AssistantChatRequest,
-    user: User | None,
-    snapshot: AssistantUserSnapshot | None = None,
-    catalog: CatalogSearchResult | None = None,
-) -> AssistantChatResponse:
-    text = payload.message.strip().lower()
-
-    if is_store_fact_intent(payload.message) and catalog and catalog.context_text:
-        match = re.search(r"Active stores on ODOS:\s*(\d+)", catalog.context_text)
-        if match:
-            count = match.group(1)
-            return _build_chat_response(
-                reply=f"There are currently {count} shops open on ODOS.",
-                actions=[
-                    AssistantActionRead(label="Browse shops", route="/screens/search"),
-                ],
-            )
-
-    if catalog and (catalog.products or catalog.stores):
-        if catalog.products:
-            preview = ", ".join(product.title for product in catalog.products[:3])
-            reply = (
-                f"I found {len(catalog.products)} matching products"
-                f"{f', including {preview}' if preview else ''}. "
-                "Tap a product below to view details."
-            )
-            actions = [
-                AssistantActionRead(label="Browse deals", route="/screens/deals"),
-                AssistantActionRead(label="Search", route="/screens/search"),
-            ]
-        else:
-            preview = ", ".join(store.title for store in catalog.stores[:3])
-            reply = (
-                f"I found {len(catalog.stores)} matching shops"
-                f"{f', including {preview}' if preview else ''}. "
-                "Tap a shop below to look around."
-            )
-            actions = [
-                AssistantActionRead(label="Search shops", route="/screens/search"),
-            ]
-        return _build_chat_response(
-            reply=reply,
-            actions=actions,
-            products=catalog.products,
-            stores=catalog.stores,
-        )
-
-    # Before orders: "return my order" is about the return.
-    if "return" in text or "refund" in text:
-        return _build_chat_response(
-            reply=(
-                "Open Returns in your account, pick the item and say what is wrong. "
-                "The shop or the ODOS team will review it."
-            ),
-            actions=[
-                AssistantActionRead(label="Returns", route="/screens/profileScreens/Account/Returns"),
-            ],
-        )
-
-    if any(word in text for word in ("order", "tracking", "delivery status")):
-        if user is None:
-            reply = (
-                "Log in first so I can help with your orders. They are in your account under Orders, "
-                "with where each one is."
-            )
-            actions = [
-                AssistantActionRead(label="Log in", route="/(root)/(auth)/signin"),
-            ]
-        elif snapshot and snapshot.latest_order_id:
-            reply = (
-                f"Your latest order is #{snapshot.latest_order_number}. "
-                "Open it to see where it is, get the receipt or message the shop."
-            )
-            actions = [
-                AssistantActionRead(
-                    label=f"Order #{snapshot.latest_order_number}",
-                    route="/(root)/screens/profileScreens/orders/[orderId]",
-                    params={"orderId": snapshot.latest_order_id},
-                ),
-                AssistantActionRead(label="All orders", route="/screens/profileScreens/orders"),
-            ]
-            if snapshot.latest_store_id:
-                actions.append(
-                    AssistantActionRead(
-                        label="Message the shop",
-                        route="/screens/productDetails/chat/[vendorId]",
-                        params={"vendorId": snapshot.latest_store_id},
-                    )
-                )
-        else:
-            reply = (
-                "Your orders are in your account under Orders. "
-                "Open one to see where it is, get the receipt or message the shop."
-            )
-            actions = [
-                AssistantActionRead(label="View orders", route="/screens/profileScreens/orders"),
-            ]
-        return _build_chat_response(reply=reply, actions=actions[:4])
-
-    if "voucher" in text or "promo" in text or "coupon" in text:
-        if snapshot and snapshot.best_voucher_code:
-            reply = (
-                f"You have the voucher {snapshot.best_voucher_code}. "
-                "At checkout, choose Add a promo code and pick it or type it in."
-            )
-            actions = [
-                AssistantActionRead(label="Go to checkout", route="/(root)/screens/Checkout"),
-                AssistantActionRead(
-                    label="My vouchers",
-                    route="/screens/profileScreens/Account/Vouchers",
-                ),
-            ]
-        else:
-            reply = (
-                "Your vouchers are in your account under Vouchers. "
-                "At checkout, choose Add a promo code and pick one or type its code."
-            )
-            actions = [
-                AssistantActionRead(
-                    label="My vouchers",
-                    route="/screens/profileScreens/Account/Vouchers",
-                ),
-                AssistantActionRead(label="Browse deals", route="/screens/deals"),
-            ]
-        return _build_chat_response(reply=reply, actions=actions)
-
-    if detect_escalation(payload.message) or any(
-        word in text for word in ("human", "agent", "support", "person")
-    ):
-        return _build_chat_response(
-            reply="I'll connect you with the ODOS support team for hands-on help.",
-            actions=[
-                AssistantActionRead(label="Chat with support", route="/screens/support/chat"),
-            ],
-            escalated=True,
-        )
-
-    # "Book me a plumber" asks for a booking. "A book about cooking" is something to read.
-    if re.search(
-        r"\bbookings?\b|\bappointments?\b|\bservices\b|\b(?:to|i|we|can|you|please|and|my) book\b|^book\b", text
-    ) and not re.search(r"\bbooks\b|\bbook (?:about|on|by|called|for (?:kids|children|school))\b", text):
-        return _build_chat_response(
-            reply=(
-                "Open Services, choose one and pick a time. You pay in the app, and ODOS holds the money "
-                "until you confirm the work is done. What you have booked is in your account under Bookings."
-            ),
-            actions=[AssistantActionRead(label="Browse services", route="/screens/services")],
-        )
-
-    log_in = " Log in first for anything about your account." if user is None else ""
-    return _build_chat_response(
-        reply=(
-            "I'm the ODOS Assistant. Ask me about orders, checkout, delivery, vouchers, returns, "
-            f"shops, or how to use any part of the app.{log_in}"
-        ),
-        actions=[
-            AssistantActionRead(label="FAQ", route="/screens/profileScreens/helpAndSupport/FAQ"),
-            AssistantActionRead(label="Get help", route="/screens/profileScreens/helpAndSupport/GetHelp"),
-        ],
-    )
+def _in_ai_words(own: AssistantChatResponse, reply: str, actions: list[AssistantActionRead], escalated: bool) -> AssistantChatResponse:
+    return own.model_copy(update={"reply": reply, "suggested_actions": actions[:4], "escalated_to_support": escalated})
 
 
 OPENROUTER_FALLBACK_MODELS = (
@@ -582,17 +403,6 @@ def _gemini_error_message(status_code: int, body: str) -> str:
         return (
             "The assistant is temporarily unavailable. Please try again in a minute."
         )
-    return (
-        "I'm having trouble reaching the AI service right now. "
-        "Try again in a moment, or chat with our support team."
-    )
-
-
-def _provider_error_message(provider: str, status_code: int, body: str) -> str:
-    if provider == "gemini":
-        return _gemini_error_message(status_code, body)
-    if provider == "openrouter":
-        return _openrouter_error_message(status_code, body)
     return (
         "I'm having trouble reaching the AI service right now. "
         "Try again in a moment, or chat with our support team."
@@ -1131,7 +941,7 @@ async def _call_llm(
         messages.append(
             {
                 "role": "system",
-                "content": f"Catalog search results:\n{catalog_context}",
+                "content": f"{FACTS_HEADING}\n{catalog_context}",
             }
         )
 
@@ -1278,10 +1088,11 @@ class _AssistantTurnSetup:
     user_context: str
     snapshot: AssistantUserSnapshot | None
     reference_context: dict[str, str] | None
-    catalog: CatalogSearchResult
     conversation: Any | None
     conversation_id: str | None
     history: list[AssistantMessageInput]
+    #: What ODOS answers by itself: given when there is no AI service, and its facts when there is.
+    own: AssistantChatResponse
 
 
 def _prepare_assistant_turn(
@@ -1291,12 +1102,6 @@ def _prepare_assistant_turn(
 ) -> _AssistantTurnSetup:
     user_context, snapshot = build_assistant_user_context(db, user)
     reference_context = resolve_store_reference(db, payload.context)
-    catalog = build_catalog_search_context(
-        db,
-        payload.message,
-        store_id=reference_context.get("store_id") if reference_context else None,
-        store_name=reference_context.get("store_name") if reference_context else None,
-    )
 
     conversation = None
     conversation_id: str | None = None
@@ -1311,13 +1116,6 @@ def _prepare_assistant_turn(
         conversation_id = str(conversation.id)
         if conversation.context_json and not reference_context:
             reference_context = resolve_store_reference(db, conversation.context_json)
-            if reference_context:
-                catalog = build_catalog_search_context(
-                    db,
-                    payload.message,
-                    store_id=reference_context.get("store_id"),
-                    store_name=reference_context.get("store_name"),
-                )
 
     if conversation is not None:
         history_payload = history_from_conversation(db, conversation.id, limit=10)
@@ -1325,14 +1123,24 @@ def _prepare_assistant_turn(
     else:
         history = payload.history
 
+    own = brain.answer(
+        db,
+        user,
+        payload.message,
+        earlier=[item.content for item in history if item.role == "user"],
+        about=reference_context,
+        snapshot=snapshot,
+        shown=payload.shown_product_ids or (last_shown_products(db, conversation.id) if conversation is not None else []),
+    )
+
     return _AssistantTurnSetup(
         user_context=user_context,
         snapshot=snapshot,
         reference_context=reference_context,
-        catalog=catalog,
         conversation=conversation,
         conversation_id=conversation_id,
         history=history,
+        own=own,
     )
 
 
@@ -1356,12 +1164,7 @@ def _persist_turn(
         conversation,
         role="assistant",
         content=response.reply,
-        metadata=_message_metadata(
-            actions=response.suggested_actions,
-            products=response.products,
-            stores=response.stores,
-            escalated=response.escalated_to_support,
-        ),
+        metadata=_message_metadata(response),
     )
     db.commit()
     response.conversation_id = conversation_id
@@ -1374,20 +1177,21 @@ async def chat_with_assistant(
     user: User | None,
     payload: AssistantChatRequest,
 ) -> AssistantChatResponse:
-    setup = _prepare_assistant_turn(db, user, payload)
+    # Many small lookups: off the loop, so other people's requests don't wait for them.
+    setup = await run_in_threadpool(_prepare_assistant_turn, db, user, payload)
 
     def _finish(response: AssistantChatResponse) -> AssistantChatResponse:
         return _persist_turn(db, setup.conversation, setup.conversation_id, payload, response)
 
     if not assistant_is_enabled():
-        return _finish(_fallback_reply(payload, user, setup.snapshot, setup.catalog))
+        return _finish(setup.own)
 
     try:
         parsed = await _call_llm(
             db=db,
             user=user,
             user_context=setup.user_context,
-            catalog_context=setup.catalog.context_text,
+            catalog_context=_facts_for_ai(setup.own),
             screen=payload.screen,
             history=setup.history,
             message=payload.message,
@@ -1397,7 +1201,6 @@ async def chat_with_assistant(
     except httpx.HTTPStatusError as exc:
         detail = ""
         status_code = exc.response.status_code if exc.response is not None else 0
-        provider = settings.assistant_provider_normalized
         if exc.response is not None:
             detail = exc.response.text[:500]
         logger.warning(
@@ -1405,51 +1208,20 @@ async def chat_with_assistant(
             status_code or "unknown",
             detail or str(exc),
         )
-        if (
-            status_code in {402, 404, 429, 502, 503, 504}
-            or (provider == "gemini" and _is_gemini_capacity_error(status_code, detail))
-        ):
-            return _finish(_fallback_reply(payload, user, setup.snapshot, setup.catalog))
-        return _build_chat_response(
-            reply=_provider_error_message(provider, status_code, detail),
-            actions=[
-                AssistantActionRead(label="Contact support", route="/screens/support/chat"),
-            ],
-            conversation_id=setup.conversation_id,
-        )
+        return _finish(setup.own)
     except Exception as exc:
         logger.warning("Assistant error: %s", exc)
-        return _finish(_fallback_reply(payload, user, setup.snapshot, setup.catalog))
+        return _finish(setup.own)
 
     actions = _serialize_assistant_actions(parsed.get("suggested_actions", []))
     reply = _strip_leaked_json_from_reply(str(parsed.get("reply", "")).strip())
     if not reply:
-        return _finish(_fallback_reply(payload, user, setup.snapshot, setup.catalog))
+        return _finish(setup.own)
 
     # Independent safety net: never rely solely on the LLM to flag escalation.
     escalated = bool(parsed.get("escalated_to_support")) or detect_escalation(payload.message, reply)
 
-    attach_products = (
-        not is_store_fact_intent(payload.message)
-        and (
-            is_product_recommendation_intent(
-                payload.message,
-                store_scoped=bool(setup.reference_context and setup.reference_context.get("store_id")),
-            )
-            or is_flash_sale_intent(payload.message)
-        )
-    )
-
-    return _finish(
-        _build_chat_response(
-            reply=reply,
-            actions=actions,
-            escalated=escalated,
-            products=setup.catalog.products if attach_products else [],
-            stores=[] if is_store_fact_intent(payload.message) else setup.catalog.stores,
-            conversation_id=setup.conversation_id,
-        )
-    )
+    return _finish(_in_ai_words(setup.own, reply, actions or setup.own.suggested_actions, escalated))
 
 
 async def stream_assistant_reply(
@@ -1469,7 +1241,8 @@ async def stream_assistant_reply(
     if provider != "gemini" or not assistant_is_enabled():
         raise AssistantStreamUnavailable("Real streaming is only available for the gemini provider.")
 
-    setup = _prepare_assistant_turn(db, user, payload)
+    # Many small lookups: off the loop, so other people's requests don't wait for them.
+    setup = await run_in_threadpool(_prepare_assistant_turn, db, user, payload)
     reference_block = format_reference_context_block(setup.reference_context)
     store_id = setup.reference_context.get("store_id") if setup.reference_context else None
     store_name = setup.reference_context.get("store_name") if setup.reference_context else None
@@ -1486,11 +1259,11 @@ async def stream_assistant_reply(
     ]
     if reference_block:
         messages.append({"role": "system", "content": reference_block})
-    if setup.catalog.context_text.strip():
+    if setup.own.reply:
         messages.append(
             {
                 "role": "system",
-                "content": f"Catalog search results:\n{setup.catalog.context_text}",
+                "content": f"{FACTS_HEADING}\n{_facts_for_ai(setup.own)}",
             }
         )
     for item in setup.history[-10:]:
@@ -1544,24 +1317,6 @@ async def stream_assistant_reply(
             *serialized_actions,
         ][:3]
 
-    attach_products = (
-        not is_store_fact_intent(payload.message)
-        and (
-            is_product_recommendation_intent(
-                payload.message,
-                store_scoped=bool(store_id),
-            )
-            or is_flash_sale_intent(payload.message)
-        )
-    )
-
-    response = _build_chat_response(
-        reply=reply,
-        actions=serialized_actions,
-        escalated=escalated,
-        products=setup.catalog.products if attach_products else [],
-        stores=[] if is_store_fact_intent(payload.message) else setup.catalog.stores,
-        conversation_id=setup.conversation_id,
-    )
+    response = _in_ai_words(setup.own, reply, serialized_actions or setup.own.suggested_actions, escalated)
     response = _persist_turn(db, setup.conversation, setup.conversation_id, payload, response)
     yield ("done", response)

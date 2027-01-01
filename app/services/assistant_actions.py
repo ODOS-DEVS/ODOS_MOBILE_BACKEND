@@ -37,11 +37,11 @@ def derive_suggested_actions(
     if user is None and any(
         word in text for word in ("order", "voucher", "account", "wallet", "sign in", "log in")
     ):
-        add("Sign in", "/(root)/(auth)/signin")
+        add("Log in", "/(root)/(auth)/signin")
 
     if store_id:
         add(
-            "Open store",
+            "Open shop",
             "/screens/stores/[id]",
             {"id": store_id, **({"title": store_name} if store_name else {})},
         )
@@ -50,11 +50,11 @@ def derive_suggested_actions(
         word in text
         for word in ("vendor", "seller", "payout", "my store", "inventory", "stock")
     ):
-        add("Vendor dashboard", "/vendor/dashboard")
+        add("My dashboard", "/vendor/dashboard")
         if "order" in text:
-            add("Vendor orders", "/vendor/orders")
+            add("Shop orders", "/vendor/orders")
         if "wallet" in text or "payout" in text or "earning" in text:
-            add("Vendor wallet", "/vendor/wallet")
+            add("My earnings", "/vendor/wallet")
 
     if any(word in text for word in ("track", "order", "delivery status", "where is my")):
         if user is not None and snapshot and snapshot.latest_order_id:
@@ -86,7 +86,7 @@ def derive_suggested_actions(
         word in text for word in ("message", "chat", "ask the store", "contact the store")
     ):
         add(
-            "Message store",
+            "Chat with the shop",
             "/screens/productDetails/chat/[vendorId]",
             {"vendorId": store_id, "vendorName": store_name},
         )
