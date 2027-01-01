@@ -29,6 +29,7 @@ from app.models.support_email import (
     SupportEmailMessage,
     SupportEmailThread,
     SupportMailboxFolder,
+    SupportSavedReply,
 )
 from app.schemas.support_email import (
     SupportCustomerOrderRead,
@@ -42,6 +43,7 @@ from app.schemas.support_email import (
     SupportEmailMessageRead,
     SupportEmailThreadRead,
     SupportMailboxRead,
+    SupportSavedReplyWrite,
 )
 from app.services.admin_rbac import has_permission
 from app.services.email_design import support_email
@@ -393,6 +395,46 @@ _SIGNATURES = {
 def _looks_like(kind: str, data: bytes) -> bool:
     signatures = _SIGNATURES.get(kind)
     return signatures is None or data.startswith(signatures)
+
+
+# --- Saved replies -----------------------------------------------------------
+
+
+def list_saved_replies(db: Session) -> list[SupportSavedReply]:
+    return list(db.scalars(select(SupportSavedReply).order_by(func.lower(SupportSavedReply.title))))
+
+
+def save_reply(
+    db: Session, user: User, payload: SupportSavedReplyWrite, reply_id: uuid.UUID | None = None
+) -> SupportSavedReply:
+    saved = _saved_reply(db, reply_id) if reply_id else SupportSavedReply()
+    saved.title, saved.body = one_line(payload.title, 80), clean(payload.body)
+    db.add(saved)
+    db.flush()
+    _audit_saved_reply(db, user, saved, "support_reply.change" if reply_id else "support_reply.add")
+    db.commit()
+    return saved
+
+
+def delete_saved_reply(db: Session, user: User, reply_id: uuid.UUID) -> None:
+    saved = _saved_reply(db, reply_id)
+    _audit_saved_reply(db, user, saved, "support_reply.delete")
+    db.delete(saved)
+    db.commit()
+
+
+def _saved_reply(db: Session, reply_id: uuid.UUID) -> SupportSavedReply:
+    saved = db.get(SupportSavedReply, reply_id)
+    if not saved:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That saved reply was not found.")
+    return saved
+
+
+def _audit_saved_reply(db: Session, user: User, saved: SupportSavedReply, action: str) -> None:
+    record_admin_event(
+        db, admin_user=user, event_type="support", action=action, entity_type="support_saved_reply",
+        entity_id=str(saved.id), metadata={"title": saved.title}, commit=False,
+    )
 
 
 # --- Keeping the queue in order ----------------------------------------------
