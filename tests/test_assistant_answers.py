@@ -262,3 +262,19 @@ async def test_an_ai_service_gives_the_words_and_odos_gives_the_facts(db, shop, 
 
     monkeypatch.setattr(assistant_service, "_call_llm", down)
     assert "Zorblat Lamp" in (await chat_with_assistant(db, None, AssistantChatRequest(message="zorblat"))).reply
+
+
+@pytest.mark.parametrize(("costs_money", "allowed"), [(True, 20), (False, 200)])
+def test_guests_on_one_network_get_room_when_answers_are_free(monkeypatch, costs_money, allowed):
+    from fastapi import HTTPException, Request
+
+    from app.core import rate_limit
+
+    monkeypatch.setattr(rate_limit, "redis_is_enabled", lambda: False)
+    monkeypatch.setattr(rate_limit, "_memory_hits", {})
+    guest = Request({"type": "http", "headers": [], "client": ("203.0.113.7", 1)})
+    for _ in range(allowed):
+        rate_limit.limit_assistant_chat(guest, None, costs_money=costs_money)
+    with pytest.raises(HTTPException) as refused:
+        rate_limit.limit_assistant_chat(guest, None, costs_money=costs_money)
+    assert refused.value.status_code == 429

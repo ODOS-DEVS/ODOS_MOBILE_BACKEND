@@ -25,6 +25,7 @@ from app.schemas.assistant import (
     AssistantSessionResponse,
     AssistantStatusResponse,
 )
+from app.services.assistant_service import assistant_is_enabled
 
 router = APIRouter(prefix="/assistant", tags=["assistant"])
 
@@ -88,7 +89,7 @@ async def assistant_chat(
     db: Session = Depends(get_db),
     current_user: Annotated[User | None, Depends(get_optional_current_user)] = None,
 ):
-    limit_assistant_chat(request, current_user)
+    limit_assistant_chat(request, current_user, costs_money=assistant_is_enabled())
     return await post_assistant_chat(db, current_user, payload)
 
 
@@ -99,7 +100,7 @@ async def assistant_chat_stream(
     db: Session = Depends(get_db),
     current_user: Annotated[User | None, Depends(get_optional_current_user)] = None,
 ):
-    limit_assistant_chat(request, current_user)
+    limit_assistant_chat(request, current_user, costs_money=assistant_is_enabled())
     return StreamingResponse(
         stream_assistant_chat(db, current_user, payload),
         media_type="text/event-stream",
