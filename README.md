@@ -20,6 +20,11 @@ catalogue caching, Celery for background and scheduled work, WebSockets for
 live admin and catalogue updates. Paystack for payments, Cloudinary for media,
 Brevo for email, Arkesel for SMS. Deployed with Coolify on a self-hosted VPS.
 
+## Accounts for testers
+
+`python scripts/test_accounts.py on` makes a test shop with two GH₵ 1 products and free delivery, three shoppers,
+a seller and two riders, with a password you choose. `off` switches them all off again.
+
 ## The API reference is generated, not written
 
 FastAPI publishes the whole surface from the code itself, so there is no
