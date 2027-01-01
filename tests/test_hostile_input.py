@@ -105,10 +105,10 @@ def test_a_cart_has_a_most_lines():
 
 
 def test_an_absurd_price_does_not_break_the_assistant():
-    from app.services.assistant_catalog_search import parse_max_price_cedis
+    from app.services.assistant_request import read
 
-    assert parse_max_price_cedis("shoes under GHS 150.50") == 150
-    assert isinstance(parse_max_price_cedis("under " + "1" * 1900), int)
+    assert read("shoes under GHS 150.50").high == 150.5
+    assert read("under " + "1" * 1900).high is None or read("under " + "1" * 1900).high < 10**10
 
 
 def test_the_assistant_does_not_describe_a_hidden_product(db, client):

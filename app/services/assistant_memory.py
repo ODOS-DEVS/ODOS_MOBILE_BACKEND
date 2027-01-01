@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
 from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import Session
 
@@ -14,14 +15,12 @@ from app.models.assistant import (
 )
 from app.models.order import Order
 from app.schemas.assistant import (
-    AssistantActionRead,
+    AssistantExtras,
     AssistantFeedbackRequest,
     AssistantMessageRead,
     AssistantNudgeRead,
-    AssistantProductRead,
     AssistantReferenceContext,
     AssistantSessionResponse,
-    AssistantStoreRead,
 )
 from app.services.assistant_context import build_assistant_user_context
 from app.services.assistant_reference import normalize_reference_context, resolve_store_reference
@@ -140,6 +139,23 @@ def get_or_create_conversation(
     return conversation
 
 
+def _saved_cards(metadata: dict) -> dict:
+    """What was saved with an answer. Anything an older version saved differently is left out, not fatal."""
+    saved = {key: metadata[key] for key in ("suggested_actions", *AssistantExtras.model_fields) if metadata.get(key)}
+    try:
+        AssistantMessageRead(id="", role="assistant", content="", **saved)
+    except ValidationError:
+        return {}
+    return saved
+
+
+def last_shown_products(db: Session, conversation_id: uuid.UUID) -> list[str]:
+    for message in reversed(load_conversation_messages(db, conversation_id, limit=6)):
+        if message.products:
+            return [item.id for item in message.products]
+    return []
+
+
 def load_conversation_messages(
     db: Session,
     conversation_id: uuid.UUID,
@@ -158,32 +174,12 @@ def load_conversation_messages(
     payload: list[AssistantMessageRead] = []
     for row in rows:
         metadata = row.metadata_json or {}
-        raw_actions = metadata.get("suggested_actions") or []
-        raw_products = metadata.get("products") or []
-        raw_stores = metadata.get("stores") or []
         payload.append(
             AssistantMessageRead(
                 id=str(row.id),
                 role=row.role,
                 content=row.content,
-                suggested_actions=[
-                    AssistantActionRead.model_validate(item)
-                    for item in raw_actions
-                    if isinstance(item, dict)
-                ]
-                or None,
-                products=[
-                    AssistantProductRead.model_validate(item)
-                    for item in raw_products
-                    if isinstance(item, dict)
-                ]
-                or None,
-                stores=[
-                    AssistantStoreRead.model_validate(item)
-                    for item in raw_stores
-                    if isinstance(item, dict)
-                ]
-                or None,
+                **_saved_cards(metadata),
                 escalated_to_support=bool(metadata.get("escalated_to_support")),
                 feedback_rating=metadata.get("feedback_rating"),
                 created_at=row.created_at,
@@ -303,8 +299,8 @@ def build_assistant_session(
         store_name = resolved_context["store_name"]
         nudge = AssistantNudgeRead(
             message=(
-                f"You're shopping {store_name}. Ask about products, deals, delivery, "
-                "or how to message the store — I'll keep answers focused here."
+                f"You're shopping {store_name}. Ask about products, deals, delivery "
+                "or how to message the shop."
             ),
             prompt=f"What should I browse first at {store_name}?",
             kind="store_reference",
@@ -363,7 +359,7 @@ def build_proactive_nudge(db: Session, user: User | None) -> AssistantNudgeRead 
     )
     if cart_item is not None:
         return AssistantNudgeRead(
-            message=f"Still thinking about {cart_item.title}? I can help you checkout or find a voucher.",
+            message=f"Still thinking about {cart_item.title}? I can help you check out or find a voucher.",
             prompt="Is my cart ready for checkout?",
             kind="cart",
         )
@@ -404,7 +400,7 @@ def build_proactive_nudge(db: Session, user: User | None) -> AssistantNudgeRead 
         return AssistantNudgeRead(
             message=(
                 f"Want an update on order #{snapshot.latest_order_number}? "
-                "I can explain the status or connect you with the store."
+                "I can explain the status or put you in touch with the shop."
             ),
             prompt="Where is my latest order?",
             kind="order",

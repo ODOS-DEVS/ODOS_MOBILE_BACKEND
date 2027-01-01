@@ -1,10 +1,11 @@
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from app.schemas.money import OptionalPriceOut, PriceOut
+from app.schemas.service import ServiceSummaryRead
 
 
 class AssistantMessageInput(BaseModel):
@@ -32,6 +33,8 @@ class AssistantChatRequest(BaseModel):
     screen: str | None = Field(default=None, max_length=80)
     conversation_id: uuid.UUID | None = None
     context: AssistantReferenceContext | None = None
+    #: The products now on the screen, in order, so "the second one" means something to a guest too.
+    shown_product_ids: list[Annotated[str, Field(max_length=100)]] = Field(default_factory=list, max_length=12)
 
 
 class AssistantActionRead(BaseModel):
@@ -49,8 +52,28 @@ class AssistantProductRead(BaseModel):
     image_url: str | None = None
     image_key: str | None = None
     store_id: str | None = None
+    store_name: str | None = None
     rating: float | None = None
+    reviews: str | None = None
     category: str | None = None
+    #: A quick add has to know what must still be chosen, and how many are left.
+    stock: int | None = None
+    color_options: list[str] | None = None
+    size_options: list[str] | None = None
+    is_negotiable: bool = False
+
+
+class AssistantComparisonRow(BaseModel):
+    label: str
+    #: One for each product, in the order of `product_ids`.
+    values: list[str]
+    #: Which of them wins this row, when one does.
+    best: int | None = None
+
+
+class AssistantComparison(BaseModel):
+    product_ids: list[str]
+    rows: list[AssistantComparisonRow]
 
 
 class AssistantStoreRead(BaseModel):
@@ -64,13 +87,24 @@ class AssistantStoreRead(BaseModel):
     rating: float | None = None
 
 
-class AssistantMessageRead(BaseModel):
+class AssistantExtras(BaseModel):
+    """What comes with an answer besides its words. Older apps ignore what they don't know."""
+
+    products: list[AssistantProductRead] = Field(default_factory=list)
+    stores: list[AssistantStoreRead] = Field(default_factory=list)
+    services: list[ServiceSummaryRead] = Field(default_factory=list)
+    #: Only which orders: the app reads them fresh, so an old answer never shows an old state.
+    order_ids: list[str] = Field(default_factory=list)
+    comparison: AssistantComparison | None = None
+    #: What the person may want to ask next, in their own words.
+    follow_ups: list[str] = Field(default_factory=list)
+
+
+class AssistantMessageRead(AssistantExtras):
     id: str
     role: str
     content: str
     suggested_actions: list[AssistantActionRead] | None = None
-    products: list[AssistantProductRead] | None = None
-    stores: list[AssistantStoreRead] | None = None
     escalated_to_support: bool = False
     feedback_rating: int | None = None
     created_at: datetime | None = None
@@ -89,14 +123,12 @@ class AssistantSessionResponse(BaseModel):
     context: AssistantReferenceContext | None = None
 
 
-class AssistantChatResponse(BaseModel):
+class AssistantChatResponse(AssistantExtras):
     reply: str
     suggested_actions: list[AssistantActionRead] = Field(default_factory=list)
     escalated_to_support: bool = False
     conversation_id: str | None = None
     message_id: str | None = None
-    products: list[AssistantProductRead] = Field(default_factory=list)
-    stores: list[AssistantStoreRead] = Field(default_factory=list)
 
 
 class AssistantFeedbackRequest(BaseModel):
