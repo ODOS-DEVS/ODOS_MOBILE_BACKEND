@@ -20,6 +20,7 @@ from app.models import (
     User,
 )
 from app.services.campaign_service import campaign_is_live, derive_campaign_status
+from app.services.sms_service import notify_admins_by_sms
 
 
 class VendorCampaignCreate:
@@ -202,6 +203,13 @@ def create_vendor_campaign(
     )
     db.add(campaign_store)
     db.commit()
+
+    # It waits as a draft until ODOS approves it, so someone has to know it is there.
+    notify_admins_by_sms(
+        db,
+        feature="promotions",
+        message=f"ODOS: {store.title} made a campaign, {campaign.title}. Review it in the admin panel under Campaigns.",
+    )
 
     return {
         "id": str(campaign.id),

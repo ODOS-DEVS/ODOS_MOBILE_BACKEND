@@ -687,6 +687,27 @@ def notify_quotation_accepted(db: Session, quotation, *, by_role: str, booking: 
 
 
 @_never_raises
+def notify_quotation_unanswered(db: Session, quotation) -> None:
+    """The customer has waited long enough and is free to ask someone else."""
+    _notify_about(
+        db,
+        _quotation_customer(db, quotation),
+        kind="quotation_expired",
+        title="No answer to your request",
+        body=(
+            f"The provider didn't answer {quotation.reference} for "
+            f"{_quotation_title(db, quotation)}, so it is closed. You can ask someone else."
+        ),
+        icon="time-outline",
+        accent="warning",
+        route_type="quotation",
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="View request",
+    )
+
+
 def notify_quotation_declined(db: Session, quotation, *, by_role: str) -> None:
     """The other side is waiting for an answer, and no is one."""
     if by_role == "customer":

@@ -28,6 +28,8 @@ from app.services.service_booking_service import _generate_booking_number, lock_
 #: enough for a customer to think and compare, short enough that a provider
 #: is not held to last month's materials prices.
 DEFAULT_QUOTE_VALIDITY_DAYS = 7
+#: How long a request waits for a provider who says nothing.
+UNANSWERED_REQUEST_DAYS = 14
 
 
 class QuotationError(ValueError):
@@ -442,3 +444,22 @@ def expire_stale_quotations(db: Session, *, now: datetime | None = None) -> int:
     for quotation in stale:
         quotation.status = "expired"
     return len(stale)
+
+
+def close_unanswered_requests(
+    db: Session, *, now: datetime | None = None
+) -> list[ServiceQuotation]:
+    """Close requests the provider never priced, so the customer can look elsewhere."""
+
+    moment = now or datetime.now(UTC)
+    unanswered = list(
+        db.scalars(
+            select(ServiceQuotation).where(
+                ServiceQuotation.status == "requested",
+                ServiceQuotation.updated_at <= moment - timedelta(days=UNANSWERED_REQUEST_DAYS),
+            )
+        ).all()
+    )
+    for quotation in unanswered:
+        quotation.status = "expired"
+    return unanswered

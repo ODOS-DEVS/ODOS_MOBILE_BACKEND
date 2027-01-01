@@ -25,8 +25,14 @@ def process_services_maintenance() -> None:
 
     from app.core.database import SessionLocal
     from app.services.service_booking_service import expire_overdue_bookings
-    from app.services.service_notifications import notify_booking_expired
-    from app.services.service_quotation_service import expire_stale_quotations
+    from app.services.service_notifications import (
+        notify_booking_expired,
+        notify_quotation_unanswered,
+    )
+    from app.services.service_quotation_service import (
+        close_unanswered_requests,
+        expire_stale_quotations,
+    )
 
     db = SessionLocal()
     try:
@@ -52,5 +58,17 @@ def process_services_maintenance() -> None:
         except Exception:
             db.rollback()
             logger.exception("Failed expiring stale quotations")
+
+        try:
+            unanswered = close_unanswered_requests(db, now=now)
+            db.commit()
+            for quotation in unanswered:
+                notify_quotation_unanswered(db, quotation)
+            db.commit()
+            if unanswered:
+                logger.info("Closed %s unanswered quote requests", len(unanswered))
+        except Exception:
+            db.rollback()
+            logger.exception("Failed closing unanswered quote requests")
     finally:
         db.close()
