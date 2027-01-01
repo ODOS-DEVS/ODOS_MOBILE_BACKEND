@@ -1,5 +1,8 @@
 """Customer segmentation controller."""
 
+import csv
+import io
+
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_admin
@@ -183,6 +186,12 @@ def get_churn_risk_users(
     }
 
 
+def _plain_cell(value: str | None) -> str:
+    """People choose their own names, and a spreadsheet runs a cell that starts like a sum."""
+    text = value or ""
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
 def export_segment_for_campaign(
     db: Session,
     current_user: User,
@@ -203,14 +212,16 @@ def export_segment_for_campaign(
 
     # Format for email campaign import
     emails = [p.email for p in profiles]
-    csv_data = "email,name,segment,lifetime_spend,churn_risk\n"
+    sheet = io.StringIO()
+    rows = csv.writer(sheet, lineterminator="\n")
+    rows.writerow(["email", "name", "segment", "lifetime_spend", "churn_risk"])
     for p in profiles:
-        csv_data += f"{p.email},{p.name},{segment},{p.lifetime_spend},{p.churn_risk_score}\n"
+        rows.writerow([_plain_cell(p.email), _plain_cell(p.name), segment, p.lifetime_spend, p.churn_risk_score])
 
     return {
         "success": True,
         "segment": segment,
         "count": len(profiles),
         "emails": emails,
-        "csv": csv_data,
+        "csv": sheet.getvalue(),
     }

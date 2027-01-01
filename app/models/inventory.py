@@ -11,6 +11,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
+#: The most of one product a shop can count. Far beyond any real shelf, and far
+#: enough below what the column holds that a return still fits on top.
+MAX_STOCK = 999_999
+
 # Keep in sync with app.services.inventory_service.record_stock_change callers.
 INVENTORY_MOVEMENT_REASONS = {
     "manual",

@@ -40,7 +40,7 @@ class FakeDb:
         self.deleted: list = []
         self.commits = 0
 
-    def get(self, model, _pk):
+    def get(self, model, _pk, **_options):
         if model is ServiceQuotation:
             return self.quotation
         if model is ServiceQuotationAttachment:
@@ -52,6 +52,10 @@ class FakeDb:
         # administrator holds `services.view` (SEC-001). No role rows here, so
         # the administrator is answered from their legacy band.
         return None
+
+    def scalars(self, _stmt):
+        # Nobody here has blocked anybody.
+        return iter(())
 
     def add(self, obj):
         self.added.append(obj)

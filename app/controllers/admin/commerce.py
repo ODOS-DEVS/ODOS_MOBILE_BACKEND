@@ -178,6 +178,7 @@ def _serialize_order_detail(db: Session, order: Order) -> AdminOrderDetailRead:
         address_street=order.address_street,
         address_city=order.address_city,
         address_region=order.address_region,
+        address_line=order.address_line,
         payment_type=order.payment_type,
         payment_label=order.payment_label,
         payment_provider=order.payment_provider,

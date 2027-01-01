@@ -211,6 +211,13 @@ def test_no_position_from_before_the_rider_accepted(db, live, client_as):
     assert track["rider"]["latitude"] is None and track["rider"]["updated_at"] is None
 
 
+def test_a_position_abroad_is_not_shown(db, live, client_as):
+    assert _ping(client_as(live.rider_user), (48.8, 2.3)).status_code == 204
+    track = _track(client_as, db, live)
+    assert track["is_live"] is False and track["eta_minutes"] is None
+    assert track["rider"]["latitude"] is None
+
+
 def test_a_second_rider_starts_their_own_clock(db, live, make_rider, client_as):
     """Released and taken by someone else: the acceptance time is theirs."""
     from app.controllers.courier_controller import claim_delivery_offer
@@ -619,6 +626,8 @@ def test_a_failed_delivery_goes_back_and_the_shop_confirms_it(db, live, client_a
     body = _fail(db, live, client_as)
     assert body["status"] == "return_required" and body["allowed_intents"] == ["start_return"]
     assert body["failure_reason"] == "No answer"
+    db.refresh(live.order)
+    assert live.order.tracking_eta == "Going back to the shop"  # not "with your rider"
     rider, shop = client_as(live.rider_user), live.vendor_user
     assert _go(rider, live, "start-return")["status"] == "returning_to_vendor"
     # The rider can't finish it themselves.

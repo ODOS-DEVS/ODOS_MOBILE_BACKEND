@@ -22,6 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.place_name import clean_place_name
 from app.schemas.money import OptionalPriceOut, PriceIn, PriceOut
 
 
@@ -147,6 +148,8 @@ class TripPartRead(BaseModel):
     delivery_id: uuid.UUID
     number: int
     shop: str | None
+    #: What the shop knows it by. One stop can hold several orders.
+    order_number: str | None = None
 
 
 class TripStopRead(BaseModel):
@@ -219,13 +222,15 @@ class DeliveryRead(BaseModel):
     #: What the rider gets for bringing it back when the customer wasn't there.
     #: Null when nothing is due: a shop's own rider, no pay set, or the rider's side.
     failed_trip_pay: OptionalPriceOut = None
+    #: Already paid beside rider_pay_amount: waiting at the shop, or a trip called off there.
+    extra_pay: PriceOut = 0
     #: ODOS looks at this trip before paying it: the phone wasn't seen at the address.
     failed_trip_pay_checked: bool = False
     distance_km: float | None = None
     fleet: str = "odos"
     #: How the rider came to have it: "offer" (went out to riders and they took
-    #: it), "asked" (the shop picked them and they said yes), "shop" or "odos"
-    #: (given to them outright by either).
+    #: it), "asked" (the shop picked them and they said yes), "day" (on a run they
+    #: booked and took), "shop" or "odos" (given to them outright by either).
     came_by: str | None = None
     #: When it ended, however it ended. Null while it is still running.
     finished_at: datetime | None = None
@@ -334,6 +339,11 @@ class CourierApplicationCreate(BaseModel):
         mode="before",
     )(_blank_to_none)
 
+    @field_validator("city")
+    @classmethod
+    def _town_is_a_name(cls, value: str) -> str:
+        return clean_place_name(value)
+
     @field_validator("id_document_url", "licence_document_url", "vehicle_photo_url")
     @classmethod
     def _https_only(cls, value: str | None) -> str | None:
@@ -435,6 +445,8 @@ class CourierWalletTransactionRead(BaseModel):
     kind: str
     amount: PriceOut
     delivery_id: uuid.UUID | None
+    #: One order from two shops is paid in two parts, alike but for this.
+    shop: str | None = None
     note: str | None
     created_at: datetime
 

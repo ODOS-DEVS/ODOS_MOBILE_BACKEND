@@ -67,8 +67,12 @@ def require_ghana_region(value: str | None) -> str | None:
 _SOUTH, _NORTH, _WEST, _EAST = 4.6, 11.3, -3.4, 1.4
 
 
+def is_in_ghana(latitude: float, longitude: float) -> bool:
+    return _SOUTH <= latitude <= _NORTH and _WEST <= longitude <= _EAST
+
+
 def require_pin_in_ghana(latitude: float, longitude: float) -> None:
     """Pydantic helper: a pin abroad is a phone that isn't at the address, and
     would send a rider nowhere."""
-    if not (_SOUTH <= latitude <= _NORTH and _WEST <= longitude <= _EAST):
+    if not is_in_ghana(latitude, longitude):
         raise ValueError("That pin is outside Ghana. Move it to the delivery address.")

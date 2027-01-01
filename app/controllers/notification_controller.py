@@ -1,7 +1,9 @@
+import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models import NotificationEvent, NotificationRead, Order, User
@@ -94,16 +96,19 @@ def _audience_filter(user: User) -> tuple:
     included vendor rows the list then hid (INT-001).
 
     A rider's withdrawals share their kinds with a shop's, so anything that
-    opens in the rider app stays, whatever its kind.
+    opens in the rider app stays, whatever its kind. So does the answer to a
+    shop application: a turned-down applicant is not a vendor, and it is theirs.
     """
     if _is_approved_vendor(user):
         return ()
     return (
         or_(
             NotificationEvent.route_type.like("courier!_%", escape="!"),
+            NotificationEvent.kind == "vendor_rejected",
             and_(
                 NotificationEvent.kind.notin_(tuple(VENDOR_KINDS)),
                 NotificationEvent.kind.not_like("vendor_%"),
+                func.coalesce(NotificationEvent.route_type, "").not_like("vendor!_%", escape="!"),
             ),
         ),
     )
@@ -174,8 +179,8 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             db,
             user,
             kind="email_verified",
-            title="Email verified successfully",
-            body="Your account is fully verified and ready for secure shopping.",
+            title="Your email is verified",
+            body="You can now use everything on ODOS.",
             icon="mail-outline",
             accent="success",
             action_label="View profile",
@@ -197,7 +202,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
             db,
             user,
             kind="order_placed",
-            title="Order placed successfully",
+            title="Order placed",
             body=f"Order #{order.order_number} was placed.",
             icon="bag-handle-outline",
             accent="neutral",
@@ -213,7 +218,7 @@ def _bootstrap_notification_events(db: Session, user: User) -> None:
                 user,
                 kind="order_delivered",
                 title="Order delivered",
-                body=f"Order #{order.order_number} has arrived successfully.",
+                body=f"Order #{order.order_number} has arrived.",
                 icon="checkmark-done-outline",
                 accent="success",
                 action_label="View receipt",
@@ -311,43 +316,21 @@ def mark_notification_keys_read(
     *,
     mark_all: bool = False,
 ) -> list[str]:
-    if mark_all:
-        notification_ids = list(
-            db.scalars(
-                select(NotificationEvent.id).where(NotificationEvent.user_id == user.id)
-            ).all()
-        )
-        unique_keys = [
-            _normalize_notification_key(notification_id) for notification_id in notification_ids
-        ]
-    else:
-        unique_keys = [
-            _normalize_notification_key(key) for key in dict.fromkeys(keys) if str(key).strip()
-        ]
-    if not unique_keys:
-        return list_notification_read_keys(db, user)
-
-    existing = {
-        _normalize_notification_key(key)
-        for key in db.scalars(
-            select(NotificationRead.notification_key).where(
-                NotificationRead.user_id == user.id,
-            )
-        ).all()
-    }
-
-    for key in unique_keys:
-        if key in existing:
-            continue
-        db.add(
-            NotificationRead(
-                user_id=user.id,
-                notification_key=key,
-                read_at=datetime.now(UTC),
-            )
-        )
-
-    db.commit()
+    wanted = None if mark_all else {_normalize_notification_key(key) for key in keys}
+    # Only their own notices are kept, so nothing else can pile up here.
+    own = map(
+        _normalize_notification_key,
+        db.scalars(select(NotificationEvent.id).where(NotificationEvent.user_id == user.id)),
+    )
+    fresh = [
+        {"id": uuid.uuid4(), "user_id": user.id, "notification_key": key, "read_at": datetime.now(UTC)}
+        for key in {*own}.difference(list_notification_read_keys(db, user))
+        if wanted is None or key in wanted
+    ]
+    if fresh:
+        # Reading the same notice on two devices at once is still one reading.
+        db.execute(pg_insert(NotificationRead).values(fresh).on_conflict_do_nothing())
+        db.commit()
     return list_notification_read_keys(db, user)
 
 

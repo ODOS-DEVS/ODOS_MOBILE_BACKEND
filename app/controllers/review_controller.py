@@ -165,22 +165,22 @@ def list_user_reviews(db: Session, user: User) -> list[UserReviewRead]:
     return [_serialize_user_review(db, review) for review in reviews]
 
 
+def _has_arrived(order: Order, product_id: str) -> bool:
+    """One shop's package can arrive while another shop is still packing the rest."""
+    delivered = {package.vendor_user_id for package in order.packages if package.vendor_status == "delivered"}
+    return any(item.product_id == product_id and item.vendor_user_id in delivered for item in order.items)
+
+
 def upsert_review(db: Session, user: User, payload: ReviewUpsert) -> UserReviewRead:
     order = db.scalar(
         select(Order)
-        .options(selectinload(Order.items))
+        .options(selectinload(Order.items), selectinload(Order.packages))
         .where(Order.id == payload.order_id, Order.user_id == user.id)
     )
     if not order:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="That order was not found.",
-        )
-
-    if order.status != "delivered":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only delivered orders can be reviewed.",
         )
 
     matching_item = next(
@@ -191,6 +191,11 @@ def upsert_review(db: Session, user: User, payload: ReviewUpsert) -> UserReviewR
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That product was not part of the selected order.",
+        )
+    if order.status != "delivered" and not _has_arrived(order, payload.product_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only delivered orders can be reviewed.",
         )
     # A vendor reviewing their own product is not a customer's opinion,
     # whatever order sits behind it (BIZ-013). Orders placed before checkout

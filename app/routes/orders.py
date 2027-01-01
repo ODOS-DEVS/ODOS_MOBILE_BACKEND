@@ -20,9 +20,10 @@ from app.controllers.order_controller import (
     request_order_reschedule,
     submit_order_delivery_rating,
 )
+from app.controllers.voucher_controller import count_unknown_code
 from app.core.auth import get_current_user
 from app.core.database import get_db
-from app.helpers.request_models import validated_from
+from app.helpers.request_models import json_body, validated_from
 from app.models import User
 from app.schemas.order import (
     OrderCancellationDecision,
@@ -132,6 +133,7 @@ def create_new_order(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    count_unknown_code(db, current_user, payload.voucher_code)
     return create_order(db, current_user, payload)
 
 
@@ -275,6 +277,8 @@ async def create_order_return_request(
             for upload in form_data.getlist("images")
             if getattr(upload, "filename", None)
         ]
+        # Nothing goes into storage for an order that isn't theirs.
+        await run_in_threadpool(get_order, db, current_user, order_id)
         evidence_image_urls = await save_image_uploads(uploads, folder="returns/evidence")
         payload = validated_from(
             ReturnRequestCreate,
@@ -288,7 +292,7 @@ async def create_order_return_request(
             }
         )
     else:
-        payload = validated_from(ReturnRequestCreate, await request.json())
+        payload = validated_from(ReturnRequestCreate, await json_body(request))
 
     # Blocking database work: off the event loop (INT-009).
     return await run_in_threadpool(create_return_request, db, current_user, order_id, payload)

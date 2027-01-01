@@ -104,6 +104,7 @@ def process_booking_escrow_release() -> None:
     import logging
 
     from app.core.database import SessionLocal
+    from app.services.service_notifications import notify_funds_released
 
     logger = logging.getLogger(__name__)
     db = SessionLocal()
@@ -133,8 +134,11 @@ def process_booking_escrow_release() -> None:
                     db.rollback()
                     continue
 
-                confirm_and_release(db, locked, reason=RELEASE_AUTO, now=moment)
+                released = confirm_and_release(db, locked, reason=RELEASE_AUTO, now=moment)
                 db.commit()
+                if released > 0:
+                    notify_funds_released(db, locked, amount=released)
+                    db.commit()
             except Exception:
                 db.rollback()
                 logger.exception(

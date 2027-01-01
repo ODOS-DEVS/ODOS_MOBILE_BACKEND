@@ -32,6 +32,7 @@ from app.services.delivery_settlement_service import (
 )
 from app.services.inventory_service import record_stock_change
 from app.services.money_text import cedis
+from app.services.negotiation_service import give_back_agreements
 from app.services.order_timeline_service import record_order_status_event
 from app.services.refund_service import (
     open_refund_for,
@@ -333,6 +334,7 @@ def _finalise_cancellation(
         order.refund_status = st.REFUND_PENDING
     else:
         order.refund_status = st.REFUND_NOT_APPLICABLE
+        give_back_agreements(db, order)
 
     record_order_status_event(
         db,
@@ -369,7 +371,7 @@ def _finalise_cancellation(
     # holding the payment. Saying so is the difference between a notice and a scare.
     vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
     if refund is not None:
-        vendor_body += " ODOS is refunding the customer — nothing is owed by you."
+        vendor_body += " ODOS is refunding the customer, and nothing is owed by you."
     # Unpaid orders never reached a vendor, so they hear nothing about them
     # (BIZ-002: vendors were told "Paid order cancelled" about orders they
     # could not see).
@@ -882,6 +884,20 @@ def settle_cancelled_package(
         order.status = st.ORDER_CANCELLED
         order.cancellation_status = st.CANCEL_COMPLETED
         order.cancelled_at = datetime.now(UTC)
+        order.tracking_eta = None
+    elif package is not None:
+        # When every other shop has already delivered, this was the last thing
+        # outstanding: the order is finished, and can be returned and reviewed.
+        from app.services.loyalty_service import award_order_loyalty_points
+        from app.services.order_package_service import recompute_order_rollup
+
+        recompute_order_rollup(order)
+        if order.status == st.ORDER_DELIVERED:
+            order.tracking_eta = None
+            try:
+                award_order_loyalty_points(db, order)
+            except Exception:
+                logger.exception("Failed to award loyalty points for order %s", order.id)
 
     return refund
 

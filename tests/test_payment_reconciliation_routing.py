@@ -47,10 +47,11 @@ class _FakeSession:
 
 
 class _FakeTransaction:
-    def __init__(self, provider, reference, order=object()):
+    def __init__(self, provider, reference, order=object(), booking_id=None):
         self.provider = provider
         self.reference = reference
         self.order = order
+        self.booking_id = booking_id
 
 
 @pytest.fixture
@@ -158,3 +159,14 @@ def test_grace_and_giveup_windows_are_still_bounded():
     assert svc.GRACE_WINDOW_MINUTES > 0
     assert timedelta(hours=svc.GIVE_UP_AFTER_HOURS) >= timedelta(hours=1)
     assert frozenset({"kutanapay", "paystack"}) == svc.RECONCILABLE_PROVIDERS
+
+
+def test_a_booking_payment_is_asked_about_too(routed, monkeypatch):
+    """It has no order, so it used to be skipped: paid, never confirmed and never refunded."""
+    import app.controllers.booking_payment_controller as bookings
+
+    asked = []
+    monkeypatch.setattr(bookings, "verify_booking_payment", lambda _db, row: asked.append(row.reference))
+    _run([_FakeTransaction("kutanapay", "odos-booking", order=None, booking_id="b1")])
+    assert asked == ["odos-booking"]
+    assert routed["kutanapay"] == []

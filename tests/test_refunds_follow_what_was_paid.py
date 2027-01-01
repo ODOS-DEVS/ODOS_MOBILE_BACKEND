@@ -151,3 +151,18 @@ def test_an_admin_cannot_refund_more_than_was_paid(db, make_user):
             reviewed_by_user_id=None, max_refund_amount=200.0,
         )
     assert "180.00" in str(caught.value)
+
+
+def test_a_part_refund_takes_only_that_part_back_from_the_shop(db, make_user):
+    """The shop used to lose the whole sale while the customer got half of it."""
+    from app.services.return_request_service import refunded_share
+
+    order, (shirt_return, _) = _delivered_voucher_order(db, make_user)
+    shirt_return.refund_amount = 90.0          # 180 was paid for it
+    share = refunded_share(db, shirt_return)
+    assert share == 0.5
+    whole = return_reversal_breakdown(order, shirt_return.order_item, 1, commission_rate=0.01)
+    half = return_reversal_breakdown(order, shirt_return.order_item, 1, commission_rate=0.01, share=share)
+    assert half == {name: round(amount / 2, 2) for name, amount in whole.items()}
+    shirt_return.refund_amount = 180.0
+    assert refunded_share(db, shirt_return) == 1.0

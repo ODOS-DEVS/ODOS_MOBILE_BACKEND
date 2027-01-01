@@ -33,6 +33,7 @@ from app.controllers.store_section_controller import (
     set_section_cover,
     update_vendor_section,
 )
+from app.controllers.vendor.campaigns import _serialize_vendor_voucher as serialize_vendor_voucher
 from app.controllers.vendor.insights import fetch_vendor_insights, fetch_vendor_order_summary
 from app.controllers.vendor.refunds import list_vendor_refunds
 from app.controllers.vendor_controller import (
@@ -86,15 +87,21 @@ from app.controllers.vendor_fleet_controller import (
     revoke_vendor_rider_invite,
 )
 from app.controllers.wallet_controller import (
+    _serialize_vendor_withdrawal_request as serialize_withdrawal_request,
+)
+from app.controllers.wallet_controller import (
     create_vendor_withdrawal_request,
     fetch_vendor_wallet,
     list_vendor_payout_institutions,
     update_vendor_payout_details,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import limit_voucher_gift
 from app.helpers.request_models import validated
-from app.models import User
+from app.models import User, VendorWithdrawalRequest, Voucher
+from app.models.inventory import MAX_STOCK
 from app.schemas.admin import AdminMerchandisingCampaignOptInRead
 from app.schemas.catalog import (
     VendorCampaignBriefRead,
@@ -182,15 +189,6 @@ def _split_multiline_values(value: str | None) -> list[str] | None:
         return None
     cleaned = [item.strip() for item in value.splitlines() if item.strip()]
     return cleaned or None
-
-
-def _parse_optional_int(value: str | None) -> int | None:
-    if value is None:
-        return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    return int(cleaned)
 
 
 def _blank_to_none(value: str | None) -> str | None:
@@ -506,8 +504,13 @@ def post_vendor_wallet_withdrawal(
     payload: VendorWithdrawalCreate,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_vendor_withdrawal_request(db, current_user, payload)
+    made = idempotency.create_once(
+        db, VendorWithdrawalRequest, "vendor-withdrawal", current_user.id, idempotency_key,
+        lambda: create_vendor_withdrawal_request(db, current_user, payload),
+    )
+    return serialize_withdrawal_request(db.get(VendorWithdrawalRequest, made.id))
 
 
 @router.get("/products", response_model=list[VendorProductRead])
@@ -540,7 +543,7 @@ async def add_vendor_product(
     category: Annotated[str, Form(min_length=1, max_length=120)],
     # Text, parsed by the schema with Decimal so 150.50 stays 150.50 (D9).
     price: Annotated[str, Form(min_length=1, max_length=20)],
-    stock: Annotated[int, Form(ge=0)],
+    stock: Annotated[int, Form(ge=0, le=MAX_STOCK)],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
     old_price: Annotated[str | None, Form()] = None,
@@ -562,9 +565,9 @@ async def add_vendor_product(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     # A retried create returns the product the first attempt made (A5-R6).
-    from app.core import idempotency
-
-    earlier = idempotency.claim("vendor-product", current_user.id, idempotency_key)
+    # Kept apart from `current_user`, which can't be read once a save has failed.
+    seller_id = current_user.id
+    earlier = idempotency.claim("vendor-product", seller_id, idempotency_key)
     if earlier:
         from app.controllers.vendor_controller import serialize_vendor_product
         from app.models import Product
@@ -592,15 +595,15 @@ async def add_vendor_product(
         is_returnable=is_returnable,
         is_negotiable=is_negotiable,
         min_acceptable_price=_blank_to_none(min_acceptable_price),
-        negotiation_max_quantity=_parse_optional_int(negotiation_max_quantity),
+        negotiation_max_quantity=_blank_to_none(negotiation_max_quantity),
         negotiation_note=negotiation_note,
     )
     try:
         created = await create_vendor_product(db, current_user, payload, images)
     except Exception:
-        idempotency.release("vendor-product", current_user.id, idempotency_key)
+        idempotency.release("vendor-product", seller_id, idempotency_key)
         raise
-    idempotency.remember("vendor-product", current_user.id, idempotency_key, created.id)
+    idempotency.remember("vendor-product", seller_id, idempotency_key, created.id)
     return created
 
 
@@ -631,7 +634,9 @@ async def patch_vendor_product(
     subcategory: Annotated[str | None, Form(max_length=120)] = None,
     price: Annotated[str | None, Form(max_length=20)] = None,
     old_price: Annotated[str | None, Form()] = None,
-    stock: Annotated[int | None, Form(ge=0)] = None,
+    stock: Annotated[int | None, Form(ge=0, le=MAX_STOCK)] = None,
+    #: The count the seller was looking at when they changed it.
+    stock_was: Annotated[int | None, Form(ge=0)] = None,
     image_key: Annotated[str | None, Form(min_length=1, max_length=100)] = None,
     image_url: Annotated[str | None, Form(max_length=500)] = None,
     image_urls: Annotated[str | None, Form(max_length=4000)] = None,
@@ -646,6 +651,8 @@ async def patch_vendor_product(
     negotiation_max_quantity: Annotated[str | None, Form()] = None,
     negotiation_note: Annotated[str | None, Form(max_length=255)] = None,
     status_value: Annotated[str | None, Form(alias="status", max_length=30)] = None,
+    #: Fields to empty, by name and separated by commas, such as "color_options,size_options".
+    clear: Annotated[str | None, Form(max_length=255)] = None,
     images: list[UploadFile] | None = File(default=None),
 ):
     # Only the fields the client actually sent.
@@ -664,10 +671,8 @@ async def patch_vendor_product(
     # gets through, and the SCHEMA normalises it to None — so "not mentioned" and "mentioned as
     # empty" stay distinguishable here even though both end up null downstream.
     #
-    # In practice the controller does not currently clear a column either way (sending
-    # `subcategory=` leaves the existing value), so clearing a field is not expressible through
-    # this endpoint. Noted rather than changed: that is a separate decision from stopping the
-    # data loss, and widening it here would risk the very thing this filter just fixed.
+    # A blank never empties a column, so an app that sends one for something it did not load
+    # does no harm. Emptying is asked for by name, in `clear`.
     fields = {
         "name": name,
         "description": description,
@@ -688,7 +693,7 @@ async def patch_vendor_product(
         "is_returnable": is_returnable,
         "is_negotiable": is_negotiable,
         "min_acceptable_price": _blank_to_none(min_acceptable_price),
-        "negotiation_max_quantity": _parse_optional_int(negotiation_max_quantity),
+        "negotiation_max_quantity": _blank_to_none(negotiation_max_quantity),
         "negotiation_note": negotiation_note,
         "status": status_value,
     }
@@ -696,7 +701,9 @@ async def patch_vendor_product(
         VendorProductUpdate,
         **{key: value for key, value in fields.items() if value is not None},
     )
-    return await update_vendor_product(db, current_user, product_id, payload, images)
+    return await update_vendor_product(
+        db, current_user, product_id, payload, images, clear=_split_csv_values(clear) or (), stock_was=stock_was
+    )
 
 
 @router.delete("/products/{product_id}", response_model=MessageResponse)
@@ -726,7 +733,9 @@ def patch_vendor_product_stock_route(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return patch_vendor_product_stock(db, current_user, product_id, payload.stock)
+    return patch_vendor_product_stock(
+        db, current_user, product_id, payload.stock, stock_was=payload.stock_was
+    )
 
 
 @router.get(
@@ -811,8 +820,13 @@ def post_vendor_voucher(
     payload: VendorVoucherUpsert,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_vendor_voucher(db, current_user, payload)
+    made = idempotency.create_once(
+        db, Voucher, "vendor-voucher", current_user.id, idempotency_key,
+        lambda: create_vendor_voucher(db, current_user, payload),
+    )
+    return serialize_vendor_voucher(db.get(Voucher, made.id))
 
 
 @router.patch("/vouchers/{voucher_id}", response_model=VendorVoucherRead)
@@ -832,6 +846,7 @@ def post_vendor_voucher_gift(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    limit_voucher_gift(current_user)
     return gift_vendor_voucher(db, current_user, voucher_id, payload)
 
 
@@ -1205,6 +1220,11 @@ async def patch_vendor_store(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="business_hours must be valid JSON.",
                 ) from exc
+            if not isinstance(parsed_business_hours, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="business_hours must be the days of the week and their times.",
+                )
 
     return await update_vendor_store(
         db,

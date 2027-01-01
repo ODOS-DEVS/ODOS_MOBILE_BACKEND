@@ -74,6 +74,17 @@ def build_voucher_reward_text(
     return "FREE DELIVERY"
 
 
+def closed_shops(db: Session, store_ids) -> set[str]:
+    """Which of these shops shoppers can't open right now. A suspended shop's
+    vouchers are neither shown nor taken until it is back."""
+    from app.controllers.saved_store_controller import PUBLIC_STORE_STATUSES
+
+    ids = {store_id for store_id in store_ids if store_id}
+    if not ids:
+        return set()
+    return set(db.scalars(select(Store.id).where(Store.id.in_(ids), Store.status.notin_(PUBLIC_STORE_STATUSES))))
+
+
 def voucher_status(voucher: Voucher, *, now: datetime, overall_count: int) -> str:
     if not voucher.is_active:
         return "disabled"
@@ -139,7 +150,8 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
     """Row-lock + recount immediately before order persistence, closing the TOCTOU
     window between the unlocked check in validate_voucher_for_checkout and the
     locked recheck in activate_order_after_payment. No-ops for unlimited vouchers."""
-    if voucher.per_user_limit is None and voucher.usage_limit is None:
+    first_order_only = bool(getattr(voucher, "first_order_only", False))
+    if voucher.per_user_limit is None and voucher.usage_limit is None and not first_order_only:
         return
     try:
         db.execute(text("SET LOCAL lock_timeout = '3000ms'"))
@@ -159,6 +171,10 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
         _raise_voucher_error("This voucher is no longer available.")
     if locked.per_user_limit is not None and user_count >= locked.per_user_limit:
         _raise_voucher_error("This voucher has already been used.")
+    if first_order_only and user_count > 0:
+        _raise_voucher_error(
+            "This voucher is only valid on your first order, and an order you haven't paid for is holding it."
+        )
 
 
 def _assignment_for_user(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) -> VoucherAssignment | None:
@@ -235,10 +251,7 @@ def _line_is_eligible(
     if eligible_stores and store_id not in eligible_stores:
         return False
 
-    owner_type = getattr(voucher, "owner_type", None) or (
-        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
-    )
-    if owner_type == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
+    if voucher_owner(voucher) == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
         # Vendor vouchers may never discount another store's products.
         if not voucher.store_id or store_id != voucher.store_id:
             return False
@@ -410,7 +423,7 @@ def validate_voucher_for_checkout(
         _raise_voucher_error("This voucher has expired.")
     if current_status == "limit_reached":
         _raise_voucher_error("This voucher has reached its usage limit.")
-    if current_status == "disabled":
+    if current_status == "disabled" or closed_shops(db, [voucher.store_id]):
         _raise_voucher_error("This voucher is no longer available.")
 
     if voucher.availability == "assigned" and assignment is None:
@@ -472,7 +485,8 @@ def validate_voucher_for_checkout(
     if voucher.scope in {"store", "product", "category"} and eligible_subtotal_amount <= 0:
         if voucher.scope == "store":
             label = store_name or "that store"
-            _raise_voucher_error(f"This voucher only applies to items from {label}.")
+            what = "chosen products" if voucher.product_ids or voucher.excluded_product_ids else "items"
+            _raise_voucher_error(f"This voucher only applies to {what} from {label}.")
         if voucher.scope == "product":
             _raise_voucher_error("This voucher does not apply to items in your cart.")
         _raise_voucher_error("This voucher does not apply to items in your cart.")
@@ -512,6 +526,13 @@ def is_voucher_publicly_listable(voucher: Voucher) -> bool:
     if voucher.availability not in PUBLIC_VOUCHER_AVAILABILITY:
         return False
     return getattr(voucher, "approval_status", APPROVED_VOUCHER_STATUS) == APPROVED_VOUCHER_STATUS
+
+
+def voucher_owner(voucher: Voucher) -> str:
+    """Who made the offer, and so who pays for it: "vendor" or "platform"."""
+    return getattr(voucher, "owner_type", None) or (
+        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
+    )
 
 
 def resolve_voucher_owner_type(
@@ -574,6 +595,17 @@ def validate_voucher_configuration(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Percent vouchers cannot exceed 100%.",
+        )
+    if discount_type in {"percent", "fixed"} and discount_value <= 0 and promotion_type != "bogo":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter how much the voucher takes off.",
+        )
+    if owner_type == "vendor" and discount_type == "bogo":
+        # The seller form has no buy and get quantities, so it could never take anything off.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Shop vouchers take off a percentage or a fixed amount.",
         )
     if owner_type == "vendor":
         if scope != "store" or not store_id:

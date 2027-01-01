@@ -56,6 +56,8 @@ class DayBookingRead(BaseModel):
     status: str
     at_least: float
     trip_id: UUID | None
+    #: The run was ridden to its last stop.
+    finished: bool = False
 
 
 class DaysRead(BaseModel):

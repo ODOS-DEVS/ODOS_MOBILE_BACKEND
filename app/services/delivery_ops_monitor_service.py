@@ -175,9 +175,9 @@ def _notify_customer_running_late(db: Session, order: Order, minutes_in_stage: i
             kind=CUSTOMER_LATE_KIND,
             title="Your order is running late",
             body=(
-                f"Order #{order.order_number} has been in its current step for {waited}. "
-                "Our team has been alerted and is chasing it now — tap to see live "
-                "status or message support."
+                f"Order {order.order_number} has not moved for {waited}. "
+                "Our team knows and is on it. Open the order to see where it is, "
+                "or to message support."
             ),
             icon="time-outline",
             accent="warning",
@@ -189,7 +189,7 @@ def _notify_customer_running_late(db: Session, order: Order, minutes_in_stage: i
             user=user,
             title="Your order is running late",
             body=(
-                f"We're chasing order #{order.order_number} — our team has been alerted."
+                f"Our team is on order {order.order_number}. Open it to see where it is."
             ),
             order=order,
             notification_event=event,

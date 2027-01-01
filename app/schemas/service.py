@@ -7,10 +7,19 @@ accident. Amounts appear in responses, computed by `service_pricing`.
 """
 
 import uuid
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from enum import Enum
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app.models.service import (
     BOOKING_TYPES,
@@ -19,12 +28,26 @@ from app.models.service import (
     PREFERRED_TIME_WINDOWS,
     PRICING_MODELS,
 )
-from app.schemas.money import PriceIn
+from app.schemas.money import PriceIn, parse_price
 from app.services.finance_math import MAX_AMOUNT
 from app.services.service_disputes import (
     DISPUTE_OUTCOMES_SOUGHT,
     DISPUTE_REASONS,
 )
+
+
+def _cedis_or_free(value: float) -> float:
+    return parse_price(value) or 0.0 if value else 0.0
+
+
+#: A listing's own price: whole pesewas up to what a payment can hold. Nothing is allowed, for free work.
+ListPrice = Annotated[float, Field(ge=0), AfterValidator(_cedis_or_free)]
+#: One line someone typed. Spaces around it don't count towards its length.
+Words = Annotated[str, StringConstraints(strip_whitespace=True)]
+Line = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
+TWO_WEEKS = 60 * 24 * 14
+#: A time on the shop's own clock. An offset sent with it can't be compared with one sent without.
+ClockTime = Annotated[time, AfterValidator(lambda value: value.replace(tzinfo=None))]
 
 # --------------------------------------------------------------------------
 # Categories
@@ -60,6 +83,11 @@ class ServiceCategoryWrite(BaseModel):
     parent_id: str | None = None
     sort_order: int = 0
     is_active: bool = True
+
+    @field_validator("parent_id")
+    @classmethod
+    def blank_means_top_level(cls, value: str | None) -> str | None:
+        return value or None
 
     @field_validator("slug")
     @classmethod
@@ -107,14 +135,14 @@ class ServicePackageWrite(BaseModel):
     a price and an offer.
     """
 
-    title: str = Field(min_length=2, max_length=140)
+    title: Words = Field(min_length=2, max_length=140)
     description: str | None = Field(default=None, max_length=1000)
-    price: float = Field(ge=0)
+    price: ListPrice
     #: Stored in minutes, written by the UI as "half a day". Optional: plenty
     #: of work has no predictable length.
-    duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 14)
+    duration_minutes: int | None = Field(default=None, gt=0, le=TWO_WEEKS)
     #: What the customer gets, one line each.
-    inclusions: list[str] = Field(default_factory=list, max_length=20)
+    inclusions: list[Line] = Field(default_factory=list, max_length=20)
     #: Smallest order: fifty plates, ten shirts.
     min_quantity: int = Field(default=1, ge=1, le=10_000)
     is_active: bool = True
@@ -128,9 +156,9 @@ class ServiceAddonWrite(BaseModel):
     taken more than once, and adds its own time to the job.
     """
 
-    title: str = Field(min_length=2, max_length=140)
+    title: Words = Field(min_length=2, max_length=140)
     description: str | None = Field(default=None, max_length=1000)
-    price: float = Field(ge=0)
+    price: ListPrice
     duration_minutes: int = Field(default=0, ge=0, le=60 * 24)
     max_quantity: int = Field(default=1, ge=1, le=100)
     is_active: bool = True
@@ -317,7 +345,7 @@ class ProjectRead(BaseModel):
 class ProjectWrite(BaseModel):
     """What a provider sends to add or change a project. Photographs go separately."""
 
-    title: str = Field(min_length=2, max_length=160)
+    title: Words = Field(min_length=2, max_length=160)
     summary: str | None = Field(default=None, max_length=300)
     description: str | None = Field(default=None, max_length=5000)
     location: str | None = Field(default=None, max_length=160)
@@ -327,14 +355,21 @@ class ProjectWrite(BaseModel):
     #: The listing this shows off; null shows it on every listing of the store.
     service_id: str | None = None
     is_published: bool = True
-    sort_order: int = 0
+    sort_order: int = Field(default=0, ge=0, le=9_999)
 
-    @field_validator("title", "summary", "description", "location", "duration_label", mode="before")
+    @field_validator("summary", "description", "location", "duration_label", mode="before")
     @classmethod
     def _strip(cls, value):
         if isinstance(value, str):
             value = value.strip()
             return value or None
+        return value
+
+    @field_validator("completed_on")
+    @classmethod
+    def _already_done(cls, value: date | None) -> date | None:
+        if value and value > datetime.now(UTC).date():
+            raise ValueError("Past work can't have a day that hasn't come yet.")
         return value
 
     @field_validator("tags")
@@ -368,6 +403,13 @@ class ServiceDetailRead(ServiceSummaryRead):
     #: Published past work: this listing's first, then the provider's general projects.
     projects: list[ProjectRead] = []
 
+
+class OwnServiceRead(ServiceDetailRead):
+    """A listing read by its own provider, who has to see why it was sent back."""
+
+    rejection_reason: str | None = None
+
+
 class ServiceWrite(BaseModel):
     """Provider-supplied listing fields.
 
@@ -376,19 +418,19 @@ class ServiceWrite(BaseModel):
     public catalogue by setting a field.
     """
 
-    title: str = Field(min_length=3, max_length=255)
+    title: Words = Field(min_length=3, max_length=255)
     summary: str | None = Field(default=None, max_length=300)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=10_000)
     category_id: str | None = None
     subcategory_id: str | None = None
     pricing_model: str = "fixed"
     booking_type: str = "request"
     payment_timing: str = "upfront"
-    base_price: float = Field(default=0.0, ge=0)
-    duration_minutes: int | None = Field(default=None, gt=0)
+    base_price: ListPrice = 0.0
+    duration_minutes: int | None = Field(default=None, gt=0, le=TWO_WEEKS)
     buffer_minutes: int = Field(default=0, ge=0, le=240)
     location_modes: list[str] | None = None
-    service_areas: list[str] | None = None
+    service_areas: list[Line] | None = Field(default=None, max_length=40)
     lead_time_hours: int = Field(default=2, ge=0, le=720)
     max_advance_days: int = Field(default=60, ge=1, le=365)
     requirements_note: str | None = None
@@ -434,10 +476,18 @@ class ServiceWrite(BaseModel):
 # Availability
 # --------------------------------------------------------------------------
 
+class WorkingStyle(BaseModel):
+    """Whether one person does every service, so one booking takes the time for all."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    works_alone: bool
+
+
 class AvailabilityRuleWrite(BaseModel):
     weekday: int = Field(ge=0, le=6)
-    start_time: time
-    end_time: time
+    start_time: ClockTime
+    end_time: ClockTime
 
     @field_validator("end_time")
     @classmethod
@@ -458,11 +508,26 @@ class AvailabilityRuleRead(AvailabilityRuleWrite):
 class AvailabilityExceptionWrite(BaseModel):
     exception_date: date
     is_available: bool = False
-    start_time: time | None = None
-    end_time: time | None = None
+    start_time: ClockTime | None = None
+    end_time: ClockTime | None = None
     note: str | None = Field(default=None, max_length=255)
     #: Null closes the date for every service the store runs.
     service_id: str | None = None
+
+    @model_validator(mode="after")
+    def hours_make_sense(self) -> "AvailabilityExceptionWrite":
+        if not self.is_available:
+            return self
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Give both an opening and a closing time.")
+        if self.start_time and self.end_time and self.end_time <= self.start_time:
+            raise ValueError("Closing time must be after opening time.")
+        return self
+
+    @field_validator("service_id")
+    @classmethod
+    def blank_means_every_service(cls, value: str | None) -> str | None:
+        return value or None
 
 
 class AvailabilityExceptionRead(BaseModel):
@@ -577,7 +642,7 @@ class BookingStatusEventRead(BaseModel):
 class TeamMemberWrite(BaseModel):
     """What a provider sends when adding or editing someone on their team."""
 
-    full_name: str = Field(min_length=2, max_length=160)
+    full_name: Words = Field(min_length=2, max_length=160)
     role_title: str | None = Field(default=None, max_length=120)
     phone_number: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=255)
@@ -587,18 +652,20 @@ class TeamMemberWrite(BaseModel):
     #: provider's decision, not a side effect of adding them to a rota.
     is_public: bool = False
     is_active: bool = True
-    sort_order: int = 0
+    sort_order: int = Field(default=0, ge=0, le=9_999)
 
     @field_validator("role_title", "phone_number", "email", "avatar_url", mode="before")
     @classmethod
     def _blank_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         return value.strip() or None
 
     @field_validator("specialties", mode="before")
     @classmethod
     def _clean_specialties(cls, value: list[str] | None) -> list[str]:
+        if value is not None and not isinstance(value, list):
+            return value
         seen: list[str] = []
         for entry in value or []:
             cleaned = " ".join(str(entry).split())[:120]
@@ -705,6 +772,9 @@ class BookingRead(BaseModel):
     #: older client that has never seen the field keeps parsing the payload,
     #: and present so a client can stop offering a review the API will refuse.
     has_review: bool = False
+    #: Whether the customer is still to say the work is done, so a list can ask
+    #: for that rather than for a review. Null from a server older than the field.
+    awaiting_confirmation: bool | None = None
     #: Who is going, when the provider has said. Null is the normal state and
     #: the only one a one-person trade ever has. Defaulted so a client that
     #: has never seen the field keeps parsing the payload.
@@ -1111,13 +1181,13 @@ class ServiceReviewRead(BaseModel):
 class QuotationRequestWrite(BaseModel):
     """A customer describing a job. No price — that is what they are asking."""
 
-    brief: str = Field(min_length=10, max_length=4000)
+    brief: Words = Field(min_length=10, max_length=4000)
     preferred_date: date | None = None
     location_mode: str | None = None
     location_city: str | None = Field(default=None, max_length=120)
     #: Optional, and deliberately not a cap on the quote. A provider who knows
     #: the budget can propose the job that fits it instead of guessing high.
-    budget_amount: float | None = Field(default=None, ge=0)
+    budget_amount: float | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     #: The tier the customer was looking at when they asked. "Like your
     #: Standard but for two rooms" is the commonest shape of enquiry there is.
     package_id: uuid.UUID | None = None
@@ -1141,11 +1211,13 @@ class QuotationSendWrite(BaseModel):
     # rounded to 0.00 after the > 0 check and could never be accepted (BIZ-043).
     amount: PriceIn = Field(gt=0, le=MAX_AMOUNT)
     message: str | None = Field(default=None, max_length=2000)
-    estimated_duration_minutes: int | None = Field(default=None, gt=0)
+    estimated_duration_minutes: int | None = Field(default=None, gt=0, le=60 * 24 * 60)
     validity_days: int | None = Field(default=None, ge=1, le=90)
 
 
 class QuotationAcceptWrite(BaseModel):
+    #: The price on the accepting side's screen. Refused if it has moved since.
+    amount: float | None = None
     start_at: datetime | None = None
     location_address: str | None = Field(default=None, max_length=500)
     customer_note: str | None = Field(default=None, max_length=2000)
@@ -1211,6 +1283,7 @@ class QuotationRead(BaseModel):
     package_id: uuid.UUID | None = None
     #: Who is asking, and which tier they started from. The provider's queue
     #: showed a brief with neither, so three enquiries were indistinguishable.
+    service_title: str | None = None
     customer_name: str | None = None
     package_title: str | None = None
     currency: str

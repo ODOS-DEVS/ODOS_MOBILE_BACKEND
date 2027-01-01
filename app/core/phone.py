@@ -4,7 +4,7 @@ from fastapi import HTTPException, status
 
 
 def extract_phone_digits(value: str) -> str:
-    return "".join(character for character in value if character.isdigit())
+    return "".join(character for character in value if character in "0123456789")
 
 
 def normalize_ghana_phone(value: str) -> str:
@@ -16,6 +16,10 @@ def normalize_ghana_phone(value: str) -> str:
     if len(digits) == 12 and digits.startswith("233"):
         return f"0{digits[3:]}"
 
+    # Written "+233 (0) 24 123 4567".
+    if len(digits) == 13 and digits.startswith("2330"):
+        return digits[3:]
+
     if len(digits) == 9:
         return f"0{digits}"
 
@@ -23,6 +27,17 @@ def normalize_ghana_phone(value: str) -> str:
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail="Phone number must be 10 digits (e.g. 0541234567).",
     )
+
+
+def normalize_ghana_mobile(value: str) -> str:
+    """A number that can receive a text: every Ghana mobile starts 02 or 05."""
+    local = normalize_ghana_phone(value)
+    if local[:2] not in ("02", "05"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a Ghana mobile number, such as 024 123 4567.",
+        )
+    return local
 
 
 def is_valid_ghana_phone(value: str) -> bool:

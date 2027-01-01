@@ -140,24 +140,32 @@ def _create_ledger_entry(
 def record_payment_collection(
     db: Session,
     order: Order,
-    payment_transaction: PaymentTransaction,
+    payment_transaction: PaymentTransaction | None = None,
     *,
-    processor_fee_amount: float,
+    processor_fee_amount: float = 0.0,
 ) -> PlatformTreasuryAccount:
+    """Book a paid order: what came in, what is owed to its shops, what ODOS keeps.
+
+    Without a payment transaction the shopper paid from their ODOS wallet. That
+    money left the treasury when it was refunded to the wallet, or never entered
+    it, so it comes in here just as a gateway payment does.
+    """
+    account = get_or_create_platform_treasury_account(
+        db, currency=payment_transaction.currency if payment_transaction else "GHS"
+    )
     existing_entry = db.scalar(
         select(PlatformLedgerEntry.id).where(
-            PlatformLedgerEntry.payment_transaction_id == payment_transaction.id,
+            PlatformLedgerEntry.payment_transaction_id == payment_transaction.id
+            if payment_transaction
+            else PlatformLedgerEntry.order_id == order.id,
             PlatformLedgerEntry.kind == "customer_payment_received",
         )
     )
     if existing_entry:
-        return get_or_create_platform_treasury_account(
-            db, currency=payment_transaction.currency
-        )
+        return account
 
-    account = get_or_create_platform_treasury_account(
-        db, currency=payment_transaction.currency
-    )
+    transaction_id = payment_transaction.id if payment_transaction else None
+    payment_reference = payment_transaction.reference if payment_transaction else order.payment_reference
     voucher_store_id = None
     if order.voucher_id:
         from app.models import Voucher
@@ -185,12 +193,12 @@ def record_payment_collection(
         kind="customer_payment_received",
         direction="credit",
         title=f"Customer payment received for order #{order.order_number}",
-        description="Paystack charge confirmed successfully.",
+        description="Paystack charge confirmed successfully." if payment_transaction else "Paid from the shopper's ODOS wallet.",
         amount=gross_amount,
         order_id=order.id,
-        payment_transaction_id=payment_transaction.id,
+        payment_transaction_id=transaction_id,
         metadata={
-            "payment_reference": payment_transaction.reference,
+            "payment_reference": payment_reference,
             "order_number": order.order_number,
         },
     )
@@ -209,9 +217,9 @@ def record_payment_collection(
             description="Paystack processor fee deducted from collected funds.",
             amount=fee_amount,
             order_id=order.id,
-            payment_transaction_id=payment_transaction.id,
+            payment_transaction_id=transaction_id,
             metadata={
-                "payment_reference": payment_transaction.reference,
+                "payment_reference": payment_reference,
                 "order_number": order.order_number,
             },
         )
@@ -229,9 +237,9 @@ def record_payment_collection(
             description="Vendor funds are now held in treasury until payout.",
             amount=vendor_net_total,
             order_id=order.id,
-            payment_transaction_id=payment_transaction.id,
+            payment_transaction_id=transaction_id,
             metadata={
-                "payment_reference": payment_transaction.reference,
+                "payment_reference": payment_reference,
                 "vendor_count": len(allocations),
             },
         )
@@ -261,9 +269,9 @@ def record_payment_collection(
             description="Delivery fees owed to the vendors who deliver their own packages.",
             amount=delivery_liability,
             order_id=order.id,
-            payment_transaction_id=payment_transaction.id,
+            payment_transaction_id=transaction_id,
             metadata={
-                "payment_reference": payment_transaction.reference,
+                "payment_reference": payment_reference,
                 "order_number": order.order_number,
             },
         )
@@ -281,9 +289,9 @@ def record_payment_collection(
             description="ODOS commission recognized from the verified payment.",
             amount=commission_total,
             order_id=order.id,
-            payment_transaction_id=payment_transaction.id,
+            payment_transaction_id=transaction_id,
             metadata={
-                "payment_reference": payment_transaction.reference,
+                "payment_reference": payment_reference,
                 "order_number": order.order_number,
             },
         )
@@ -580,7 +588,7 @@ def record_refund_adjustments(
     account = get_or_create_platform_treasury_account(db)
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
-    from app.services.return_request_service import units_refunded_before
+    from app.services.return_request_service import refunded_share, units_refunded_before
 
     breakdown = return_reversal_breakdown(
         order,
@@ -588,6 +596,7 @@ def record_refund_adjustments(
         request.quantity,
         voucher_store_id=voucher_store_id_for(db, order),
         units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
+        share=refunded_share(db, request),
     )
     refund_amount = round_money(request.refund_amount or 0)
     # One writer for every refund's treasury side (D26).
@@ -657,6 +666,7 @@ def record_vendor_payout_paid(
     withdrawal_request: VendorWithdrawalRequest,
     *,
     payout_channel: str = "paystack",
+    already_sent: bool = False,
 ) -> PlatformTreasuryAccount:
     existing_entry = db.scalar(
         select(PlatformLedgerEntry.id).where(
@@ -674,12 +684,13 @@ def record_vendor_payout_paid(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The payout amount must be greater than zero.",
         )
-    if account.current_balance + 0.01 < amount:
+    # Money Paystack has already moved is booked whatever the balances say.
+    if not already_sent and account.current_balance + 0.01 < amount:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Treasury cash balance is not sufficient for this payout.",
         )
-    if account.vendor_liability_balance + 0.01 < amount:
+    if not already_sent and account.vendor_liability_balance + 0.01 < amount:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Treasury vendor liability is lower than the requested payout.",
@@ -707,6 +718,26 @@ def record_vendor_payout_paid(
         },
     )
     return account
+
+
+def record_vendor_payout_returned(db: Session, withdrawal_request: VendorWithdrawalRequest) -> None:
+    """The bank sent a paid payout back, so ODOS holds the money and owes it again."""
+    account = get_or_create_platform_treasury_account(db)
+    amount = round_money(withdrawal_request.amount)
+    account.current_balance = round_money(account.current_balance + amount)
+    account.vendor_liability_balance = round_money(account.vendor_liability_balance + amount)
+    account.total_payouts_sent = round_money(account.total_payouts_sent - amount)
+    _create_ledger_entry(
+        db,
+        account,
+        kind="vendor_payout_returned",
+        direction="credit",
+        title="Vendor payout sent back",
+        description=f"The transfer to {withdrawal_request.payout_account_name} was reversed.",
+        amount=amount,
+        vendor_withdrawal_request_id=withdrawal_request.id,
+        metadata={"vendor_user_id": str(withdrawal_request.vendor_user_id)},
+    )
 
 
 def list_admin_payment_transactions(

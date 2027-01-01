@@ -28,6 +28,7 @@ from sqlalchemy import event, select
 from sqlalchemy.orm import Session, object_session
 
 from app.core.event_types import (
+    ACCOUNT_UPDATED,
     DELIVERY_ASSIGNED,
     DELIVERY_CODE_LOCKED,
     DELIVERY_OFFER_CLOSED,
@@ -54,6 +55,13 @@ def send_after_commit(db: Session, user_id, event_type: str, payload: dict) -> N
     """A phone that hears of a change asks for it at once, so it must not hear
     before the change is saved. Dropped if the transaction is rolled back."""
     db.info.setdefault(_READY, ([], []))[0].append(([str(user_id)], event_type, payload))
+
+
+def tell_account_changed(db: Session, user_id) -> None:
+    """What this person may do has changed (their shop was approved, turned down,
+    suspended or restored), so their open app and site look again at once."""
+    if user_id:
+        send_after_commit(db, user_id, ACCOUNT_UPDATED, {"user_id": str(user_id)})
 
 
 def queue_status_changed(db: Session, delivery, previous: str | None, current: str) -> None:

@@ -42,11 +42,15 @@ def send_back(db: Session, delivery: Delivery) -> None:
         context={"reason": delivery.failure_reason} if delivery.failure_reason else None,
     )
     from app.services.delivery_settlement_service import package_for_delivery
+    from app.services.order_package_service import order_tracking_eta
 
     # Nobody can have received it, so the clock that pays the shop stops here.
     package = package_for_delivery(db, delivery)
     if package is not None:
         package.auto_release_at = None
+        package.tracking_eta = "Going back to the shop"
+        if (order := db.get(Order, delivery.order_id)) is not None:
+            order.tracking_eta = order_tracking_eta(order)
     tell_vendor_coming_back(db, delivery)
 
 
@@ -104,7 +108,7 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
         _record_event,
     )
     from app.services.delivery_settlement_service import package_for_delivery
-    from app.services.order_package_service import recompute_order_rollup
+    from app.services.order_package_service import order_tracking_eta, recompute_order_rollup
 
     package = package_for_delivery(db, delivery)
     # Finished or cancelled some other way: that decision stands. A problem the
@@ -115,13 +119,14 @@ def _back_on_the_shelf(db: Session, order: Order, delivery: Delivery, *, actor: 
         or package.delivery_status not in (OUT_FOR_DELIVERY, CUSTOMER_PROBLEM)
     ):
         return
-    if any(p.delivery_status == "delivered" for p in trips.group_of(order, package)):
-        # The shopper kept the rest, so this one goes out again by itself.
-        trips.on_its_own(order, package)
+    # From here it goes out again by itself: nothing gathers the others for a second
+    # trip, so a shop still in the group could neither send it nor ask for a rider.
+    trips.on_its_own(order, package)
     package.delivery_status = RESCHEDULED
     package.auto_release_at = None
     package.tracking_eta = None
     recompute_order_rollup(order)
+    order.tracking_eta = order_tracking_eta(order)
     _record_event(
         db,
         order,

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import inspect
 
-import pytest
 
 from app.controllers.admin import services as admin_services
 from app.main import app

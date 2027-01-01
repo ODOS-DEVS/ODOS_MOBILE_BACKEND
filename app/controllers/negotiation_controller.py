@@ -46,6 +46,7 @@ from app.services.negotiation_service import (
 )
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.safety_service import block_state, require_can_message
+from app.services.shopper_alerts_service import effective_prices
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +58,17 @@ OPEN_STATUSES = {NegotiationStatus.OPEN.value, NegotiationStatus.AGREED.value}
 # ---------------------------------------------------------------------------
 
 
-def _load(db: Session, negotiation_id: uuid.UUID) -> PriceNegotiation:
-    negotiation = db.scalar(
+def _load(db: Session, negotiation_id: uuid.UUID, *, lock: bool = False) -> PriceNegotiation:
+    """`lock` for every move: two taps on Accept would otherwise both find the
+    offer pending and make two agreements out of it."""
+    query = (
         select(PriceNegotiation)
         .options(selectinload(PriceNegotiation.offers))
         .where(PriceNegotiation.id == negotiation_id)
     )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    negotiation = db.scalar(query)
     if not negotiation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Negotiation not found.")
     return negotiation
@@ -212,7 +218,8 @@ def _notify(
         event = create_notification_event(
             db,
             recipient,
-            kind=kind,
+            # Both sides get the same words, so the kind says whose side it is.
+            kind=f"{kind}_seller" if recipient_id == negotiation.vendor_user_id else kind,
             title=title,
             body=body,
             icon="pricetag-outline",
@@ -350,22 +357,37 @@ def start_negotiation(db: Session, user: User, payload) -> NegotiationRead:
     # Offers travel through the chat, so a block stops them too.
     require_can_message(db, user.id, product.vendor_user_id)
 
-    validate_offer(product, unit_price=payload.unit_price, quantity=payload.quantity)
+    validate_offer(
+        product,
+        unit_price=payload.unit_price,
+        quantity=payload.quantity,
+        todays_price=effective_prices(db, [product])[product.id],
+    )
 
-    existing = db.scalar(
-        select(PriceNegotiation).where(
+    # One opening offer at a time per shopper, so a double tap can't open two.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    already_open = db.scalars(
+        select(PriceNegotiation)
+        .options(selectinload(PriceNegotiation.offers))
+        .where(
             PriceNegotiation.customer_user_id == user.id,
             PriceNegotiation.product_id == product.id,
             PriceNegotiation.status == NegotiationStatus.OPEN.value,
         )
-    )
-    if existing and (existing.selected_color or None) == (payload.selected_color or None) and (
-        existing.selected_size or None
-    ) == (payload.selected_size or None):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="You already have an open negotiation for this product.",
-        )
+    ).all()
+    for existing in already_open:
+        same_choice = (existing.selected_color or None) == (payload.selected_color or None) and (
+            existing.selected_size or None
+        ) == (payload.selected_size or None)
+        if same_choice and latest_pending_offer(existing):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You already have an open negotiation for this product.",
+            )
+        if same_choice:
+            # The last offer was taken back, so nobody is waiting on an answer here.
+            existing.status = NegotiationStatus.WITHDRAWN.value
+    db.flush()
 
     negotiation = PriceNegotiation(
         id=uuid.uuid4(),
@@ -449,31 +471,34 @@ def _require_product(db: Session, negotiation: PriceNegotiation) -> Product:
 def counter_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) -> NegotiationRead:
     """Reply with a different price. Either side may counter; the pending offer
     they are answering is superseded rather than deleted."""
-    negotiation = _load(db, negotiation_id)
+    negotiation = _load(db, negotiation_id, lock=True)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
     require_can_message(db, user.id, _counterparty_id(negotiation, role))
     product = _require_product(db, negotiation)
 
+    # Nothing is pending after an offer is taken back. Either side may then make
+    # the next one, which is what keeping the negotiation open is for.
     pending = latest_pending_offer(negotiation)
-    if not pending:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="There is nothing to respond to right now.",
-        )
-    if pending.actor_role == role:
+    if pending and pending.actor_role == role:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Your last offer is still awaiting a reply.",
         )
 
-    quantity = payload.quantity or pending.quantity
+    quantity = payload.quantity or (pending or negotiation.offers[-1]).quantity
     # A vendor countering above their own list price would be nonsense; a
     # shopper countering above it should just buy the thing.
-    validate_offer(product, unit_price=payload.unit_price, quantity=quantity)
+    validate_offer(
+        product,
+        unit_price=payload.unit_price,
+        quantity=quantity,
+        todays_price=effective_prices(db, [product])[product.id],
+    )
 
-    pending.status = OfferStatus.SUPERSEDED.value
-    pending.responded_at = datetime.now(UTC)
+    if pending:
+        pending.status = OfferStatus.SUPERSEDED.value
+        pending.responded_at = datetime.now(UTC)
     # Flushed before the insert below. SQLAlchemy's unit of work emits INSERTs
     # ahead of UPDATEs, so without this the new pending row hits the
     # one-pending-offer index while the old row is still pending, and a
@@ -526,7 +551,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
     Only the party who did *not* make the pending offer may accept it —
     otherwise anyone could rubber-stamp their own proposal.
     """
-    negotiation = _load(db, negotiation_id)
+    negotiation = _load(db, negotiation_id, lock=True)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
     require_can_message(db, user.id, _counterparty_id(negotiation, role))
@@ -603,7 +628,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
         kind="negotiation_agreed",
         title="Price agreed",
         body=f"{product.title} at {_money(agreement.agreed_unit_price)} each for "
-        f"{agreement.quantity}. Awaiting the shopper's checkout.",
+        f"{agreement.quantity}. Waiting for the shopper to check out.",
         accent="success",
     )
     return serialize_negotiation(db, negotiation)
@@ -611,7 +636,7 @@ def accept_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> Negotiat
 
 def reject_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) -> NegotiationRead:
     """Turn the other side down and close the negotiation."""
-    negotiation = _load(db, negotiation_id)
+    negotiation = _load(db, negotiation_id, lock=True)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
 
@@ -652,7 +677,7 @@ def reject_offer(db: Session, user: User, negotiation_id: uuid.UUID, payload) ->
 def withdraw_offer(db: Session, user: User, negotiation_id: uuid.UUID) -> NegotiationRead:
     """Take back your own pending offer. Only the author may do this, which is
     what separates it from rejecting."""
-    negotiation = _load(db, negotiation_id)
+    negotiation = _load(db, negotiation_id, lock=True)
     role = _role_of(negotiation, user)
     _require_open(negotiation)
 

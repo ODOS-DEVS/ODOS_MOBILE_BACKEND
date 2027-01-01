@@ -189,8 +189,8 @@ def notify_suspension_consequences(db: Session, vendor: User, store_name: str) -
                 title="A seller on your order is paused",
                 body=(
                     f"{store_name} can't fulfil order #{entry.order_number} right now. "
-                    "ODOS will either complete it or cancel it and refund you in full — "
-                    "you can also cancel it yourself for a full refund."
+                    "ODOS will either complete it or cancel it and refund you in full. "
+                    "You can also cancel it yourself for a full refund."
                 ),
                 icon="pause-circle-outline",
                 accent="warning",

@@ -101,7 +101,7 @@ def application(**overrides):
         service_areas=overrides.pop("service_areas", ["Spintex"]),
         location_modes=overrides.pop("location_modes", ["customer"]),
         credentials=overrides.pop("credentials", ["NVTI Grade 1"]),
-        portfolio_urls=overrides.pop("portfolio_urls", ["https://img/1.jpg"]),
+        portfolio_urls=overrides.pop("portfolio_urls", ["https://res.cloudinary.com/odos/image/upload/1.jpg"]),
     )
 
 

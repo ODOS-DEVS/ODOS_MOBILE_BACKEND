@@ -346,8 +346,13 @@ def list_delivery_pool(db: Session, user: User) -> list[DeliveryOfferRead]:
     offers = db.scalars(query).all()
     if not courier.vendor_id:
         offers = [o for o in offers if not _has_own_interest(db, user, o.delivery_id)]
-        # One question at a time. The next is asked once this one is answered.
-        offers.sort(key=lambda o: (o.requested_by != "shop", o.created_at, str(o.id)))
+        # One question at a time. The next is asked once this one is answered, or
+        # its minute went by unanswered.
+        offers.sort(
+            key=lambda o: (
+                str(courier.id) in o.missed_courier_ids, o.requested_by != "shop", o.created_at, str(o.id)
+            )
+        )
         offers = offers[:1]
     return [_serialize_offer(db, offer) for offer in offers]
 
@@ -601,7 +606,8 @@ def _came_by(db: Session, delivery: Delivery) -> str | None:
     if given is None:
         return None
     if given.event == "assign":
-        return "shop" if given.actor_type == "vendor" else "odos"
+        # Taking a day's run is the rider's own yes, for every order on it.
+        return {"vendor": "shop", "courier": "day"}.get(given.actor_type, "odos")
     offer_id = (given.context or {}).get("offer_id")
     offer = db.get(DeliveryOffer, uuid.UUID(offer_id)) if offer_id else None
     # A shop's request that the rider let pass goes on to others, on the same
@@ -759,7 +765,7 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
         TripStopRead(
             kind="shop", delivery_id=group[0].id, name=group[0].pickup_name, area=group[0].pickup_address,
             latitude=group[0].pickup_latitude, longitude=group[0].pickup_longitude,
-            packages=[_package_number(job, d) for d in group], parts=_parts(job, group),
+            packages=sorted(_package_number(job, d) for d in group), parts=_parts(job, group),
             item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in group),
             state="done" if all(d.picked_up_at for d in group) else "todo",
         )
@@ -775,7 +781,7 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
                 kind="door", delivery_id=first.id, name=name if all_collected else None, area=first.dropoff_area,
                 latitude=first.dropoff_latitude if all_collected else None,
                 longitude=first.dropoff_longitude if all_collected else None,
-                packages=[_package_number(job, d) for d in kept], parts=_parts(job, kept),
+                packages=sorted(_package_number(job, d) for d in kept), parts=_parts(job, kept),
                 item_count=sum(_item_count(db, d.order_id, d.vendor_id) for d in kept),
                 state=_door_state(group), earned=_earned(group),
             )
@@ -791,7 +797,13 @@ def trip_view(db: Session, delivery: Delivery) -> TripRead | None:
 
 
 def _parts(job: list[Delivery], group: list[Delivery]) -> list[TripPartRead]:
-    return [TripPartRead(delivery_id=d.id, number=_package_number(job, d), shop=d.pickup_name) for d in group]
+    parts = [
+        TripPartRead(
+            delivery_id=d.id, number=_package_number(job, d), shop=d.pickup_name, order_number=d.order.order_number
+        )
+        for d in group
+    ]
+    return sorted(parts, key=lambda part: part.number)
 
 
 def _package_number(job: list[Delivery], delivery: Delivery) -> int:
@@ -822,7 +834,7 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         RiderStepRead,
     )
     from app.services import delivery_codes as codes
-    from app.services.delivery_settlement_service import failed_trip_needs_review, failed_trip_pay
+    from app.services.delivery_settlement_service import extra_pay, failed_trip_needs_review, failed_trip_pay
     from app.services.delivery_steps import rider_step
 
     order = delivery.order
@@ -858,6 +870,7 @@ def _serialize_delivery(db: Session, delivery: Delivery) -> DeliveryRead:
         failed_trip_pay_checked=(
             trip_pay is not None and delivery.failed_trip_review != "paid" and failed_trip_needs_review(db, delivery)
         ),
+        extra_pay=extra_pay(db, delivery),
         rider_pay_amount=delivery.rider_pay_amount,
         distance_km=delivery.distance_km,
         fleet=delivery.fleet,
@@ -940,8 +953,12 @@ def fetch_delivery(db: Session, user: User, delivery_id: uuid.UUID) -> DeliveryT
     events = db.scalars(
         select(DeliveryEvent)
         .where(DeliveryEvent.delivery_id == delivery.id)
-        .order_by(DeliveryEvent.occurred_at.asc())
     ).all()
+    # Steps saved together share one time: then the order of the steps, and the pay after the step it is for.
+    steps = [s.value for s in DeliveryStatus]
+    events = sorted(events, key=lambda e: (
+        e.occurred_at, steps.index(e.to_status) if e.to_status in steps else 0, e.event.startswith("rider_"),
+    ))
     return DeliveryTimelineRead(
         delivery=_serialize_delivery(db, delivery),
         events=[DeliveryEventRead.model_validate(event) for event in events],
@@ -1055,8 +1072,10 @@ def _apply_step(
         db, delivery, intent, actor_type="courier", actor_user_id=user.id, context=context or None
     )
     if intent in {"fail_delivery", "report_customer_unavailable"}:
+        # Taking it back needs no second explanation of the same problem.
+        if payload.note or payload.reason != delivery.failure_reason:
+            delivery.failure_note = payload.note
         delivery.failure_reason = payload.reason
-        delivery.failure_note = payload.note
         delivery.attempt_count = (delivery.attempt_count or 0) + 1
         # This attempt's code is dead; a later attempt gets a new one.
         from app.services.delivery_codes import end_dropoff_attempt

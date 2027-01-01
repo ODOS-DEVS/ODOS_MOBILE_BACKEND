@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.controllers.admin_controller import broadcast_catalog_flash_sale_event_change
@@ -21,6 +21,7 @@ from app.schemas.admin import AdminFlashSaleNominationRead, AdminFlashSaleNomina
 from app.schemas.pagination import AdminPageRead
 from app.schemas.vendor import VendorFlashSaleNominationCreate, VendorFlashSaleNominationRead
 from app.services.email_service import send_admin_flash_sale_nomination_email
+from app.services.money_text import cedis
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import notify_admins_by_sms
 from app.services.store_verification_service import (
@@ -99,6 +100,7 @@ def _serialize_vendor_nomination(
         id=nomination.id,
         event_id=nomination.event_id,
         event_title=event.title if event else None,
+        event_ended=event is not None and event.ends_at <= datetime.now(UTC),
         product_id=nomination.product_id,
         product_title=product.title if product else None,
         product_image_url=product.image_url if product else None,
@@ -203,6 +205,24 @@ def create_vendor_flash_sale_nomination(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Flash sale event not found.",
             )
+        if event.ends_at <= datetime.now(UTC):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="That flash sale has ended. Choose another one.",
+            )
+
+    waiting = db.scalar(
+        select(FlashSaleNomination.id).where(
+            FlashSaleNomination.event_id == payload.event_id,
+            FlashSaleNomination.product_id == product.id,
+            FlashSaleNomination.status == "pending",
+        )
+    )
+    if waiting:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You have already put this product forward for this sale. It is waiting for review.",
+        )
 
     if payload.proposed_price is not None and payload.proposed_price >= product.price:
         raise HTTPException(
@@ -283,12 +303,13 @@ def review_admin_flash_sale_nomination(
             detail="Status must be approved or rejected.",
         )
 
+    event = None
+    was_approved = nomination.status == "approved"
     nomination.status = payload.status
     nomination.reviewed_by_user_id = current_user.id
     nomination.review_notes = payload.review_notes
 
     if payload.status == "approved":
-        event = None
         if nomination.event_id:
             event = db.get(FlashSaleEvent, nomination.event_id)
         elif payload.event_id:
@@ -301,12 +322,24 @@ def review_admin_flash_sale_nomination(
                 detail="A flash sale event is required to approve this nomination.",
             )
 
+        if event.ends_at <= datetime.now(UTC):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="That flash sale has ended.",
+            )
+
         flash_price = payload.flash_sale_price or nomination.proposed_price
         flash_old_price = payload.flash_sale_old_price or nomination.proposed_old_price
         if flash_price is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Flash sale price is required for approval.",
+            )
+        product = db.get(Product, nomination.product_id)
+        if product and flash_price >= product.price:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"The flash sale price must be below the shelf price of {cedis(product.price)}.",
             )
 
         # An explicit stock_limit on the review payload always wins (admin override);
@@ -349,9 +382,20 @@ def review_admin_flash_sale_nomination(
                 )
             )
 
-        broadcast_catalog_flash_sale_event_change(event)
+    elif was_approved and nomination.event_id:
+        # Turned down after it was let in: it leaves the sale, price and all.
+        event = db.get(FlashSaleEvent, nomination.event_id)
+        db.execute(
+            delete(FlashSaleEventProduct).where(
+                FlashSaleEventProduct.event_id == nomination.event_id,
+                FlashSaleEventProduct.product_id == nomination.product_id,
+            )
+        )
 
     db.commit()
+    if event:
+        # After the commit, or a reader could put the old prices back in the cache.
+        broadcast_catalog_flash_sale_event_change(event)
     db.refresh(nomination)
 
     vendor = db.get(User, nomination.vendor_user_id)

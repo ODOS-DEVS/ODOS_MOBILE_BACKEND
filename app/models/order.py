@@ -6,6 +6,7 @@ from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, Nume
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.address_words import spoken_line
 from app.core.database import Base
 
 # Imported for type checking only. SQLAlchemy resolves these relationship
@@ -167,9 +168,25 @@ class Order(Base):
     address_street: Mapped[str] = mapped_column(String(255), nullable=False)
     address_city: Mapped[str] = mapped_column(String(120), nullable=False)
     address_region: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: How the place is really found, copied from the address at checkout.
+    address_landmark: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    address_house_number: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    address_area: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    address_gps_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     #: The address's map pin as it was at checkout, if it had one.
     address_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     address_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    @property
+    def address_line(self) -> str:
+        """All of it but the town and region, for the shop, the rider and the shopper to read."""
+        return spoken_line(
+            street=self.address_street,
+            house_number=self.address_house_number,
+            landmark=self.address_landmark,
+            area=self.address_area,
+            gps_code=self.address_gps_code,
+        )
 
     @property
     def has_map_pin(self) -> bool:
@@ -378,6 +395,8 @@ class OrderItem(Base):
         ForeignKey("flash_sale_events.id", ondelete="SET NULL"),
         nullable=True,
     )
+    #: The agreement this line was priced with, kept even when the agreement is given back.
+    negotiated_agreement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

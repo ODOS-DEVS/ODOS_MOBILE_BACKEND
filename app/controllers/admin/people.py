@@ -63,6 +63,7 @@ from app.schemas.admin import (
 )
 from app.schemas.pagination import AdminPageRead
 from app.schemas.user import AuthToken, UserLogin
+from app.services.delivery_realtime import tell_account_changed
 from app.services.event_log_service import record_admin_event
 from app.services.finance_math import round_money
 from app.services.notification_audience import PRIVATE_KINDS
@@ -574,6 +575,7 @@ def update_admin_vendor_status(
                 store.is_active = True
                 store.suspension_cause = None
 
+    tell_account_changed(db, vendor.id)
     db.commit()
     db.refresh(vendor)
     log_admin_vendor_status_change(

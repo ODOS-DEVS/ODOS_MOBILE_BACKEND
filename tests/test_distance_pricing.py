@@ -181,6 +181,15 @@ def test_moving_the_pin_farther_than_paid_for(db, basket, client_as):  # noqa: F
     assert refused.status_code == 409 and "farther" in refused.json()["detail"]
 
 
+def test_a_shop_is_told_whether_odos_prices_go_by_distance(db, client_as, make_vendor):  # noqa: F811
+    seller, _ = make_vendor()
+    client = client_as(seller)
+    assert client.get("/api/vendor/delivery-settings").json()["distance_pricing"] is True
+    get_delivery_settings_row(db).distance_pricing = False
+    db.flush()
+    assert client.get("/api/vendor/delivery-settings").json()["distance_pricing"] is False
+
+
 def test_admin_bands_must_make_sense(db, client_as, rbac_admin):  # noqa: F811
     from app.models import User
 

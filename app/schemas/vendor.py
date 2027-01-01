@@ -5,8 +5,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import VendorStatus
+from app.models.inventory import MAX_STOCK
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
+from app.schemas.times import UtcDatetime
 
 
 class VendorApplicationCategoryRead(BaseModel):
@@ -114,8 +116,8 @@ class VendorApplicationReviewPayload(BaseModel):
     @field_validator("rejection_reason", mode="before")
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -181,7 +183,7 @@ class VendorReviewReplyUpdate(BaseModel):
     @field_validator("reply", mode="before")
     @classmethod
     def strip_reply(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class VendorCustomerRead(BaseModel):
@@ -269,6 +271,9 @@ class VendorDeliverySettingsRead(BaseModel):
     default_express_fee: float
     default_same_day_fee: float
     default_free_delivery_threshold: float
+    #: While on, an empty day, fast or free-delivery field follows the distance,
+    #: and the flat defaults above only reach older versions of the app.
+    distance_pricing: bool = False
 
     #: What the customer sees on this shop's card right now.
     badge: str | None = None
@@ -418,34 +423,34 @@ class VendorVoucherUpsert(BaseModel):
     usage_limit: int | None = Field(default=None, ge=1)
     per_user_limit: int | None = Field(default=None, ge=1)
     is_active: bool = True
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     product_ids: list[str] | None = None
     excluded_product_ids: list[str] | None = None
 
     @field_validator("code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("title", "description", "issuer_name", mode="before")
     @classmethod
     def strip_voucher_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
     @field_validator("availability", "discount_type", mode="before")
     @classmethod
     def normalize_voucher_modes(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("product_ids", "excluded_product_ids", mode="before")
     @classmethod
     def normalize_product_lists(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+        if not isinstance(value, list):
+            return value
         cleaned = [str(item).strip() for item in value if str(item).strip()]
         return cleaned or None
 
@@ -473,6 +478,8 @@ class VendorFlashSaleNominationRead(BaseModel):
     id: uuid.UUID
     event_id: uuid.UUID | None = None
     event_title: str | None = None
+    #: The sale is over, so an entry still waiting will not be reviewed.
+    event_ended: bool = False
     product_id: str
     product_title: str | None = None
     product_image_url: str | None = None
@@ -496,13 +503,13 @@ class VendorVoucherGiftPayload(BaseModel):
     @field_validator("recipient_email", mode="before")
     @classmethod
     def normalize_email(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("note", mode="before")
     @classmethod
     def strip_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -541,6 +548,13 @@ class VendorWithdrawalRequestRead(BaseModel):
     updated_at: datetime
 
 
+class VendorWalletReleaseRead(BaseModel):
+    order_id: uuid.UUID
+    order_number: str
+    amount: float
+    release_at: datetime
+
+
 class VendorWalletRead(BaseModel):
     id: uuid.UUID
     vendor_user_id: uuid.UUID
@@ -563,6 +577,8 @@ class VendorWalletRead(BaseModel):
     payout_provider: str | None = None
     recent_transactions: list[VendorWalletTransactionRead]
     withdrawal_requests: list[VendorWithdrawalRequestRead]
+    #: Held orders and the day each is due.
+    upcoming_releases: list[VendorWalletReleaseRead] = []
 
 
 class VendorPayoutInstitutionRead(BaseModel):
@@ -587,8 +603,8 @@ class VendorWalletPayoutDetailsUpdate(BaseModel):
     )
     @classmethod
     def strip_payout_fields(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -605,8 +621,8 @@ class VendorWithdrawalCreate(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def strip_withdrawal_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -648,8 +664,8 @@ class VendorProductCreate(BaseModel):
     )
     @classmethod
     def strip_product_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -724,8 +740,8 @@ class VendorProductUpdate(BaseModel):
     )
     @classmethod
     def strip_product_update_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -766,16 +782,18 @@ class VendorProductStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class VendorProductStockUpdate(BaseModel):
-    stock: int = Field(ge=0)
+    stock: int = Field(ge=0, le=MAX_STOCK)
+    #: The count the seller was looking at. Left out, the new count is taken as it is.
+    stock_was: int | None = Field(default=None, ge=0)
 
 
 class VendorProductBulkUpdate(BaseModel):
     product_ids: list[str] = Field(min_length=1, max_length=50)
-    stock: int | None = Field(default=None, ge=0)
+    stock: int | None = Field(default=None, ge=0, le=MAX_STOCK)
     status: str | None = Field(default=None, max_length=30)
 
     @model_validator(mode="after")
@@ -886,6 +904,8 @@ class VendorOrderDeliveryRead(BaseModel):
     #: Wrong pickup-code tries the rider has left (5 locks the code); null
     #: outside the pickup window.
     code_attempts_left: int | None = None
+    #: The search for a rider ended without one: the shop may ask again.
+    can_ask_again: bool = False
     #: Plain-words step for the seller order page.
     step_label: str | None = None
 
@@ -915,6 +935,7 @@ class VendorOrderRead(BaseModel):
     address_street: str | None = None
     address_city: str | None = None
     address_region: str | None = None
+    address_line: str | None = None
     payment_label: str | None = None
     product_count: int
     total_amount: float
@@ -980,6 +1001,8 @@ class VendorReturnRequestRead(BaseModel):
     evidence_image_urls: list[str] | None = None
     admin_note: str | None = None
     refund_amount: float | None = None
+    #: The refund is above what a shop may pay back itself.
+    odos_settles: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -991,7 +1014,7 @@ class VendorReturnRequestUpdate(BaseModel):
     @field_validator("status", "vendor_note", mode="before")
     @classmethod
     def normalize_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None

@@ -18,6 +18,8 @@ from app.schemas.vendor import (
 
 
 def _serialize_vendor_return_request(request: ReturnRequest) -> VendorReturnRequestRead:
+    from app.services.return_request_service import exceeds_vendor_self_refund_limit, pending_refund
+
     order = request.order
     order_item = request.order_item
     return VendorReturnRequestRead(
@@ -39,6 +41,7 @@ def _serialize_vendor_return_request(request: ReturnRequest) -> VendorReturnRequ
         refund_amount=round(request.refund_amount, 2)
         if request.refund_amount is not None
         else None,
+        odos_settles=exceeds_vendor_self_refund_limit(pending_refund(request)),
         created_at=request.created_at,
         updated_at=request.updated_at,
     )

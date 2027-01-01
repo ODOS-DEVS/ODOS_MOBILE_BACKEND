@@ -104,4 +104,4 @@ class AdminDeliverySettingsUpdate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value

@@ -12,12 +12,18 @@ a dead cache) the header is ignored and creates behave as before.
 from __future__ import annotations
 
 import logging
+import uuid
+from collections.abc import Callable
+from typing import TypeVar
 
 from fastapi import HTTPException, status
+from sqlalchemy.orm import Session
 
 from app.core.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
+
+Row = TypeVar("Row")
 
 KEY_TTL_SECONDS = 24 * 60 * 60
 CLAIM_TTL_SECONDS = 120
@@ -91,3 +97,18 @@ def release(scope: str, user_id, key: str | None) -> None:
             client.delete(_redis_key(scope, user_id, key))
     except Exception:
         logger.warning("idempotency release failed for %s", scope, exc_info=True)
+
+
+def create_once(db: Session, model: type[Row], scope: str, user_id, key: str | None, create: Callable[[], Row]) -> Row:
+    """`create()`, or the row an earlier request with this key already made.
+    For models with a UUID id."""
+    earlier = claim(scope, user_id, key)
+    if earlier and (row := db.get(model, uuid.UUID(earlier))) is not None:
+        return row
+    try:
+        created = create()
+    except Exception:
+        release(scope, user_id, key)
+        raise
+    remember(scope, user_id, key, created.id)
+    return created

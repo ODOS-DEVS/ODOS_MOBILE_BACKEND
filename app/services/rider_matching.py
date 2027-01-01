@@ -159,7 +159,7 @@ def asked_elsewhere(db: Session, delivery: Delivery, now: datetime) -> set[str]:
         )
     ):
         said_no = who_said_no(db, db.get(Delivery, offer.delivery_id))
-        for courier_id in offer.invited_courier_ids:
+        for courier_id in set(offer.invited_courier_ids) - set(offer.missed_courier_ids):
             courier = db.get(Courier, uuid.UUID(courier_id))
             if courier is not None and courier.user_id not in said_no:
                 asked.add(courier_id)

@@ -80,6 +80,7 @@ from app.services.admin_rbac import (
     role_permission_codes,
 )
 from app.services.event_log_service import record_admin_event
+from app.services.session_service import end_all_sessions
 
 # ---------------------------------------------------------------------------
 # Guards
@@ -471,6 +472,9 @@ def update_role(db: Session, actor: User, role_id, payload, request: Request | N
                     metadata={"affected_administrators": holders},
                     request=request,
                 )
+        elif not role.is_active:
+            # Switching a role back on hands its permissions to everyone holding it.
+            _guard_can_grant(db, actor, set(before["permission_codes"]))
         role.is_active = payload.is_active
 
     if payload.permission_codes is not None:
@@ -729,6 +733,9 @@ def clear_override(db: Session, actor: User, admin_id, code: str, request: Reque
     )
     if row is None:
         raise _not_found("There is no override for that permission.")
+    if row.effect == OVERRIDE_DENY and code.strip() in PERMISSIONS_BY_CODE:
+        # Lifting a deny gives the permission back.
+        _guard_can_grant(db, actor, {code.strip()})
 
     before_perms = sorted(effective_permissions(db, target))
     removed_effect = row.effect
@@ -819,7 +826,10 @@ def set_administrator_active(
         after={"is_active": active},
         request=request,
     )
-    db.commit()
+    if active:
+        db.commit()
+    else:
+        end_all_sessions(db, target)
     return get_administrator(db, target.id)
 
 

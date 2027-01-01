@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.service import Booking, Service, ServiceQuotation, ServiceQuotationOffer
 from app.services.finance_math import round_money
-from app.services.service_booking_service import _generate_booking_number
+from app.services.service_booking_service import _generate_booking_number, lock_pair
 
 #: How long a quote stands if the provider does not say otherwise. Long
 #: enough for a customer to think and compare, short enough that a provider
@@ -74,7 +74,8 @@ def request_quotation(
 
     # One open request per customer per service. Without this a customer can
     # paper the provider's inbox with the same job, and the provider cannot
-    # tell which one to answer.
+    # tell which one to answer. Locked, or a double tap gets two through.
+    lock_pair(db, "quotation-request", customer_user_id, service.id)
     existing = db.scalar(
         select(ServiceQuotation).where(
             ServiceQuotation.service_id == service.id,
@@ -197,6 +198,10 @@ def place_offer(
 
     if quotation.status in ("accepted", "declined", "withdrawn", "expired"):
         raise QuotationError("This request is closed.")
+    # Only a new price from the provider brings an expired quote back, so a
+    # customer's offer on one could never be accepted.
+    if actor_role == "customer" and quotation.expires_at and quotation.expires_at <= moment:
+        raise QuotationError("This quotation has expired. Ask for a new one.")
 
     for existing in quotation.offers:
         if existing.status == "pending":
@@ -225,6 +230,10 @@ def place_offer(
     # counter would otherwise appear on the listing as the provider's terms.
     if actor_role == "provider":
         quotation.provider_message = offer.message
+        # A new price stands as long as a first one would, not for what was left of the last.
+        fresh = moment + timedelta(days=DEFAULT_QUOTE_VALIDITY_DAYS)
+        if quotation.expires_at and quotation.expires_at < fresh:
+            quotation.expires_at = fresh
 
     # A counter reopens a request the other side had let go quiet.
     if quotation.status == "requested" and actor_role == "provider":
@@ -246,16 +255,20 @@ def can_accept(quotation: ServiceQuotation, *, actor_role: str) -> bool:
     not a negotiation, it is a charge.
     """
     offer = live_offer(quotation)
-    return offer is not None and offer.actor_role != actor_role
+    if offer is None or offer.actor_role == actor_role or quotation.status not in ("requested", "sent"):
+        return False
+    return quotation.expires_at is None or quotation.expires_at > datetime.now(UTC)
 
 
 def _assert_acceptable(quotation: ServiceQuotation, now: datetime) -> None:
     if quotation.status == "accepted":
         raise QuotationError("You have already accepted this quotation.")
-    if quotation.status != "sent":
+    # `requested` with a price on it is a customer who named theirs first.
+    if quotation.status not in ("requested", "sent"):
+        raise QuotationError("There is no quotation to accept. This request is closed.")
+    unpriced = quotation.status == "requested" and live_offer(quotation) is None
+    if quotation.quoted_amount is None or unpriced:
         raise QuotationError("There is no quotation to accept yet.")
-    if quotation.quoted_amount is None:
-        raise QuotationError("This quotation has no price on it.")
     if quotation.expires_at and quotation.expires_at <= now:
         # Expired quotes are refused rather than silently honoured: the
         # provider priced a job weeks ago and may no longer be able to do it
@@ -282,6 +295,7 @@ def accept_quotation(
 
     from app.services.service_booking_service import (
         BookingError,
+        SlotTakenError,
         assert_unpaid_hold_cap,
         payment_deadline_from,
         validate_booking_start,
@@ -326,10 +340,15 @@ def accept_quotation(
             provider_user_id=service.vendor_user_id,
             now=moment,
         )
+    except SlotTakenError:
+        raise
     except BookingError as exc:
         raise QuotationError(str(exc)) from exc
     if scheduled_end is None and start_at and duration:
         scheduled_end = start_at + timedelta(minutes=duration)
+    modes = service.location_modes or []
+    location_mode = quotation.location_mode or (modes[0] if len(modes) == 1 else None)
+
     # The customer accepting is at checkout; a provider accepting a counter
     # is the moment the customer is not watching.
     accepted_offer = live_offer(quotation)
@@ -358,7 +377,7 @@ def accept_quotation(
         booking_type="quote",
         scheduled_start_at=start_at,
         scheduled_end_at=scheduled_end,
-        location_mode=quotation.location_mode,
+        location_mode=location_mode,
         location_address=location_address,
         location_city=quotation.location_city,
         customer_note=customer_note or quotation.customer_brief,
@@ -377,7 +396,9 @@ def accept_quotation(
             "commission_rate": commission_rate,
             "commission_amount": commission_amount,
         },
-        payment_deadline_at=payment_deadline_from(moment, customer_present=customer_present),
+        payment_deadline_at=payment_deadline_from(
+            moment, customer_present=customer_present, start_at=start_at
+        ),
     )
     db.add(booking)
     db.flush()

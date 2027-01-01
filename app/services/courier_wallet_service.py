@@ -220,6 +220,8 @@ def wallet_transactions(db: Session, courier: Courier, *, limit: int, offset: in
         limit,
         offset,
     )
+    paid_for = {t.delivery_id for t in rows if t.delivery_id}
+    shops = dict(db.execute(select(Delivery.id, Delivery.pickup_name).where(Delivery.id.in_(paid_for))).all())
     return CourierWalletTransactionPage(
         items=[
             CourierWalletTransactionRead(
@@ -227,6 +229,7 @@ def wallet_transactions(db: Session, courier: Courier, *, limit: int, offset: in
                 kind=t.kind,
                 amount=round_money(t.amount),
                 delivery_id=t.delivery_id,
+                shop=shops.get(t.delivery_id),
                 note=t.title,
                 created_at=t.created_at,
             )
@@ -399,7 +402,7 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
             courier_id=courier.id,
             withdrawal_request_id=request.id,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="Withdrawal requested",
             amount=-amount,
             balance_after=wallet.available_balance,
         )
@@ -410,9 +413,9 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
         db,
         user,
         kind="withdrawal_requested",
-        title="Withdrawal request submitted",
+        title="We have your withdrawal request",
         body=(
-            f"We've queued your {cedis(amount)} withdrawal for review."
+            f"ODOS is checking your {cedis(amount)} withdrawal before sending it."
             if courier.status != COURIER_SUSPENDED
             else f"We have your request for {cedis(amount)}. Your account is suspended, so ODOS checks it "
             "before paying. The money is still yours."

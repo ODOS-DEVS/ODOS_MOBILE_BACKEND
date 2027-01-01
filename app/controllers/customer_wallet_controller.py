@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload
 
+from app.controllers.finance_controller import record_payment_collection
 from app.controllers.notification_controller import create_notification_event
 from app.controllers.order_controller import (
     _broadcast_order_realtime,
@@ -106,7 +108,7 @@ def _dispatch_wallet_topup_notifications(
         send_expo_push_notification(
             user=user,
             title="Wallet topped up",
-            body=f"{wallet.currency} {amount:.2f} added · Balance {wallet.currency} {balance_after:.2f}",
+            body=f"{wallet.currency} {amount:.2f} added. Your balance is {wallet.currency} {balance_after:.2f}.",
             data=build_push_data(
                 push_type="wallet_topup",
                 route_type="customer_wallet",
@@ -171,29 +173,31 @@ def _append_query_params(url: str, **params: str | None) -> str:
 
 def get_or_create_customer_wallet(db: Session, user_id: uuid.UUID) -> CustomerWallet:
     wallet = db.scalar(select(CustomerWallet).where(CustomerWallet.user_id == user_id))
-    if wallet:
-        return wallet
-    wallet = CustomerWallet(user_id=user_id, currency="GHS")
-    db.add(wallet)
-    db.flush()
-    return wallet
+    return wallet or get_or_create_customer_wallet_for_update(db, user_id)
 
 
 def get_or_create_customer_wallet_for_update(
     db: Session,
     user_id: uuid.UUID,
 ) -> CustomerWallet:
-    wallet = db.scalar(
+    # Flushed first, because reading the row again would drop unsaved changes.
+    db.flush()
+    lock = (
         select(CustomerWallet)
         .where(CustomerWallet.user_id == user_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    wallet = db.scalar(lock)
     if wallet:
         return wallet
-    wallet = CustomerWallet(user_id=user_id, currency="GHS")
-    db.add(wallet)
-    db.flush()
-    return wallet
+    # Two first requests can both find nothing. Whichever row lands is the wallet.
+    db.execute(
+        pg_insert(CustomerWallet)
+        .values(id=uuid.uuid4(), user_id=user_id, currency="GHS")
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    return db.scalar(lock)
 
 
 def credit_customer_wallet_for_order_refund(
@@ -725,13 +729,31 @@ def _reconcile_wallet_topup(db: Session, topup: CustomerWalletTopUp) -> str:
     return _reconcile_paystack_topup(db, topup)
 
 
-def _credit_wallet_for_topup(db: Session, topup: CustomerWalletTopUp, now: datetime) -> str:
-    """Move a confirmed top-up into the balance. Idempotent: re-running will not double-credit."""
+def _lock_topup(db: Session, topup: CustomerWalletTopUp) -> bool:
+    """Hold the top-up and read it again. True when it is still open.
+
+    The webhook and the shopper's own check arrive together. The second waits
+    here, and then finds the money already added.
+    """
+    db.refresh(topup, with_for_update=True)
     if topup.status == "paid":
         db.commit()
-        return topup.status
+        return False
+    return True
 
-    wallet = topup.wallet
+
+def _credit_wallet_for_topup(db: Session, topup: CustomerWalletTopUp, now: datetime) -> str:
+    """Move a confirmed top-up into the balance. The caller holds the top-up (`_lock_topup`)."""
+    wallet = get_or_create_customer_wallet_for_update(db, topup.user_id)
+    if db.scalar(
+        select(CustomerWalletTransaction.id).where(
+            CustomerWalletTransaction.topup_id == topup.id, CustomerWalletTransaction.kind == "topup"
+        )
+    ):
+        # Credited before, then marked unpaid by a later check that got a different answer.
+        topup.status = "paid"
+        db.commit()
+        return topup.status
     wallet.available_balance = round_money(wallet.available_balance + (topup.amount_subunit / 100))
     wallet.lifetime_topups = round_money(wallet.lifetime_topups + (topup.amount_subunit / 100))
     topup.status = "paid"
@@ -765,9 +787,12 @@ def _reconcile_kutanapay_topup(db: Session, topup: CustomerWalletTopUp) -> str:
         return topup.status
 
     payload = kutanapay_get_checkout(checkout_id)
+    if not _lock_topup(db, topup):
+        return topup.status
     now = datetime.now(UTC)
     gateway_status = kutanapay_normalize_status(payload.get("status"))
-    topup.raw_response = payload
+    # Its own metadata stays: that is where the wallet screen reads how it was paid.
+    topup.raw_response = {**payload, "metadata": (topup.raw_response or {}).get("metadata")}
     topup.verified_at = now
     topup.gateway_response = str(payload.get("status") or "")
 
@@ -779,7 +804,7 @@ def _reconcile_kutanapay_topup(db: Session, topup: CustomerWalletTopUp) -> str:
     # Trust the gateway's own figure over anything the client sent: a mismatch
     # means this is not the payment we opened, so it must not credit a balance.
     amount_subunit = kutanapay_parse_amount_to_subunit(payload.get("amount"))
-    if amount_subunit is not None and amount_subunit != topup.amount_subunit:
+    if amount_subunit is None or amount_subunit != topup.amount_subunit:
         topup.status = "failed"
         db.commit()
         return topup.status
@@ -793,6 +818,8 @@ def _reconcile_paystack_topup(db: Session, topup: CustomerWalletTopUp) -> str:
     provider_status = str(provider_payload.get("status") or "").strip().lower()
     amount_subunit = int(provider_payload.get("amount") or 0)
     currency = str(provider_payload.get("currency") or topup.currency).upper()
+    if not _lock_topup(db, topup):
+        return topup.status
     now = datetime.now(UTC)
 
     previous_raw = topup.raw_response if isinstance(topup.raw_response, dict) else {}
@@ -842,13 +869,6 @@ def create_wallet_checkout(
     payload: WalletCheckoutCreate,
 ) -> WalletCheckoutRead:
     wallet = get_or_create_customer_wallet_for_update(db, current_user.id)
-    order_total = round_money(payload.total_amount)
-    if wallet.available_balance < order_total:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Insufficient wallet balance for this order.",
-        )
-
     order = prepare_order_for_checkout(
         db,
         current_user,
@@ -856,6 +876,14 @@ def create_wallet_checkout(
         payment_provider="wallet",
         payment_reference=f"wallet-{uuid.uuid4().hex}",
     )
+    # Read again under the lock: the balance checked has to be the balance spent.
+    wallet = get_or_create_customer_wallet_for_update(db, current_user.id)
+    order_total = round_money(order.total_amount)
+    if wallet.available_balance < order_total:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Insufficient wallet balance for this order.",
+        )
     wallet.available_balance = round_money(wallet.available_balance - order_total)
     wallet.lifetime_spend = round_money(wallet.lifetime_spend + order_total)
     wallet_balance_after = round_money(wallet.available_balance)
@@ -879,11 +907,12 @@ def create_wallet_checkout(
             balance_after=wallet.available_balance,
         )
     )
+    record_payment_collection(db, order)
     db.commit()
     db.refresh(order)
     _dispatch_order_push(
         user=current_user,
-        title="Order placed successfully",
+        title="Order placed",
         body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
         order=order,
         notification_event=placed_event,
@@ -894,6 +923,11 @@ def create_wallet_checkout(
     _dispatch_vendor_new_order_alerts(db, order)
     db.commit()
     db.refresh(order)
+    return read_wallet_checkout(db, current_user, order)
+
+
+def read_wallet_checkout(db: Session, current_user: User, order: Order) -> WalletCheckoutRead:
+    wallet = get_or_create_customer_wallet(db, current_user.id)
     return WalletCheckoutRead(
         order=OrderRead.model_validate(order),
         wallet_balance_after=round_money(wallet.available_balance),

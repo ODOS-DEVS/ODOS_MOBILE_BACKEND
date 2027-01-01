@@ -17,7 +17,6 @@ class AssistantUserSnapshot:
     latest_order_id: str | None = None
     latest_order_number: str | None = None
     latest_store_id: str | None = None
-    latest_vendor_user_id: str | None = None
     best_voucher_code: str | None = None
     is_vendor: bool = False
 
@@ -155,9 +154,6 @@ def build_assistant_user_context(
         if latest.items:
             first_item = latest.items[0]
             snapshot.latest_store_id = first_item.store_id
-            snapshot.latest_vendor_user_id = (
-                str(first_item.vendor_user_id) if first_item.vendor_user_id else None
-            )
 
     now = datetime.now(UTC)
     wallet_vouchers = list(

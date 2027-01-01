@@ -98,6 +98,7 @@ def test_a_whole_day_from_booking_to_the_last_door(db, day, road):  # noqa: F811
     while (step := road.now()) is not None:
         order_id = str(db.get(Delivery, uuid.UUID(step["id"])).order_id)
         seen.append(order_id)
+        step_id = step["id"]
         road.tap("start-dropoff")
         [code] = road.shopper_code(*by_order[order_id])
         assert road.hand_over(code).status_code == 200
@@ -105,9 +106,14 @@ def test_a_whole_day_from_booking_to_the_last_door(db, day, road):  # noqa: F811
     trip = db.scalar(select(DeliveryTrip))
     db.refresh(trip)
     assert trip.status == "done"
+    assert runs._booking(db, db.scalar(select(DayBooking)))["finished"] is True
     from tests.test_trips import _paid
 
     assert _paid(db, road.rider) == trip.rider_pay_amount
+    told = road.as_rider("get", f"/deliveries/{step_id}").json()
+    assert told["delivery"]["came_by"] == "day"
+    last = [e["event"] for e in told["events"]]
+    assert last.index("begin_delivery_verification") < last.index("complete_delivery") < last.index("rider_credited")
 
 
 def test_shoppers_see_only_their_own_stretch(db, day, road, client_as):  # noqa: F811

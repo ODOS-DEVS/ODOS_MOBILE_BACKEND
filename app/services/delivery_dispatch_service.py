@@ -108,7 +108,7 @@ def withdraw_unclaimed_delivery(db: Session, delivery: Delivery) -> None:
     if delivery.courier_id is not None:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
-            detail="An ODOS rider is collecting this order. Release the delivery before dispatching it yourself.",
+            detail="A rider is collecting this order. Ask for another rider first if you want to send it yourself.",
         )
     now = datetime.now(UTC)
     for offer in offers:
@@ -201,7 +201,7 @@ def create_delivery_for_package(
         or None,
         dropoff_address=", ".join(
             part
-            for part in (order.address_street, order.address_city, order.address_region)
+            for part in (order.address_line, order.address_city, order.address_region)
             if part
         )
         or None,
@@ -401,6 +401,11 @@ def request_courier_for_order(db: Session, order: Order, *, actor: User) -> Deli
     it ready -- see offer_ready_order.
     """
     package = package_of(db, order, actor)
+    if trips.travels_together(order, package):
+        delivery = active_delivery_for_order(db, order.id, store_id=package.store_id)
+        if delivery is not None and search_ran_out(db, delivery):
+            trips.package_ready(db, order, package, actor=actor)
+            return delivery
     refuse_if_odos_collects_it_anyway(order, package)
     delivery = create_delivery_for_package(db, order, package, actor=actor)
 
@@ -423,6 +428,11 @@ def refuse_if_odos_collects_it_anyway(order: Order, package: OrderPackage) -> No
                 "them ready, and the rider comes to you."
             ),
         )
+
+
+def search_ran_out(db: Session, delivery: Delivery) -> bool:
+    """Every rider was asked and none took it. Nothing asks them again on its own."""
+    return delivery.status == DeliveryStatus.PENDING_ASSIGNMENT.value and not waits_for_run(db, delivery)
 
 
 def waits_for_run(db: Session, delivery: Delivery, *, now: datetime | None = None) -> bool:
@@ -592,13 +602,15 @@ def count_missed(db: Session, offer: DeliveryOffer) -> None:
 
 
 def _asked_before(db: Session, courier: Courier, offer: DeliveryOffer) -> bool:
-    """An older request was on their screen, so they never saw this one."""
+    """An older request was on their screen, so they never saw this one. One
+    they already let pass is no longer in the way."""
     return bool(
         db.scalar(
             select(DeliveryOffer.id).where(
                 DeliveryOffer.status == "open", DeliveryOffer.id != offer.id, DeliveryOffer.vendor_id.is_(None),
                 DeliveryOffer.created_at < offer.created_at,
                 DeliveryOffer.invited_courier_ids.contains([str(courier.id)]),
+                ~DeliveryOffer.missed_courier_ids.contains([str(courier.id)]),
             ).limit(1)
         )
     )
@@ -608,14 +620,24 @@ def give_rider_time_for_the_next(db: Session, courier: Courier) -> None:
     """They just answered one request. If another was waiting behind it, its
     minute starts now rather than when it was sent."""
     from app.services.delivery_realtime import queue_offered
+    from app.services.rider_matching import who_said_no
 
     now = datetime.now(UTC)
-    waiting = db.scalars(
+    asked = db.scalars(
         select(DeliveryOffer).where(
             DeliveryOffer.status == "open", DeliveryOffer.vendor_id.is_(None),
             DeliveryOffer.invited_courier_ids.contains([str(courier.id)]),
-        ).order_by(DeliveryOffer.created_at).limit(1).with_for_update(skip_locked=True)
-    ).first()
+            ~DeliveryOffer.missed_courier_ids.contains([str(courier.id)]),
+        ).order_by(DeliveryOffer.created_at)
+    ).all()
+    # Not the one they just turned down: it stays open for the others.
+    following = next(
+        (o for o in asked if courier.user_id not in who_said_no(db, db.get(Delivery, o.delivery_id))), None
+    )
+    waiting = following and db.scalar(
+        select(DeliveryOffer).where(DeliveryOffer.id == following.id, DeliveryOffer.status == "open")
+        .with_for_update(skip_locked=True)
+    )
     if waiting is not None and now < _search_ends(db, waiting):
         waiting.sla_deadline = now + timedelta(seconds=OFFER_SECONDS)
         queue_offered(db, waiting, again=True)

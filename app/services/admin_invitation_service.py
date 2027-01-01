@@ -156,18 +156,9 @@ def send_invitation_email(
     able to record an invitation as sent when nothing left the building. The
     brief is explicit about not pretending.
     """
+    from app.services.email_design import button, facts, greeting_name, headline, page, paragraph, small_print
     from app.services.email_outbox import outbox_is_active
-    from app.services.email_service import (
-        _cta,
-        _detail_panel,
-        _fine,
-        _greeting_name,
-        _h1,
-        _p,
-        _shell,
-        _strip_html_to_text,
-        send_transactional_email,
-    )
+    from app.services.email_service import send_transactional_email
 
     if not settings.brevo_is_configured and not outbox_is_active():
         raise RuntimeError(
@@ -181,29 +172,38 @@ def send_invitation_email(
     if note:
         rows.append(("Note", note))
 
-    body = (
-        _h1("You've been invited to administer ODOS")
-        + _p(f"{_greeting_name(to_name)}, you've been given an ODOS administrator account.")
-        + _detail_panel(rows)
-        + _p("Choose a password to finish setting up your account:")
-        + _cta("Accept the invitation", url)
-        + _fine(
-            f"This link works once and expires in {INVITATION_TTL_HOURS} hours. "
-            "If you weren't expecting this, you can ignore this email — no account "
-            "exists until the link is used.",
-            last=True,
-        )
+    html = page(
+        preview="Choose a password to open your ODOS admin account.",
+        body=(
+            headline("Join the ODOS team")
+            + paragraph(f"Hi {greeting_name(to_name)}, you have been given an ODOS admin account. Choose a password to open it.")
+            + facts(rows)
+            + button("Accept the invitation", url)
+            + small_print(
+                f"The link works once, for {INVITATION_TTL_HOURS} hours. If you weren’t expecting this, "
+                "ignore it: no account exists until the link is used.",
+                last=True,
+            )
+        ),
+        reason="You got this because someone on the ODOS team invited you.",
+        for_staff=True,
     )
-    html = _shell(
-        preheader="Set up your ODOS administrator account",
-        body=body,
-        audience_line="You received this because an ODOS administrator invited you.",
+    text = "\n".join(
+        [
+            "You have been given an ODOS admin account. Choose a password to open it:",
+            url,
+            "",
+            *(f"{label}: {value}" for label, value in rows),
+            "",
+            f"The link works once, for {INVITATION_TTL_HOURS} hours. If you weren't expecting this, "
+            "ignore it: no account exists until the link is used.",
+        ]
     )
 
     send_transactional_email(
         to_email=to_email,
         to_name=to_name,
-        subject="You've been invited to administer ODOS",
+        subject="Join the ODOS team",
         html_content=html,
-        text_content=_strip_html_to_text(html),
+        text_content=text,
     )

@@ -167,6 +167,12 @@ def goods_are_accounted_for(
     return received_at is not None or bool(return_waived)
 
 
+def pending_refund(request: ReturnRequest) -> float:
+    if request.refund_amount is not None:
+        return request.refund_amount
+    return request.order_item.unit_price * request.quantity
+
+
 def exceeds_vendor_self_refund_limit(amount: float | None) -> bool:
     """True when a refund is large enough to need ODOS approval.
 
@@ -240,22 +246,36 @@ def units_refunded_before(db: Session, order_item_id, *, exclude_request_id=None
     return int(db.scalar(query) or 0)
 
 
+def _paid_for_units(db: Session, request: ReturnRequest) -> float:
+    from app.services.finance_math import line_paid_amount, voucher_store_id_for
+
+    return line_paid_amount(
+        request.order,
+        request.order_item,
+        request.quantity,
+        voucher_store_id=voucher_store_id_for(db, request.order),
+        units_before=units_refunded_before(db, request.order_item_id, exclude_request_id=request.id),
+    )
+
+
+def refunded_share(db: Session, request: ReturnRequest) -> float:
+    """How much of what the units cost went back to the customer, from 0 to 1."""
+    paid = _paid_for_units(db, request)
+    if paid <= 0 or request.refund_amount is None:
+        return 1.0
+    return min(float(request.refund_amount) / paid, 1.0)
+
+
 def _refund_ceiling(db: Session, request: ReturnRequest) -> float:
     """Most this return may refund: paid-for value of the units, within what is left of the order."""
-    from app.services.finance_math import line_paid_amount, round_money, voucher_store_id_for
+    from app.services.finance_math import round_money
     from app.services.refund_service import refunded_total
 
     order = request.order
     item = request.order_item
     if order is None or item is None:
         return round_money(float(item.unit_price) * request.quantity) if item is not None else 0.0
-    paid_for_units = line_paid_amount(
-        order,
-        item,
-        request.quantity,
-        voucher_store_id=voucher_store_id_for(db, order),
-        units_before=units_refunded_before(db, item.id, exclude_request_id=request.id),
-    )
+    paid_for_units = _paid_for_units(db, request)
     already_returned = float(
         db.scalar(
             select(func.coalesce(func.sum(ReturnRequest.refund_amount), 0)).where(
@@ -449,13 +469,14 @@ def update_vendor_return_request(
     # seller account can pay out, and puts the expensive cases in front of ODOS.
     if status == "refunded":
         request = db.get(ReturnRequest, return_request_id)
-        pending_amount = request.refund_amount if request else None
-        if pending_amount is None and request is not None:
-            pending_amount = request.order_item.unit_price * request.quantity
-        if exceeds_vendor_self_refund_limit(pending_amount):
+        if exceeds_vendor_self_refund_limit(pending_refund(request)):
             raise ReturnRequestError(
-                f"Refunds above {float(settings.vendor_self_refund_limit):.2f} need "
-                "ODOS approval. Mark the item received and an admin will settle it."
+                f"Refunds above GH₵{float(settings.vendor_self_refund_limit):.2f} are settled by ODOS. "
+                + (
+                    "The item is marked received, so there's nothing more for you to do."
+                    if request.status == "received"
+                    else "Mark the item received and ODOS will settle it."
+                )
             )
 
     result = apply_return_request_status_change(

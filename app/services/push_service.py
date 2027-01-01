@@ -21,11 +21,11 @@ def customer_order_status_push_copy(
     copies = {
         "pending": (
             "Order received",
-            f"Order #{order_number} is waiting for the store to confirm.",
+            f"Order #{order_number} is waiting for the shop to confirm.",
         ),
         "confirmed": (
             "Order confirmed",
-            f"Order #{order_number} was confirmed by the store.",
+            f"Order #{order_number} was confirmed by the shop.",
         ),
         "processing": (
             "Order being prepared",
@@ -56,7 +56,7 @@ def customer_order_status_push_copy(
         ),
     )
     if tracking_eta and vendor_status not in {"delivered", "cancelled", "out_for_delivery"}:
-        body = f"{body.rstrip('.')} · {tracking_eta}"
+        body = f"{body.rstrip('.')}. {tracking_eta}"
     return title, body
 
 
@@ -174,6 +174,10 @@ def can_receive_vendor_chat_alerts(user: User) -> bool:
     )
 
 
+#: What the "Deals and vouchers" switch turns off. The in-app notice still comes.
+DEAL_PUSH_TYPES = frozenset({"price_drop", "flash_sale_starting", "voucher_expiring_soon"})
+
+
 def send_expo_push_notification(
     *,
     user: User,
@@ -184,6 +188,8 @@ def send_expo_push_notification(
     sound: str = "default",
 ) -> None:
     if not user.expo_push_token or not user.allow_notifications:
+        return
+    if (data or {}).get("type") in DEAL_PUSH_TYPES and not user.discount_notifications:
         return
 
     payload = {

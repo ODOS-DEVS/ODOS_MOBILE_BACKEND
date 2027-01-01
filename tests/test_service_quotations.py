@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.models.service import ServiceQuotation
+from app.models.service import Service, ServiceQuotation
 from app.schemas.service import QuotationRequestWrite, QuotationSendWrite
 from app.services.service_quotation_service import (
     DEFAULT_QUOTE_VALIDITY_DAYS,
@@ -240,3 +240,11 @@ class TestNegotiation:
         q = make_quotation(status="requested")
         assert live_offer(q) is None
         assert can_accept(q, actor_role="customer") is False
+
+
+def test_a_quote_names_the_service_it_is_for():
+    """Its listing can be paused or in review, where the shopper can no longer read the name."""
+    q = make_quotation()
+    assert q.service_title is None
+    q.service = Service(id="svc_1", title="Party table dressing")
+    assert q.service_title == "Party table dressing"

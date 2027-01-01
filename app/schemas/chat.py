@@ -25,7 +25,7 @@ class ChatThreadEnsurePayload(BaseModel):
     )
     @classmethod
     def strip_optional_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned = value.strip()
@@ -38,7 +38,7 @@ class SupportChatThreadEnsurePayload(BaseModel):
     @field_validator("subject", mode="before")
     @classmethod
     def strip_subject(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned = value.strip()

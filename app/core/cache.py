@@ -115,6 +115,19 @@ def set_cache_control(response, ttl_seconds: int, *, hit: bool) -> None:
     response.headers["X-Cache"] = "HIT" if hit else "MISS"
 
 
+def cache_seconds_left(key: str, at_most: int) -> int:
+    """What a reader may keep a stored answer for: no longer than it is kept here."""
+    client = get_redis() if cache_is_enabled() else None
+    if client is None:
+        return at_most
+    try:
+        left = int(client.ttl(_full_key(key)))
+    except Exception as exc:
+        logger.warning("Cache read failed for %s: %s", key, exc)
+        return at_most
+    return min(at_most, max(left, 0))
+
+
 def cached_list(
     *,
     key: str,
@@ -122,14 +135,17 @@ def cached_list(
     schema: type[SchemaT],
     loader: Callable[[], list[Any]],
     response,
+    shorten: Callable[[int], int] | None = None,
 ) -> list[SchemaT]:
     cached = cache_get_json(key)
     if cached is not None:
-        set_cache_control(response, ttl_seconds, hit=True)
+        set_cache_control(response, cache_seconds_left(key, ttl_seconds), hit=True)
         return [schema.model_validate(item) for item in cached]
 
     rows = loader()
     payload = [schema.model_validate(row).model_dump(mode="json") for row in rows]
+    if shorten:
+        ttl_seconds = shorten(ttl_seconds)
     cache_set_json(key, payload, ttl_seconds)
     set_cache_control(response, ttl_seconds, hit=False)
     return [schema.model_validate(row) for row in rows]
@@ -233,11 +249,17 @@ def invalidate_catalog_promo_banners() -> None:
 def invalidate_catalog_flash_sale_events() -> None:
     cache_delete("catalog:flash-sale-events:active")
     cache_delete_matching("catalog:flash-sale-events:*")
-    invalidate_catalog_products()
+    invalidate_catalog_prices()
 
 
 def invalidate_catalog_products() -> None:
     cache_delete_matching("catalog:products*")
+
+
+def invalidate_catalog_prices() -> None:
+    """A sale or campaign changed, so any product's price may have, on its own page too."""
+    cache_delete_matching("catalog:product*")
+    cache_delete_matching("catalog:deal-products*")
 
 
 def invalidate_catalog_product(product_id: str) -> None:

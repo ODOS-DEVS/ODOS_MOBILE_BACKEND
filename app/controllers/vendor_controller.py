@@ -1,9 +1,12 @@
 import logging
+import re
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
@@ -14,6 +17,9 @@ from app.core.admin_pagination import normalize_page_params, paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
 from app.core.auth import require_admin
 from app.core.config import settings
+from app.core.person_name import clean_person_name
+from app.core.phone import extract_phone_digits, normalize_ghana_phone
+from app.core.place_name import clean_place_name
 from app.core.product_taxonomy import resolve_product_taxonomy
 from app.models import (
     Market,
@@ -21,6 +27,7 @@ from app.models import (
     NotificationEvent,
     Order,
     OrderItem,
+    OrderPackage,
     Product,
     ReturnRequest,
     Review,
@@ -63,6 +70,7 @@ from app.services.delivery_dispatch_service import (
     request_courier_for_order,
 )
 from app.services.delivery_lifecycle_service import dispatch_package
+from app.services.delivery_realtime import tell_account_changed
 from app.services.delivery_service import (
     get_delivery_config,
     tracking_eta_for_vendor_status,
@@ -92,8 +100,8 @@ from app.services.order_fulfilment_service import (
     order_was_paid_then_cancelled,
 )
 from app.services.order_package_service import (
-    VENDOR_STAGE_PROGRESS,
     ensure_packages,
+    order_tracking_eta,
     package_for_vendor,
     recompute_order_rollup,
 )
@@ -226,16 +234,20 @@ def filter_reserved_placement_tags(
     return filtered or None
 
 
-def _strip_reserved_placement_tags(db: Session, tags: list[str] | None) -> list[str] | None:
+def _strip_reserved_placement_tags(
+    db: Session, tags: list[str] | None, already: list[str] | None = None
+) -> list[str] | None:
     """Campaign/deal-hub membership is inferred from placement_tags matching a
     campaign slug (see campaign_service._resolve_campaign_products and
     deal_catalog_service) — without this, a vendor could self-insert into any
     curated campaign or the deals hub just by tagging their own product,
-    bypassing the opt-in review flow entirely."""
+    bypassing the opt-in review flow entirely. "popular" is likewise ODOS's to
+    give. Tags the product already carries stay, so a seller's edit doesn't
+    undo what ODOS put there."""
     if not tags:
         return tags
-    reserved = set(db.scalars(select(MerchandisingCampaign.slug)).all())
-    return filter_reserved_placement_tags(tags, reserved)
+    reserved = {"popular", *db.scalars(select(MerchandisingCampaign.slug))}
+    return filter_reserved_placement_tags(tags, reserved - set(already or []))
 
 
 def build_discount(price: int, old_price: int | None) -> str | None:
@@ -533,7 +545,19 @@ def _matching_vendor_items(db: Session, user: User, order: Order) -> list:
     return matching_items
 
 
-def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, float | bool | str | None]:
+def _settled_order_ids(db: Session, user: User, order_ids: list) -> set:
+    return set(
+        db.scalars(
+            select(VendorWalletTransaction.order_id).where(
+                VendorWalletTransaction.vendor_user_id == user.id,
+                VendorWalletTransaction.order_id.in_(order_ids),
+                VendorWalletTransaction.kind == "sale_settlement",
+            )
+        )
+    )
+
+
+def _order_earnings_fields(user: User, order: Order, settled_ids: set) -> dict[str, float | bool | str | None]:
     allocation = vendor_allocation_map(order, vendor_scope={user.id}).get(user.id)
     if not allocation:
         return {
@@ -544,20 +568,11 @@ def _order_earnings_fields(db: Session, user: User, order: Order) -> dict[str, f
             "currency": "GHS",
         }
 
-    is_settled = bool(
-        db.scalar(
-            select(VendorWalletTransaction.id).where(
-                VendorWalletTransaction.vendor_user_id == user.id,
-                VendorWalletTransaction.order_id == order.id,
-                VendorWalletTransaction.kind == "sale_settlement",
-            )
-        )
-    )
     return {
         "gross_amount": allocation["gross_amount"],
         "commission_amount": allocation["commission_amount"],
         "net_amount": allocation["net_amount"],
-        "is_settled": is_settled,
+        "is_settled": order.id in settled_ids,
         "currency": "GHS",
     }
 
@@ -581,6 +596,7 @@ def vendor_delivery_summaries(
     """
     from app.models import ACTIVE_STATUSES, Courier, Delivery
     from app.schemas.vendor import VendorOrderDeliveryRead
+    from app.services.delivery_dispatch_service import search_ran_out
     from app.services.delivery_steps import shop_step_label
     from app.services.delivery_views import vendor_code_fields
 
@@ -627,19 +643,22 @@ def vendor_delivery_summaries(
             picked_up_at=delivery.picked_up_at,
             delivered_at=delivery.delivered_at,
             step_label=shop_step_label(delivery.status),
+            can_ask_again=search_ran_out(db, delivery),
             **vendor_code_fields(db, delivery),
         )
     return result
 
 
 def _serialize_vendor_order(
-    db: Session, user: User, order: Order, delivery_map: dict | None = None
+    db: Session, user: User, order: Order, delivery_map: dict | None = None, settled_ids: set | None = None
 ) -> VendorOrderRead | None:
     matching_items = _matching_vendor_items(db, user, order)
     if not matching_items:
         return None
 
-    earnings = _order_earnings_fields(db, user, order)
+    if settled_ids is None:
+        settled_ids = _settled_order_ids(db, user, [order.id])
+    earnings = _order_earnings_fields(user, order, settled_ids)
 
     # A vendor sees their own package's state, never the order roll-up. On a
     # shared order the roll-up reports the *slowest* shop, so showing it here
@@ -662,6 +681,7 @@ def _serialize_vendor_order(
         address_street=order.address_street,
         address_city=order.address_city,
         address_region=order.address_region,
+        address_line=order.address_line,
         payment_label=order.payment_label,
         product_count=sum(item.quantity for item in matching_items),
         total_amount=round(sum(item.line_total for item in matching_items), 2),
@@ -774,8 +794,9 @@ def list_vendor_orders_payloads(
     )
 
     payloads: list[VendorOrderRead] = []
-    # Batched: one lookup for every order's delivery, not one per order.
-    delivery_map = vendor_delivery_summaries(db, user, [order.id for order in orders])
+    # Batched: one lookup for every order's delivery and payout, not one per order.
+    delivery_map = vendor_delivery_summaries(db, user, order_ids)
+    settled_ids = _settled_order_ids(db, user, order_ids)
     for order in orders:
         if (
             not include_unfulfillable
@@ -784,7 +805,7 @@ def list_vendor_orders_payloads(
             and not (include_paid_cancelled and order_was_paid_then_cancelled(order))
         ):
             continue
-        payload = _serialize_vendor_order(db, user, order, delivery_map)
+        payload = _serialize_vendor_order(db, user, order, delivery_map, settled_ids)
         if payload:
             payloads.append(payload)
 
@@ -844,6 +865,49 @@ def acknowledge_vendor_order(db: Session, user: User, order_id: str) -> VendorOr
     return payload
 
 
+#: "javascript:" and the like, which a page showing the link would run.
+_OTHER_SCHEME = re.compile(r"(?!https?:)[a-z][a-z0-9+-]*:", re.IGNORECASE)
+
+
+def _refuse_links_that_run(*links: str | None) -> None:
+    for link in links:
+        # Browsers skip blanks and control characters inside "java\nscript:".
+        # People also write "@shop" and "instagram.com/shop", which are fine.
+        if link and _OTHER_SCHEME.match(re.sub(r"[\x00-\x20]", "", link)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Links must start with https://.",
+            )
+
+
+def _refuse_contact_that_acts(phone: str | None, email: str | None) -> None:
+    """Tapping these opens the shopper's dialler or mail. A network code such as
+    *170# could move their money, and "?" writes the email for them. "%2A" is a
+    star to a dialler too."""
+    if phone and re.search(r"[*#%]", phone):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Enter a phone number shoppers can call."
+        )
+    if email and re.search(r"[?&]", email):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Enter an email address, like shop@example.com."
+        )
+
+
+def _application_text(value: str, missing: str) -> str:
+    text = clean_person_name(value)
+    if len(text) < 2:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=missing)
+    return text
+
+
+def _town(value: str) -> str:
+    try:
+        return clean_place_name(value)
+    except ValueError as problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(problem)) from problem
+
+
 async def submit_vendor_application(
     db: Session,
     user: User,
@@ -882,18 +946,46 @@ async def submit_vendor_application(
     has_physical_premises: bool | None = None,
     portfolio_images: list[UploadFile] | None = None,
 ) -> VendorApplication:
+    # Suspending marks the person and not the application, and a shop ODOS opened
+    # for someone never had one. Applying must not be a way out of a suspension.
+    if user.vendor_status == VendorStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your seller account is suspended. Contact ODOS support.",
+        )
     existing = get_vendor_application(db, user)
-    if existing and existing.status in {
-        VendorStatus.PENDING,
-        VendorStatus.UNDER_REVIEW,
-        VendorStatus.APPROVED,
-    }:
+    under_way = {VendorStatus.PENDING, VendorStatus.UNDER_REVIEW, VendorStatus.APPROVED}
+    if user.vendor_status in under_way or (existing and existing.status in under_way):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A vendor application already exists for this account.",
         )
 
     get_market(db, market_id)
+
+    business_name = _application_text(business_name, "Enter your business name.")
+    store_name = _application_text(store_name, "Enter the name customers will see.")
+    region = _application_text(region, "Choose your region.")
+    city = _town(city)
+    if len(business_description.strip()) < 20:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Say what your business does in at least 20 characters.",
+        )
+    phone_number = normalize_ghana_phone(phone_number)
+    if not (-90 <= (store_latitude or 0) <= 90 and -180 <= (store_longitude or 0) <= 180):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="That map position isn't on the map.",
+        )
+    _refuse_links_that_run(
+        store_instagram_url,
+        store_facebook_url,
+        store_tiktok_url,
+        store_twitter_url,
+        store_whatsapp_url,
+        store_website_url,
+    )
 
     wants = _parse_offerings(offerings)
     sells_products = "products" in wants
@@ -1313,6 +1405,31 @@ def _require_product_offering(store) -> None:
         )
 
 
+def _own_pictures(db: Session, user: User, urls: list[str]) -> list[str]:
+    """The same pictures as stored, refusing any this seller never uploaded.
+
+    A picture taken off a product is deleted from storage, so an address naming
+    another shop's photo would let a seller delete it.
+    """
+    products = db.execute(
+        select(Product.image_url, Product.image_urls).where(Product.vendor_user_id == user.id)
+    )
+    # By path, because apps send back the full address of a picture stored as "/uploads/...".
+    mine = {
+        urlparse(stored).path: stored
+        for cover, gallery in products
+        for stored in [cover, *(gallery or [])]
+        if stored
+    }
+    try:
+        return [mine[urlparse(url).path] for url in urls]
+    except (KeyError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload the photo itself to use it on a product.",
+        ) from None
+
+
 async def create_vendor_product(
     db: Session,
     user: User,
@@ -1327,9 +1444,10 @@ async def create_vendor_product(
             detail="This vendor account does not have a managed store yet.",
         )
     _require_product_offering(store)
+    named = _own_pictures(db, user, [payload.image_url] if payload.image_url else [])
 
-    image_urls = await save_image_uploads(images, folder="products")
-    primary_image_url = image_urls[0] if image_urls else payload.image_url
+    image_urls = await save_image_uploads(images, folder="products") or named
+    primary_image_url = image_urls[0] if image_urls else None
     normalized_placement_tags = _strip_reserved_placement_tags(db, normalize_list(payload.placement_tags))
     (
         resolved_category,
@@ -1357,7 +1475,7 @@ async def create_vendor_product(
         reviews=None,
         image_key=payload.image_key,
         image_url=primary_image_url,
-        image_urls=image_urls or payload.image_urls,
+        image_urls=image_urls or None,
         placement_tags=normalized_placement_tags,
         color_options=normalize_list(payload.color_options),
         size_options=normalize_list(payload.size_options),
@@ -1385,8 +1503,8 @@ async def create_vendor_product(
             db,
             product,
             new_stock=int(payload.stock),
-            reason="system",
-            note="Initial stock on create",
+            reason="manual",
+            note="Added with the product",
             actor=user,
         )
     db.commit()
@@ -1424,12 +1542,51 @@ def _review_fingerprint(product: Product) -> tuple:
     )
 
 
+#: What a seller may empty by name. A blank field can't say it: older apps send
+#: one for every list they never loaded.
+CLEARABLE_PRODUCT_FIELDS = {
+    "subcategory",
+    "color_options",
+    "size_options",
+    "specifications",
+    "min_acceptable_price",
+    "negotiation_max_quantity",
+    "negotiation_note",
+}
+
+
+def _picture_is_used(db: Session, url: str) -> bool:
+    """A copy of a product shows the same pictures, and an order keeps the one it was bought with."""
+    on_a_product = select(Product.id).where(
+        or_(Product.image_url == url, Product.image_urls.contains([url]))
+    )
+    on_an_order = select(OrderItem.id).where(OrderItem.image_url == url)
+    return bool(db.scalar(select(or_(on_a_product.exists(), on_an_order.exists()))))
+
+
+def _hold_stock_for_count(db: Session, product: Product, stock_was: int | None) -> None:
+    """Lock the count before it is replaced, and refuse one the seller hasn't seen.
+
+    A shop that opened its list at 10 and took one off saved 9, even when six had
+    been sold since: the sale was undone and the shop sold what it did not have.
+    """
+    db.refresh(product, attribute_names=["stock"], with_for_update=True)
+    now = int(product.stock or 0)
+    if stock_was is not None and now != stock_was:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"The stock changed to {now} while you were editing, so your count wasn't saved. Check it and save again.",
+        )
+
+
 async def update_vendor_product(
     db: Session,
     user: User,
     product_id: str,
     payload: VendorProductUpdate,
     images: list[UploadFile] | None = None,
+    clear: Collection[str] = (),
+    stock_was: int | None = None,
 ) -> VendorProductRead:
     require_vendor_access(user)
     product = db.scalar(
@@ -1441,8 +1598,13 @@ async def update_vendor_product(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
+
+    if payload.stock is not None:
+        # Before any photo is stored, and let go of while they are.
+        _hold_stock_for_count(db, product, stock_was)
+        db.commit()
 
     # Captured before anything is applied, so the comparison afterwards is against the
     # real previous state rather than against values already overwritten.
@@ -1455,13 +1617,17 @@ async def update_vendor_product(
     next_stock = data.pop("stock", None)
 
     previous_image_urls = list(product.image_urls or ([] if not product.image_url else [product.image_url]))
-    next_gallery_urls = data.pop("image_urls", None)
-    if next_gallery_urls is not None:
-        next_gallery_urls = normalize_list(next_gallery_urls)
+    next_gallery_urls = normalize_list(data.pop("image_urls", None))
+    if next_gallery_urls:
+        next_gallery_urls = _own_pictures(db, user, next_gallery_urls)
+    if data.get("image_url"):
+        data["image_url"] = _own_pictures(db, user, [data["image_url"]])[0]
 
     next_placement_tags = data.pop("placement_tags", None)
     if next_placement_tags is not None:
-        product.placement_tags = _strip_reserved_placement_tags(db, normalize_list(next_placement_tags))
+        product.placement_tags = _strip_reserved_placement_tags(
+            db, normalize_list(next_placement_tags), product.placement_tags
+        )
 
     if "color_options" in data:
         product.color_options = normalize_list(data.pop("color_options"))
@@ -1473,9 +1639,11 @@ async def update_vendor_product(
         product.specifications = normalize_list(data.pop("specifications"))
 
     category_slug = data.pop("category_slug", None)
-    if "category" in data or "subcategory" in data or category_slug:
+    if "category" in data or "subcategory" in data or category_slug or "subcategory" in clear:
         next_category = data.get("category", product.category or "")
-        next_subcategory = data.get("subcategory", product.subcategory)
+        next_subcategory = (
+            None if "subcategory" in clear else data.get("subcategory", product.subcategory)
+        )
         (
             resolved_category,
             resolved_subcategory,
@@ -1525,7 +1693,10 @@ async def update_vendor_product(
 
     for key, value in data.items():
         setattr(product, key, value)
+    for key in CLEARABLE_PRODUCT_FIELDS.intersection(clear) - {"subcategory"}:
+        setattr(product, key, None)
 
+    removed_urls: list[str] = []
     uploaded_image_urls = await save_image_uploads(images, folder="products")
     if next_gallery_urls is not None or uploaded_image_urls:
         merged_gallery = (next_gallery_urls or []) + uploaded_image_urls
@@ -1537,8 +1708,6 @@ async def update_vendor_product(
         removed_urls = [
             url for url in previous_image_urls if url and url not in (merged_gallery or [])
         ]
-        for removed_url in removed_urls:
-            remove_media_file(removed_url)
 
     product.discount = build_discount(product.price, product.old_price)
     if product.store_id:
@@ -1565,16 +1734,20 @@ async def update_vendor_product(
     if next_stock is not None:
         from app.services.inventory_service import record_stock_change
 
+        _hold_stock_for_count(db, product, stock_was)
         record_stock_change(
             db,
             product,
             new_stock=int(next_stock),
             reason="manual",
-            note="Updated via product editor",
             actor=user,
         )
 
     db.commit()
+    # Only once the product is saved without them.
+    for removed_url in removed_urls:
+        if not _picture_is_used(db, removed_url):
+            remove_media_file(removed_url)
     db.refresh(product)
     broadcast_catalog_product_change(product)
     # After the commit: a shopper watching this price hears about a drop now,
@@ -1609,7 +1782,7 @@ def delete_vendor_product(db: Session, user: User, product_id: str) -> None:
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     deleted_store_id = product.store_id
@@ -1681,7 +1854,7 @@ def update_vendor_product_status(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     if product.status == "suspended":
@@ -1753,6 +1926,8 @@ def patch_vendor_product_stock(
     user: User,
     product_id: str,
     stock: int,
+    *,
+    stock_was: int | None = None,
 ) -> VendorProductRead:
     from app.services.inventory_service import (
         compute_reserved_stock_map,
@@ -1769,7 +1944,7 @@ def patch_vendor_product_stock(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     if product.status == "suspended":
@@ -1778,12 +1953,12 @@ def patch_vendor_product_stock(
             detail="Suspended products can't be updated from the app.",
         )
 
+    _hold_stock_for_count(db, product, stock_was)
     record_stock_change(
         db,
         product,
         new_stock=stock,
         reason="manual",
-        note="Stock adjusted from Seller Center",
         actor=user,
     )
     db.commit()
@@ -1865,7 +2040,6 @@ def bulk_update_vendor_products(
                 product,
                 new_stock=stock,
                 reason="bulk",
-                note="Bulk stock update",
                 actor=user,
             )
         if normalized_status:
@@ -1917,7 +2091,7 @@ def list_vendor_product_inventory_movements(
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That vendor product was not found.",
+            detail="This product is no longer in your shop.",
         )
 
     resolved_limit, resolved_offset = normalize_page_params(limit, offset)
@@ -2004,6 +2178,19 @@ def list_vendor_inventory_feed(
     ]
 
 
+def _join_own_package(statement, user: User):
+    """Joins this shop's package, with the stage its part of the order is at.
+
+    `Order.vendor_status` is the whole order's: with two shops on it, a package this
+    shop had cancelled still counted as sold once the other shop delivered.
+    """
+    statement = statement.outerjoin(
+        OrderPackage,
+        and_(OrderPackage.order_id == Order.id, OrderPackage.vendor_user_id == user.id),
+    )
+    return statement, func.coalesce(OrderPackage.vendor_status, Order.vendor_status)
+
+
 def list_vendor_product_performance(
     db: Session,
     user: User,
@@ -2028,18 +2215,20 @@ def list_vendor_product_performance(
         hour=0, minute=0, second=0, microsecond=0
     ) - timedelta(days=window_days - 1)
 
-    rows = db.execute(
+    statement, stage = _join_own_package(
         select(
             OrderItem.product_id,
             func.sum(OrderItem.quantity).label("units_sold"),
             func.sum(OrderItem.line_total).label("gross_sales"),
             func.count(func.distinct(OrderItem.order_id)).label("order_count"),
             func.max(func.coalesce(Order.placed_at, Order.created_at)).label("last_sold_at"),
-        )
-        .join(Order, OrderItem.order_id == Order.id)
-        .where(
+        ).join(Order, OrderItem.order_id == Order.id),
+        user,
+    )
+    rows = db.execute(
+        statement.where(
             OrderItem.vendor_user_id == user.id,
-            Order.vendor_status.in_(VENDOR_SALES_ORDER_STATUSES),
+            stage.in_(VENDOR_SALES_ORDER_STATUSES),
             func.coalesce(Order.placed_at, Order.created_at) >= period_start,
             OrderItem.product_id.is_not(None),
         )
@@ -2200,18 +2389,20 @@ def fetch_vendor_analytics(
         or 0
     )
 
-    top_rows = db.execute(
+    statement, stage = _join_own_package(
         select(
             OrderItem.product_id,
             OrderItem.title,
             OrderItem.image_url,
             func.sum(OrderItem.quantity).label("units_sold"),
             func.sum(OrderItem.line_total).label("gross_sales"),
-        )
-        .join(Order, OrderItem.order_id == Order.id)
-        .where(
+        ).join(Order, OrderItem.order_id == Order.id),
+        user,
+    )
+    top_rows = db.execute(
+        statement.where(
             OrderItem.vendor_user_id == user.id,
-            Order.vendor_status == "delivered",
+            stage == "delivered",
             func.coalesce(Order.placed_at, Order.created_at) >= period_start,
         )
         .group_by(OrderItem.product_id, OrderItem.title, OrderItem.image_url)
@@ -2363,31 +2554,6 @@ def _package_status_note(order: Order, package, phrase: str) -> str:
     return f"{label} · {phrase}"
 
 
-def _order_tracking_eta(order: Order) -> str | None:
-    """The one line the customer sees at the top of a multi-shop order.
-
-    A per-package ETA is shown against each package in the app; this is the
-    summary above them. It deliberately reports the *slowest* package, because
-    an order is not "arriving today" while one of its three bags is still
-    being packed.
-    """
-    live = [p for p in order.packages if p.vendor_status != "cancelled"]
-    if not live:
-        return None
-    if len(live) == 1:
-        return live[0].tracking_eta
-
-    slowest = min(
-        live, key=lambda p: VENDOR_STAGE_PROGRESS.get(p.vendor_status, 0.0)
-    )
-    dispatched = sum(1 for p in live if p.vendor_status in ("out_for_delivery", "delivered"))
-    if dispatched and dispatched < len(live):
-        return f"{dispatched} of {len(live)} packages on the way"
-    if dispatched == len(live):
-        return "All packages on the way"
-    return slowest.tracking_eta or f"{len(live)} packages · {slowest.vendor_status.replace('_', ' ')}"
-
-
 def update_vendor_order_status(
     db: Session,
     user: User,
@@ -2483,8 +2649,17 @@ def update_vendor_order_status(
                 detail="One ODOS rider collects this order from every shop on it, so you don't send it yourself.",
             )
     current_status = package.vendor_status
-    if next_status == current_status == "cancelled":
-        # A second tap. The refund and the stock went back the first time.
+    if next_status == current_status != "out_for_delivery":
+        # A second tap. The refund and the stock went back the first time, the
+        # customer was told, and a collect code keeps the wrong tries it has had.
+        # (A second "out for delivery" sends a returned package again.)
+        if payload.ready_in_minutes and next_status in ("confirmed", "processing"):
+            package.ready_by = datetime.now(UTC) + timedelta(minutes=payload.ready_in_minutes)
+            if package.trip_group is not None:
+                offer_when_all_nearly_ready(db, order, package)
+        elif next_status == "ready":
+            offer_ready_order(db, order, actor=user)
+        db.commit()
         already = _serialize_vendor_order(db, user, order)
         if already is None:
             raise HTTPException(
@@ -2608,7 +2783,7 @@ def update_vendor_order_status(
     # delivery_status, progress, settlement_status, the dispatch/delivery
     # timestamps — is derived from the packages here, in one place.
     recompute_order_rollup(order)
-    order.tracking_eta = _order_tracking_eta(order)
+    order.tracking_eta = order_tracking_eta(order)
 
     push_title, push_body = customer_order_status_push_copy(
         order_number=order.order_number,
@@ -2773,6 +2948,19 @@ def notify_vendor_order_departure(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You can only send this heads-up once your items are ready.",
         )
+    from app.services.delivery_dispatch_service import active_delivery_for_order
+
+    # Only the shop's own person: "your seller is heading out" is untrue otherwise.
+    run = active_delivery_for_order(db, order.id, store_id=package.store_id)
+    if order.delivery_method == "collect" or (run is not None and run.fleet == "odos" and run.courier_id is not None):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The customer is collecting this order from you."
+                if order.delivery_method == "collect"
+                else "An ODOS rider has this order, and the customer can see where they are."
+            ),
+        )
     # Throttled per package: on a three-shop order each shop gets to announce
     # its own departure, but only once.
     if package.departure_notified_at:
@@ -2791,9 +2979,9 @@ def notify_vendor_order_departure(
         departure_event = create_notification_event(
             db,
             order.user,
-            kind="vendor_departing",
-            title="Your seller is heading out 🚴",
-            body=f"Order #{order.order_number} is being brought to you right now!",
+            kind=ORDER_STATUS_UPDATE_KIND,
+            title="The shop is on its way to you",
+            body=f"Order #{order.order_number} is on its way from the shop.",
             icon="bicycle-outline",
             accent="info",
             action_label="Track order",
@@ -2804,8 +2992,8 @@ def notify_vendor_order_departure(
         )
         dispatch_customer_order_push(
             user=order.user,
-            title="Your seller is heading out 🚴",
-            body=f"Order #{order.order_number} is being brought to you right now!",
+            title="The shop is on its way to you",
+            body=f"Order #{order.order_number} is on its way from the shop.",
             order=order,
             notification_event=departure_event,
         )
@@ -2849,6 +3037,63 @@ def fetch_vendor_store(db: Session, user: User) -> VendorStoreRead:
     return serialize_vendor_store(store)
 
 
+_SHOP_DAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+_CLOCK_TIME = re.compile(r"([01]?\d|2[0-3]):[0-5]\d")
+_PHONE_SHAPE = re.compile(r"\+?[0-9\s().-]+")
+_EMAIL_SHAPE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+
+def _shop_text(value: str, shortest: int, problem: str) -> str:
+    """The text without the spaces around it, which the route's length check counts."""
+    cleaned = value.strip()
+    if len(cleaned) < shortest:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+    return cleaned
+
+
+def _can_be_called(phone: str) -> bool:
+    """One number, at home or abroad. A shop may be run from a landline or by someone overseas."""
+    return bool(_PHONE_SHAPE.fullmatch(phone)) and 9 <= len(extract_phone_digits(phone)) <= 15
+
+
+def _hours_are_readable(hours: dict) -> bool:
+    for day, entry in hours.items():
+        if day not in _SHOP_DAYS or not isinstance(entry, dict):
+            return False
+        if not entry.get("closed") and not all(
+            _CLOCK_TIME.fullmatch(str(entry.get(edge) or "").strip()) for edge in ("open", "close")
+        ):
+            return False
+    return True
+
+
+def _refuse_unusable_shop_details(
+    store: Store,
+    *,
+    phone: str | None,
+    email: str | None,
+    latitude: float | None,
+    longitude: float | None,
+    business_hours: dict | None,
+) -> None:
+    """Details shoppers or riders could do nothing with. What a shop already has
+    is let through, so an old odd value never stops it saving something else."""
+    problem = None
+    phone, email = (phone or "").strip(), (email or "").strip()
+    if phone and phone != store.phone and not _can_be_called(phone):
+        problem = "Enter one phone number shoppers can call, such as 024 123 4567."
+    elif email and email != store.email and not _EMAIL_SHAPE.fullmatch(email):
+        problem = "Enter an email address, like shop@example.com."
+    elif (latitude is None) != (longitude is None) or not (
+        -90 <= (latitude or 0) <= 90 and -180 <= (longitude or 0) <= 180
+    ):
+        problem = "That map position isn't on the map. Pin your shop again."
+    elif business_hours and business_hours != store.business_hours and not _hours_are_readable(business_hours):
+        problem = "Set an opening and a closing time for each day you are open."
+    if problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+
+
 async def update_vendor_store(
     db: Session,
     user: User,
@@ -2886,12 +3131,37 @@ async def update_vendor_store(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No managed store was found for this vendor.",
         )
+    # The website and the app send every field back on each save. One this shop saved
+    # before the check existed must not stop it changing its hours or its logo.
+    links = {
+        "instagram_url": instagram_url,
+        "facebook_url": facebook_url,
+        "tiktok_url": tiktok_url,
+        "twitter_url": twitter_url,
+        "whatsapp_url": whatsapp_url,
+        "website_url": website_url,
+    }
+    _refuse_links_that_run(
+        *(link for column, link in links.items() if (link or "").strip() != (getattr(store, column) or ""))
+    )
+    _refuse_contact_that_acts(
+        phone if (phone or "").strip() != (store.phone or "") else None,
+        email if (email or "").strip() != (store.email or "") else None,
+    )
+    _refuse_unusable_shop_details(
+        store,
+        phone=phone,
+        email=email,
+        latitude=latitude,
+        longitude=longitude,
+        business_hours=business_hours if business_hours_provided else None,
+    )
 
     market = get_market(db, market_id)
-    store.title = name.strip()
+    store.title = _shop_text(name, 2, "Your shop name needs at least 2 characters.")
     store.slug = build_unique_store_slug(db, store.title, store.id)
-    store.description = description.strip()
-    store.category = category.strip()
+    store.description = _shop_text(description, 12, "The description needs at least 12 characters.")
+    store.category = _shop_text(category, 2, "Choose your business category.")
     store.audience_slugs = normalize_list(audience_slugs)
     store.market_id = market.id if market else None
     store.market_slug = market.slug if market else None
@@ -2912,25 +3182,30 @@ async def update_vendor_store(
     store.twitter_url = twitter_url.strip() if twitter_url else None
     store.whatsapp_url = whatsapp_url.strip() if whatsapp_url else None
     store.website_url = website_url.strip() if website_url else None
-    store.region = region.strip()
-    store.city = city.strip()
+    store.region = _shop_text(region, 2, "Choose your region.")
+    # A town saved before this rule must not stop the shop's other settings from saving.
+    town = _shop_text(city, 2, "Choose your city or town.")
+    if town != store.city:
+        store.city = _town(town)
     if is_on_vacation is not None:
         store.is_on_vacation = is_on_vacation
     store.vacation_message = vacation_message.strip() if vacation_message else None
     if business_hours_provided:
         store.business_hours = business_hours
 
+    # The old pictures go only once the new ones are saved: an upload that fails
+    # must leave the shop looking as it did.
+    replaced = []
     if logo_image:
-        remove_media_file(store.image_url)
+        replaced.append(store.image_url)
         store.image_url = await save_image_upload(logo_image, folder="stores/logo")
     if banner_image:
-        remove_media_file(store.image_banner_url)
-        store.image_banner_url = await save_image_upload(
-            banner_image,
-            folder="stores/banner",
-        )
+        replaced.append(store.image_banner_url)
+        store.image_banner_url = await save_image_upload(banner_image, folder="stores/banner")
 
     db.commit()
+    for old_picture in replaced:
+        remove_media_file(old_picture)
     db.refresh(store)
     broadcast_catalog_store_change(store)
     return serialize_vendor_store(store)
@@ -3302,8 +3577,8 @@ def approve_vendor_application(
         db,
         applicant,
         kind="vendor_approved",
-        title="Vendor application approved",
-        body=f"{application.store_name} is now live for vendor management in ODOS.",
+        title="Your shop is approved",
+        body=f"{application.store_name} is open on ODOS. Add your logo and your first product or service.",
         icon="checkmark-done-outline",
         accent="success",
         action_label="Open dashboard",
@@ -3311,6 +3586,7 @@ def approve_vendor_application(
         route_target_id=str(applicant.id),
         image_key="bag",
     )
+    tell_account_changed(db, applicant.id)
     db.commit()
     db.refresh(application)
     if store:
@@ -3390,7 +3666,7 @@ def reject_vendor_application(
         db,
         application.user,
         kind="vendor_rejected",
-        title="Vendor application needs changes",
+        title="Your shop application needs changes",
         body=reason,
         icon="close-circle-outline",
         accent="warning",
@@ -3399,6 +3675,7 @@ def reject_vendor_application(
         route_target_id=str(application.user.id),
         image_key="bag",
     )
+    tell_account_changed(db, application.user.id)
     db.commit()
     db.refresh(application)
 
@@ -3475,6 +3752,7 @@ def _delivery_settings_read(store, config, db: Session | None = None) -> VendorD
         default_express_fee=config.express_fee,
         default_same_day_fee=config.same_day_fee,
         default_free_delivery_threshold=config.free_shipping_threshold,
+        distance_pricing=terms is not None,
         badge=terms.badge(store) if terms else store_delivery_badge(store, config),
         max_fee=MAX_VENDOR_DELIVERY_FEE,
         max_free_delivery_threshold=MAX_FREE_DELIVERY_THRESHOLD,
@@ -3502,7 +3780,7 @@ _DELIVERY_TIERS = (
 )
 
 
-def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> None:
+def _reject_inverted_delivery_tiers(provided: dict, store: Store, config, *, by_distance: bool = False) -> None:
     """Refuse rates where a faster delivery costs less than a slower one.
 
     Priced the wrong way round, the slower tier is not a choice -- it is a worse
@@ -3515,7 +3793,9 @@ def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> Non
     the payload alone would wave through a lone express_fee of 5 sitting under
     a stored economy_fee of 19. An effective rate is the value being saved, or
     the shop's stored override, or the platform default -- in that order, which
-    is exactly the precedence the shopper will be charged under.
+    is exactly the precedence the shopper will be charged under. When delivery
+    is priced by distance an unset rate has no fixed amount to compare, so only
+    the prices the shop set itself are held against each other.
 
     Only fee edits are policed. A shop whose stored rates already violate this
     -- saved before the rule existed -- can still toggle a tier off or change
@@ -3530,7 +3810,9 @@ def _reject_inverted_delivery_tiers(provided: dict, store: Store, config) -> Non
         if field in provided and provided[field] is not None:
             value = float(provided[field])
         else:
-            stored = getattr(store, column, None)
+            stored = None if field in provided else getattr(store, column, None)
+            if stored is None and by_distance:
+                continue
             value = float(stored) if stored is not None else float(getattr(config, field))
         effective.append((label, value))
 
@@ -3584,7 +3866,9 @@ def update_vendor_delivery_settings(
                 ),
             )
 
-    _reject_inverted_delivery_tiers(provided, store, get_delivery_config(db))
+    _reject_inverted_delivery_tiers(
+        provided, store, get_delivery_config(db), by_distance=distance_terms(db) is not None
+    )
 
     # Who delivers. Validated (422 when ODOS can't serve the shop) before any
     # fee is written, so a refused mode change never half-saves the form.

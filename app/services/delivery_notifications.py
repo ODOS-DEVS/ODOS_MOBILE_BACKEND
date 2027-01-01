@@ -150,19 +150,34 @@ def tell_rider_found(db: Session, delivery, *, shopper: bool = True) -> None:
 def tell_no_rider(db: Session, delivery) -> None:
     """Every rider let the offer run out. It now waits for the shop or for
     ODOS, and neither would see that on their own."""
+    from app.services import trip_service as trips
     from app.services.delivery_ops_monitor_service import _admin_users
 
     order = _order(db, delivery)
-    _tell_vendor(
-        db, delivery, title="No rider has taken this order", accent="warning",
-        body=f"Order #{order.order_number} is still at your shop. Ask for an ODOS rider again, or deliver it yourself.",
-    )
+    job = trips.job_of(db, delivery)
+    # A shop on a combined trip can't take its part out alone.
+    choice = "Ask for an ODOS rider again." if len(job) > 1 else "Ask for an ODOS rider again, or deliver it yourself."
+    for each in job:
+        _tell_vendor(
+            db, each, title="No rider has taken this order", accent="warning",
+            body=f"Order #{_order(db, each).order_number} is still at your shop. {choice}",
+        )
     for admin in _admin_users(db):
         notify_user(
             db, admin, kind="delivery_unclaimed", title="A delivery has no rider", accent="warning",
             body=f"No rider took order #{order.order_number} from {delivery.pickup_name or 'the shop'}. Assign one.",
             action_label="Open delivery", route_type="order", route_target_id=str(order.id),
         )
+
+
+def tell_rider_called_off(db: Session, delivery) -> None:
+    _tell_vendor(
+        db, delivery, title="ODOS isn't collecting this order", accent="warning",
+        body=(
+            f"The ODOS rider for order #{_order(db, delivery).order_number} was called off. The order is still "
+            "open: send it out yourself or ask for a rider again."
+        ),
+    )
 
 
 def tell_vendor_rider_arrived(db: Session, delivery) -> None:

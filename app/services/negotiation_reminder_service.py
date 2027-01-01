@@ -109,7 +109,7 @@ def process_negotiation_agreement_reminders() -> None:
                 negotiation_id=agreement.negotiation_id,
                 kind="negotiation_agreement_expiring",
                 title="Your agreed price is about to expire",
-                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours}h. "
+                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours} {'hour' if hours == 1 else 'hours'}. "
                 "Check out to keep it.",
                 accent="warning",
             )
@@ -117,9 +117,9 @@ def process_negotiation_agreement_reminders() -> None:
                 db,
                 agreement.vendor_user_id,
                 negotiation_id=agreement.negotiation_id,
-                kind="negotiation_agreement_expiring",
+                kind="negotiation_agreement_expiring_seller",
                 title="An agreed price is about to expire",
-                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours}h "
+                body=f"{name} at {cedis(agreement.agreed_unit_price)} expires in about {hours} {'hour' if hours == 1 else 'hours'} "
                 "and has not been bought yet.",
             )
             db.commit()
@@ -159,15 +159,15 @@ def process_negotiation_agreement_reminders() -> None:
                 negotiation_id=agreement.negotiation_id,
                 kind="negotiation_agreement_expired",
                 title="Your agreed price expired",
-                body=f"The agreed price for {name} has lapsed. You can make the seller a new offer.",
+                body=f"The agreed price for {name} has run out. You can make the seller a new offer.",
             )
             _notify(
                 db,
                 agreement.vendor_user_id,
                 negotiation_id=agreement.negotiation_id,
-                kind="negotiation_agreement_expired",
+                kind="negotiation_agreement_expired_seller",
                 title="An agreed price expired",
-                body=f"The agreed price for {name} lapsed before the buyer checked out.",
+                body=f"The agreed price for {name} ran out before the shopper checked out.",
             )
             db.commit()
             expired += 1

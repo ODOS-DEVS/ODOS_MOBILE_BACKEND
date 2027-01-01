@@ -123,3 +123,15 @@ def validate_image_url(value: str | None) -> str | None:
         "can stop working at any time, and if it came from a stock photo site "
         "we have no licence to use it."
     )
+
+
+def own_picture(url: str | None) -> str | None:
+    """The address if it is ours, else nothing.
+
+    For pictures people name themselves and others see: somebody else's address
+    would report everyone who looked, and could change after we checked it.
+    """
+    try:
+        return validate_image_url(url)
+    except DisallowedImageHost:
+        return None

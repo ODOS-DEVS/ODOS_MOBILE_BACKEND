@@ -118,7 +118,9 @@ async def websocket_events(websocket: WebSocket) -> None:
         )
 
         while True:
-            await websocket.receive_text()
+            # The rider app asks, and takes silence to mean the line is dead.
+            if await websocket.receive_text() == "ping":
+                await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         pass
     except Exception:

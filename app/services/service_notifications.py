@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Both sides hear of some steps. The provider's kind ends in `_seller`, so an
+# app can file it with the shop's notices; the booking opens the same way.
+
 
 def _notify(
     db: Session,
@@ -173,11 +176,109 @@ def notify_booking_accepted(db: Session, booking: Booking) -> None:
         _customer(db, booking),
         kind="booking_accepted",
         title="Booking accepted",
-        body=f"Your provider accepted {booking.booking_number}. Pay to lock in the time.",
+        body=f"Your provider accepted {booking.booking_number}. Pay to keep your time.",
         icon="checkmark-circle-outline",
         accent="success",
         booking=booking,
         action_label="Pay now",
+    )
+
+
+def notify_booking_accepted_free(db: Session, booking: Booking) -> None:
+    """Accepted, with nothing to pay first."""
+    _notify(
+        db,
+        _customer(db, booking),
+        kind="booking_confirmed",
+        title="Booking confirmed",
+        body=f"Your provider accepted {booking.booking_number}. There is nothing to pay.",
+        icon="checkmark-circle-outline",
+        accent="success",
+        booking=booking,
+        action_label="View booking",
+    )
+
+
+def notify_free_booking(db: Session, booking: Booking) -> None:
+    """Booked straight into a free slot, so no payment will ever announce it."""
+    _notify(
+        db,
+        _provider(db, booking),
+        kind="booking_confirmed_seller",
+        title="New booking",
+        body=f"{booking.booking_number} is in your calendar. It is free, so there is no payment to wait for.",
+        icon="calendar-outline",
+        accent="success",
+        booking=booking,
+        action_label="View booking",
+    )
+
+
+def notify_work_started(db: Session, booking: Booking) -> None:
+    _notify(
+        db,
+        _customer(db, booking),
+        kind="booking_started",
+        title="Work has started",
+        body=f"Your provider started {booking.booking_number}. If they haven't, tell us from the booking.",
+        icon="construct-outline",
+        accent="info",
+        booking=booking,
+        action_label="View booking",
+    )
+
+
+def notify_booking_expired(db: Session, booking: Booking) -> None:
+    """Nobody was there to see it happen, so both sides hear about it.
+
+    A provider is told only of what they knew about: a request they never
+    answered, or one they accepted. An unpaid instant booking never reached them.
+    """
+    number = booking.booking_number
+    unpaid = booking.payment_deadline_at is not None
+    _notify(
+        db,
+        _customer(db, booking),
+        kind="booking_expired",
+        title="Booking expired",
+        body=(
+            f"{number} wasn't paid for in time, so its time was let go."
+            if unpaid
+            else f"The provider didn't answer {number} in time. You haven't been charged."
+        ),
+        icon="time-outline",
+        accent="warning",
+        booking=booking,
+        action_label="View booking",
+    )
+    if unpaid and booking.booking_type == "instant":
+        return
+    _notify(
+        db,
+        _provider(db, booking),
+        kind="booking_expired_seller",
+        title="Booking expired",
+        body=(
+            f"The customer didn't pay for {number} in time. That time is free again."
+            if unpaid
+            else f"{number} closed because its time passed without an answer."
+        ),
+        icon="time-outline",
+        accent="warning",
+        booking=booking,
+    )
+
+
+def notify_service_review(db: Session, booking: Booking, *, rating: int) -> None:
+    _notify(
+        db,
+        _provider(db, booking),
+        kind="booking_review",
+        title="New review",
+        body=f"A customer gave {rating} out of 5 for {booking.booking_number}.",
+        icon="star-outline",
+        accent="info",
+        booking=booking,
     )
 
 
@@ -214,9 +315,9 @@ def notify_booking_confirmed(db: Session, booking: Booking) -> None:
     _notify(
         db,
         _provider(db, booking),
-        kind="booking_confirmed",
+        kind="booking_confirmed_seller",
         title="Booking confirmed and paid",
-        body=f"{booking.booking_number} is paid. Funds release once the customer confirms.",
+        body=f"{booking.booking_number} is paid. ODOS sends you the money once the customer confirms the work.",
         icon="shield-checkmark-outline",
         accent="success",
         booking=booking,
@@ -230,10 +331,10 @@ def notify_work_completed(db: Session, booking: Booking) -> None:
         db,
         _customer(db, booking),
         kind="booking_completed",
-        title="Confirm your service",
+        title="Is the work done?",
         body=(
             f"Your provider marked {booking.booking_number} complete. "
-            "Confirm to release the payment."
+            "Confirm it to pay them."
         ),
         icon="hand-left-outline",
         accent="info",
@@ -248,7 +349,7 @@ def notify_funds_released(db: Session, booking: Booking, *, amount: float) -> No
         _provider(db, booking),
         kind="booking_released",
         title="Payment released",
-        body=f"{amount:.2f} from {booking.booking_number} is now in your wallet.",
+        body=f"{cedis(amount)} from {booking.booking_number} is now in your wallet.",
         icon="wallet-outline",
         accent="success",
         booking=booking,
@@ -264,7 +365,7 @@ def notify_booking_cancelled(db: Session, booking: Booking, *, by_role: str) -> 
     _notify(
         db,
         recipient,
-        kind="booking_cancelled",
+        kind="booking_cancelled_seller" if by_role == "customer" else "booking_cancelled",
         title="Booking cancelled",
         body=f"{who} cancelled {booking.booking_number}.",
         icon="close-circle-outline",
@@ -380,6 +481,27 @@ def notify_dispute_response(db: Session, booking: Booking, *, reference: str) ->
     )
 
 
+def notify_dispute_withdrawn(db: Session, booking: Booking, *, reference: str) -> None:
+    _notify_about(
+        db,
+        _provider(db, booking),
+        kind="booking_dispute_withdrawn",
+        title="Dispute withdrawn",
+        body=f"The customer withdrew their dispute on {booking.booking_number}.",
+        icon="shield-checkmark-outline",
+        accent="success",
+        route_type="booking",
+        route_target_id=str(booking.id),
+        push_type="booking_dispute",
+        extra={
+            "bookingId": str(booking.id),
+            "bookingNumber": booking.booking_number,
+            "disputeReference": reference,
+        },
+        action_label="View booking",
+    )
+
+
 def notify_dispute_resolved(
     db: Session, booking: Booking, *, reference: str, resolution: str
 ) -> None:
@@ -404,14 +526,14 @@ def notify_dispute_resolved(
             "been returned to the customer."
         )
 
-    for user, body in (
-        (_customer(db, booking), customer_body),
-        (_provider(db, booking), provider_body),
+    for user, body, kind in (
+        (_customer(db, booking), customer_body, "booking_dispute_resolved"),
+        (_provider(db, booking), provider_body, "booking_dispute_resolved_seller"),
     ):
         _notify_about(
             db,
             user,
-            kind="booking_dispute_resolved",
+            kind=kind,
             title="Dispute resolved",
             body=body,
             icon="shield-checkmark-outline",
@@ -561,4 +683,31 @@ def notify_quotation_accepted(db: Session, quotation, *, by_role: str, booking: 
             "bookingNumber": booking.booking_number,
         },
         action_label="View booking",
+    )
+
+
+@_never_raises
+def notify_quotation_declined(db: Session, quotation, *, by_role: str) -> None:
+    """The other side is waiting for an answer, and no is one."""
+    if by_role == "customer":
+        recipient = _quotation_provider(db, quotation)
+        body = f"The customer turned down {quotation.reference} for {_quotation_title(db, quotation)}."
+        route_type = "provider_quotation"
+    else:
+        recipient = _quotation_customer(db, quotation)
+        body = f"The provider can't take on {quotation.reference} for {_quotation_title(db, quotation)}."
+        route_type = "quotation"
+    _notify_about(
+        db,
+        recipient,
+        kind="quotation_declined",
+        title="Quote closed",
+        body=body,
+        icon="close-circle-outline",
+        accent="danger",
+        route_type=route_type,
+        route_target_id=str(quotation.id),
+        push_type="quotation_update",
+        extra={"quotationId": str(quotation.id), "reference": quotation.reference},
+        action_label="View quote",
     )

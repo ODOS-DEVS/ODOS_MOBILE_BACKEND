@@ -7,12 +7,14 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select, union
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.finance_controller import (
     record_lost_package_compensation,
     record_odos_delivery_income,
     record_vendor_payout_paid,
+    record_vendor_payout_returned,
 )
 from app.controllers.notification_controller import (
     create_notification_event,
@@ -21,6 +23,7 @@ from app.controllers.notification_controller import (
 from app.core.admin_pagination import paginate_scalars
 from app.core.admin_permissions import list_admins_with_feature
 from app.core.config import settings
+from app.core.phone import normalize_ghana_mobile
 from app.helpers.admin_audit import log_admin_withdrawal_decision
 from app.models import (
     Order,
@@ -41,6 +44,7 @@ from app.schemas.vendor import (
     VendorPayoutInstitutionRead,
     VendorWalletPayoutDetailsUpdate,
     VendorWalletRead,
+    VendorWalletReleaseRead,
     VendorWalletTransactionRead,
     VendorWithdrawalCreate,
     VendorWithdrawalRequestRead,
@@ -223,7 +227,7 @@ def _serialize_vendor_withdrawal_request(
 
 #: How much history the vendor wallet response carries. The client reveals it
 #: a page at a time; this is the ceiling on what it can reveal.
-VENDOR_WALLET_HISTORY_LIMIT = 12
+VENDOR_WALLET_HISTORY_LIMIT = 60
 
 
 def _recent_vendor_transactions(db: Session, wallet: VendorWallet):
@@ -255,26 +259,12 @@ _SETTLED_RETURN_STATUSES = ("rejected", "refunded", "exchanged")
 _NO_DELIVERY_DATE_COMING = ("cancelled", "expired", "payment_failed", "delivered", "completed")
 
 
-def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
-    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
-
-    Sales were credited to `available_balance` the moment an order was
-    delivered and could be withdrawn the same minute. A shopper who then
-    returned the item was refunded with money ODOS had already paid out, and
-    the vendor's wallet went negative with no way to recover it.
-
-    Derived from the ledger rather than kept as a second balance: for every
-    order whose settlement is younger than `settings.return_window_days`, or
-    that has a return still open, the *net* the vendor holds for it (credit
-    less any reversal already taken) is held back. Nothing about how earnings
-    are credited changes; only what may be withdrawn.
-    """
+def _held_orders(vendor_user_id, cutoff: datetime):
+    """The orders whose earnings may not be withdrawn yet."""
     from sqlalchemy import or_
 
     from app.models import Order, ReturnRequest
 
-    current = now or datetime.now(UTC)
-    cutoff = current - timedelta(days=int(settings.return_window_days))
     recently_settled = select(VendorWalletTransaction.order_id).where(
         VendorWalletTransaction.vendor_user_id == vendor_user_id,
         VendorWalletTransaction.kind == "sale_settlement",
@@ -302,7 +292,26 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
     under_return = select(ReturnRequest.order_id).where(
         ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES),
     )
-    held_orders = union(recently_settled, window_open, under_return).subquery()
+    return union(recently_settled, window_open, under_return).subquery()
+
+
+def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = None) -> float:
+    """Earnings still inside the return window, or under an open return (BIZ-007, D4).
+
+    Sales were credited to `available_balance` the moment an order was
+    delivered and could be withdrawn the same minute. A shopper who then
+    returned the item was refunded with money ODOS had already paid out, and
+    the vendor's wallet went negative with no way to recover it.
+
+    Derived from the ledger rather than kept as a second balance: for every
+    order whose settlement is younger than `settings.return_window_days`, or
+    that has a return still open, the *net* the vendor holds for it (credit
+    less any reversal already taken) is held back. Nothing about how earnings
+    are credited changes; only what may be withdrawn.
+    """
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(days=int(settings.return_window_days))
+    held_orders = _held_orders(vendor_user_id, cutoff)
     per_order = (
         select(func.sum(VendorWalletTransaction.amount).label("net"))
         .where(
@@ -314,6 +323,55 @@ def held_vendor_earnings(db: Session, vendor_user_id, *, now: datetime | None = 
     )
     held = db.scalar(select(func.coalesce(func.sum(func.greatest(per_order.c.net, 0)), 0)))
     return _round_money(float(held or 0))
+
+
+def upcoming_vendor_releases(
+    db: Session, vendor_user_id, *, now: datetime | None = None
+) -> list[VendorWalletReleaseRead]:
+    """The held orders with a day set for their money, soonest first.
+
+    An order under a return, or with a parcel still to come, has no day yet.
+    """
+    window = timedelta(days=int(settings.return_window_days))
+    current = now or datetime.now(UTC)
+    held_orders = _held_orders(vendor_user_id, current - window)
+    rows = db.execute(
+        select(
+            Order.id,
+            Order.order_number,
+            func.sum(VendorWalletTransaction.amount),
+            func.greatest(
+                func.max(VendorWalletTransaction.created_at).filter(
+                    VendorWalletTransaction.kind == "sale_settlement"
+                ),
+                Order.delivered_at,
+            ),
+        )
+        .join(VendorWalletTransaction, VendorWalletTransaction.order_id == Order.id)
+        .where(
+            VendorWalletTransaction.vendor_user_id == vendor_user_id,
+            Order.id.in_(select(held_orders.c[0])),
+            Order.delivered_at.is_not(None) | Order.status.in_(_NO_DELIVERY_DATE_COMING),
+            Order.id.not_in(
+                select(ReturnRequest.order_id).where(
+                    ReturnRequest.status.notin_(_SETTLED_RETURN_STATUSES)
+                )
+            ),
+        )
+        .group_by(Order.id)
+        .having(func.sum(VendorWalletTransaction.amount) > 0)
+    )
+    releases = [
+        VendorWalletReleaseRead(
+            order_id=order_id,
+            order_number=order_number,
+            amount=_round_money(float(amount)),
+            release_at=counted_from + window,
+        )
+        for order_id, order_number, amount, counted_from in rows
+        if counted_from
+    ]
+    return sorted(releases, key=lambda release: release.release_at)
 
 
 def withdrawable_balance(db: Session, wallet: VendorWallet) -> float:
@@ -368,23 +426,30 @@ def _serialize_vendor_wallet(
             _serialize_vendor_withdrawal_request(request)
             for request in withdrawal_requests
         ],
+        upcoming_releases=(
+            upcoming_vendor_releases(session, wallet.vendor_user_id)
+            if session is not None and held > 0
+            else []
+        ),
     )
 
 
 def get_or_create_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
-    wallet = db.scalar(
-        select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id)
-    )
+    find = select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id)
+    wallet = db.scalar(find)
     if wallet:
         return wallet
+    _insert_vendor_wallet(db, vendor_user_id)
+    return db.scalar(find)
 
-    wallet = VendorWallet(
-        vendor_user_id=vendor_user_id,
-        currency="GHS",
+
+def _insert_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> None:
+    """The first wallet for this vendor, or nothing when another request made it first."""
+    db.execute(
+        pg_insert(VendorWallet)
+        .values(id=uuid.uuid4(), vendor_user_id=vendor_user_id)
+        .on_conflict_do_nothing(index_elements=["vendor_user_id"])
     )
-    db.add(wallet)
-    db.flush()
-    return wallet
 
 
 def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
@@ -396,27 +461,31 @@ def _lock_vendor_wallet(db: Session, vendor_user_id: uuid.UUID) -> VendorWallet:
     request racing a settlement) so `available_balance` can never be read,
     checked, and overwritten from two stale copies at once.
     """
-    lock = select(VendorWallet).where(VendorWallet.vendor_user_id == vendor_user_id).with_for_update()
+    # Flushed first, because reading the row again would drop unsaved changes.
+    db.flush()
+    lock = (
+        select(VendorWallet)
+        .where(VendorWallet.vendor_user_id == vendor_user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     wallet = db.scalar(lock)
     if wallet:
         return wallet
-    # First wallet for this vendor. Two requests could both see none and both
-    # insert; the loser hit the unique index and the request failed with a 500
-    # (four parallel booking confirmations: 200, 200, 500, 200 -- BIZ-034).
-    # Insert-or-nothing, then lock whichever row won.
-    from sqlalchemy.dialects.postgresql import insert as pg_insert
-
-    db.execute(
-        pg_insert(VendorWallet)
-        .values(id=uuid.uuid4(), vendor_user_id=vendor_user_id)
-        .on_conflict_do_nothing(index_elements=["vendor_user_id"])
-    )
-    return db.scalar(lock.execution_options(populate_existing=True))
+    # Two requests could both see none and both insert; the loser hit the unique
+    # index and failed with a 500 (four parallel booking confirmations: 200, 200,
+    # 500, 200 -- BIZ-034). Insert-or-nothing, then lock whichever row won.
+    _insert_vendor_wallet(db, vendor_user_id)
+    return db.scalar(lock)
 
 
 def _lock_wallet_by_id(db: Session, wallet_id: uuid.UUID) -> VendorWallet:
+    db.flush()
     wallet = db.scalar(
-        select(VendorWallet).where(VendorWallet.id == wallet_id).with_for_update()
+        select(VendorWallet)
+        .where(VendorWallet.id == wallet_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not wallet:
         raise HTTPException(
@@ -618,25 +687,25 @@ def settle_vendor_wallets_for_order(
                 db,
                 vendor_user,
                 kind="wallet_credit",
-                title="Sale settled to your wallet",
+                title="Money from a sale is in your wallet",
                 body=(
                     (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet "
+                        f"{credited_amount:.2f} to your wallet "
                         f"({wallet.currency} {allocation['net_amount']:.2f} for the items "
                         f"+ {wallet.currency} {delivery_fee:.2f} delivery)."
                     )
                     if delivery_fee > 0
                     else (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet "
+                        f"{credited_amount:.2f} to your wallet "
                         f"({wallet.currency} {allocation['net_amount']:.2f} for the items "
                         f"- {wallet.currency} {-delivery_fee:.2f} for the delivery you offered)."
                     )
                     if delivery_fee < 0
                     else (
                         f"Order #{order.order_number} added {wallet.currency} "
-                        f"{credited_amount:.2f} to your vendor wallet."
+                        f"{credited_amount:.2f} to your wallet."
                     )
                 ),
                 icon="wallet-outline",
@@ -883,7 +952,7 @@ def reverse_vendor_wallet_for_return_request(
     order = request.order
     # Same voucher scope settlement used, so the reversal equals the credit (BIZ-006).
     from app.services.finance_math import voucher_store_id_for
-    from app.services.return_request_service import units_refunded_before
+    from app.services.return_request_service import refunded_share, units_refunded_before
 
     reversal = return_reversal_breakdown(
         order,
@@ -891,6 +960,7 @@ def reverse_vendor_wallet_for_return_request(
         request.quantity,
         voucher_store_id=voucher_store_id_for(db, order),
         units_before=units_refunded_before(db, order_item.id, exclude_request_id=request.id),
+        share=refunded_share(db, request),
     )
     refund_gross_amount = reversal["gross_amount"]
     refund_commission_amount = reversal["commission_amount"]
@@ -976,6 +1046,19 @@ def list_vendor_payout_institutions(
     return _fetch_supported_payout_institutions(payout_method_type)
 
 
+def _payout_account_number(method: str, number: str) -> str:
+    """The number as it will be paid to, or a refusal before anything is sent to it."""
+    if method == "mobile_money":
+        return normalize_ghana_mobile(number)
+    digits = re.sub(r"[\s-]", "", number)
+    if not re.fullmatch(r"[0-9]{6,20}", digits):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter the bank account number, digits only.",
+        )
+    return digits
+
+
 def update_vendor_payout_details(
     db: Session,
     current_user: User,
@@ -988,6 +1071,9 @@ def update_vendor_payout_details(
             detail="Choose either mobile money or bank transfer for payouts.",
         )
 
+    account_number = _payout_account_number(
+        payload.payout_method_type, payload.payout_account_number
+    )
     wallet = _load_vendor_wallet(db, current_user.id)
     resolved_provider_name = payload.payout_provider
     resolved_provider_code: str | None = None
@@ -1004,7 +1090,7 @@ def update_vendor_payout_details(
 
         if payload.payout_method_type == "bank_transfer":
             resolved_account = resolve_account_number(
-                account_number=payload.payout_account_number,
+                account_number=account_number,
                 bank_code=institution.code,
             )
             resolved_account_name = str(
@@ -1014,7 +1100,7 @@ def update_vendor_payout_details(
         recipient = create_transfer_recipient(
             recipient_type=PAYOUT_METHOD_TO_RECIPIENT_TYPE[payload.payout_method_type],
             name=resolved_account_name,
-            account_number=payload.payout_account_number,
+            account_number=account_number,
             bank_code=institution.code,
             currency=settings.paystack_currency,
             description=f"ODOS vendor payout for {current_user.email}",
@@ -1028,7 +1114,7 @@ def update_vendor_payout_details(
 
     wallet.payout_method_type = payload.payout_method_type
     wallet.payout_account_name = resolved_account_name
-    wallet.payout_account_number = payload.payout_account_number
+    wallet.payout_account_number = account_number
     wallet.payout_provider = resolved_provider_name
     wallet.payout_provider_code = resolved_provider_code
     wallet.paystack_recipient_code = recipient_code
@@ -1187,7 +1273,7 @@ def create_vendor_withdrawal_request(
             vendor_user_id=current_user.id,
             withdrawal_request_id=withdrawal_request.id,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="Withdrawal requested",
             amount=-amount,
             balance_after=wallet.available_balance,
         )
@@ -1198,9 +1284,9 @@ def create_vendor_withdrawal_request(
             db,
             current_user,
             kind="withdrawal_requested",
-            title="Withdrawal request submitted",
+            title="We have your withdrawal request",
             body=(
-                f"We've queued your {wallet.currency} {amount:.2f} withdrawal for review."
+                f"ODOS is checking your {wallet.currency} {amount:.2f} withdrawal before sending it."
             ),
             icon="cash-outline",
             accent="neutral",
@@ -1337,7 +1423,7 @@ def _mark_withdrawal_paid(
     else:
         _require_payout_is_earned(wallet, request.amount)
 
-    record_vendor_payout_paid(db, request, payout_channel=payout_channel)
+    record_vendor_payout_paid(db, request, payout_channel=payout_channel, already_sent=already_sent)
     wallet.pending_withdrawal_balance = _round_money(
         wallet.pending_withdrawal_balance - request.amount
     )
@@ -1464,6 +1550,44 @@ def _raise_paystack_payout_error(exc: HTTPException) -> None:
     raise exc
 
 
+def _take_back_returned_withdrawal(db: Session, request: VendorWithdrawalRequest) -> None:
+    """A payout marked failed, and handed back to the shop, went out after all."""
+    wallet = _lock_wallet_by_id(db, request.wallet_id)
+    wallet.available_balance = _round_money(wallet.available_balance - request.amount)
+    wallet.pending_withdrawal_balance = _round_money(wallet.pending_withdrawal_balance + request.amount)
+    db.add(
+        VendorWalletTransaction(
+            wallet_id=wallet.id,
+            vendor_user_id=request.vendor_user_id,
+            withdrawal_request_id=request.id,
+            kind="withdrawal_sent_after_all",
+            title="Withdrawal reached your account after all",
+            amount=-request.amount,
+            balance_after=wallet.available_balance,
+        )
+    )
+    logger.error("vendor_payout_sent_after_return withdrawal=%s amount=%.2f", request.id, request.amount)
+
+
+def _return_paid_withdrawal(db: Session, request: VendorWithdrawalRequest) -> None:
+    """The bank reversed a payout that had been recorded as paid."""
+    wallet = _lock_wallet_by_id(db, request.wallet_id)
+    record_vendor_payout_returned(db, request)
+    wallet.total_withdrawn = _round_money(wallet.total_withdrawn - request.amount)
+    wallet.available_balance = _round_money(wallet.available_balance + request.amount)
+    db.add(
+        VendorWalletTransaction(
+            wallet_id=wallet.id,
+            vendor_user_id=request.vendor_user_id,
+            withdrawal_request_id=request.id,
+            kind="withdrawal_reversed",
+            title="Withdrawal sent back by your bank",
+            amount=request.amount,
+            balance_after=wallet.available_balance,
+        )
+    )
+
+
 def reconcile_paystack_transfer_event(
     db: Session,
     *,
@@ -1480,11 +1604,27 @@ def reconcile_paystack_transfer_event(
         )
         .where(VendorWithdrawalRequest.paystack_transfer_reference == reference)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not request:
         return None
 
     event_status = str(transfer_payload.get("status") or "").strip().lower()
+    succeeded = event_type == "transfer.success"
+    returned = event_type == "transfer.reversed" or event_status == "reversed"
+    if succeeded:
+        nothing_new = request.status == "paid" or db.scalar(
+            select(VendorWalletTransaction.id).where(
+                VendorWalletTransaction.withdrawal_request_id == request.id,
+                VendorWalletTransaction.kind == "withdrawal_reversed",
+            )
+        )
+    else:
+        # A paid payout can only be undone by a reversal, and one already given
+        # back must not be given back again.
+        nothing_new = request.status in {"failed", "rejected"} or (request.status == "paid" and not returned)
+    if nothing_new:
+        return None
     request.paystack_transfer_code = (
         str(transfer_payload.get("transfer_code") or "").strip()
         or request.paystack_transfer_code
@@ -1495,7 +1635,9 @@ def reconcile_paystack_transfer_event(
         else request.paystack_transfer_id
     )
 
-    if event_type == "transfer.success" or event_status == "success":
+    if succeeded:
+        if request.status in {"failed", "rejected"}:
+            _take_back_returned_withdrawal(db, request)
         _mark_withdrawal_paid(db, request, already_sent=True)
         if vendor_wants_payout_notify(request.vendor_user):
             create_notification_event(
@@ -1513,10 +1655,8 @@ def reconcile_paystack_transfer_event(
                 route_type="vendor_wallet",
                 route_target_id=str(request.wallet.id),
             )
-    elif event_type in {"transfer.failed", "transfer.reversed"} or event_status in {
-        "failed",
-        "reversed",
-    }:
+    else:
+        was_paid = request.status == "paid"
         request.status = "failed"
         request.paid_at = None
         request.transfer_failure_reason = str(
@@ -1524,12 +1664,15 @@ def reconcile_paystack_transfer_event(
             or transfer_payload.get("failures")
             or "Paystack could not complete this transfer."
         )[:255]
-        _release_withdrawal_back_to_available_balance(
-            db,
-            request,
-            transaction_kind="withdrawal_failed",
-            transaction_title="Withdrawal returned after transfer failure",
-        )
+        if was_paid:
+            _return_paid_withdrawal(db, request)
+        else:
+            _release_withdrawal_back_to_available_balance(
+                db,
+                request,
+                transaction_kind="withdrawal_reversed" if returned else "withdrawal_failed",
+                transaction_title="Withdrawal returned after transfer failure",
+            )
         if vendor_wants_payout_notify(request.vendor_user):
             create_notification_event(
                 db,
@@ -1547,8 +1690,6 @@ def reconcile_paystack_transfer_event(
                 route_type="vendor_wallet",
                 route_target_id=str(request.wallet.id),
             )
-    else:
-        request.status = "processing"
 
     return request.vendor_user_id
 

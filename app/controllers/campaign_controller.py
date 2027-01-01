@@ -7,13 +7,13 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.controllers.catalog_controller import serialize_catalog_products
 from app.controllers.notification_controller import create_notification_event
 from app.core.admin_permissions import list_admins_with_feature
-from app.core.cache import cache_delete_matching
+from app.core.cache import cache_delete_matching, invalidate_catalog_prices
 from app.core.config import settings
 from app.models import Order, OrderItem, Product, User
 from app.models.catalog import (
@@ -60,6 +60,7 @@ from app.services.campaign_service import (
 )
 from app.services.email_service import send_admin_campaign_opt_in_email
 from app.services.media_service import save_image_upload
+from app.services.money_text import cedis
 from app.services.push_service import build_push_data, send_expo_push_notification
 from app.services.sms_service import notify_admins_by_sms
 
@@ -105,6 +106,7 @@ def _dispatch_admin_campaign_opt_in_alert(
 
 def invalidate_merchandising_campaigns() -> None:
     cache_delete_matching("catalog:campaigns*")
+    invalidate_catalog_prices()
     cache_delete_matching("catalog:deals-hub*")
 
 
@@ -329,6 +331,7 @@ async def create_admin_campaign(
         submission_deadline=payload.submission_deadline,
         requires_proposed_price=bool(payload.requires_proposed_price),
         min_discount_percent=payload.min_discount_percent,
+        made_by_odos=True,
     )
     if banner_file is not None and banner_file.filename:
         campaign.banner_image_url = await save_image_upload(
@@ -545,6 +548,7 @@ def duplicate_admin_campaign(
         hide_out_of_stock=source.hide_out_of_stock,
         include_entire_marketplace=source.include_entire_marketplace,
         allow_vendor_opt_in=source.allow_vendor_opt_in,
+        made_by_odos=True,
     )
     db.add(clone)
     db.flush()
@@ -654,6 +658,7 @@ def review_admin_campaign_opt_in(
             detail="Status must be approved, rejected, or pending.",
         )
 
+    was_approved = row.status == "approved"
     row.status = cleaned
     row.review_notes = review_notes
     row.reviewed_by_user_id = current_user.id
@@ -664,7 +669,7 @@ def review_admin_campaign_opt_in(
         if product_now and (campaign_price <= 0 or campaign_price >= product_now.price):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"The campaign price must be below the current price of {product_now.price}.",
+                detail=f"The campaign price must be below the current price of {cedis(product_now.price)}.",
             )
         row.proposed_price = campaign_price
         if product_now and row.proposed_old_price is None:
@@ -687,6 +692,14 @@ def review_admin_campaign_opt_in(
                     is_pinned=False,
                 )
             )
+    elif was_approved:
+        # Turned down after it was let in: it leaves the campaign as well as losing its price.
+        db.execute(
+            delete(MerchandisingCampaignProduct).where(
+                MerchandisingCampaignProduct.campaign_id == row.campaign_id,
+                MerchandisingCampaignProduct.product_id == row.product_id,
+            )
+        )
 
     db.commit()
     db.refresh(row)
@@ -795,6 +808,8 @@ def list_vendor_campaign_opt_ins(
         product.id: product
         for product in db.scalars(select(Product).where(Product.id.in_(product_ids))).all()
     }
+    now = datetime.now(UTC)
+    ended = {key for key, campaign in campaigns.items() if campaign.ends_at and campaign.ends_at <= now}
 
     return [
         AdminMerchandisingCampaignOptInRead(
@@ -804,10 +819,12 @@ def list_vendor_campaign_opt_ins(
             campaign_title=(
                 campaigns.get(row.campaign_id).title if campaigns.get(row.campaign_id) else "Campaign"
             ),
+            campaign_ended=row.campaign_id in ended,
             product_id=row.product_id,
             product_title=(
                 products.get(row.product_id).title if products.get(row.product_id) else row.product_id
             ),
+            product_image_url=products[row.product_id].image_url if row.product_id in products else None,
             vendor_user_id=row.vendor_user_id,
             proposed_price=row.proposed_price,
             proposed_old_price=row.proposed_old_price,
@@ -1211,10 +1228,18 @@ def submit_vendor_campaign_products(
     must not discard the other nine — the vendor would have no way to tell which of their
     selections actually landed.
     """
-    from app.controllers.vendor_controller import require_vendor_access
+    from app.controllers.vendor_controller import get_vendor_store, require_vendor_access
+    from app.services.store_verification_service import require_verified_for_merchandising
 
     require_vendor_access(vendor_user)
     campaign = _vendor_campaign_or_404(db, slug)
+    store = get_vendor_store(db, vendor_user)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No managed store was found for this vendor.",
+        )
+    require_verified_for_merchandising(store)
 
     if not campaign_accepts_submissions(campaign):
         raise HTTPException(
@@ -1300,7 +1325,7 @@ def submit_vendor_campaign_products(
                         product_id=product_id,
                         accepted=False,
                         reason="price_invalid",
-                        detail=f"The campaign price must be below the current price of {product.price}.",
+                        detail=f"The campaign price must be below the current price of {cedis(product.price)}.",
                     )
                 )
                 continue

@@ -141,7 +141,12 @@ def _take_stock(db: Session, order: Order, *, reason: str, note: str) -> None:
                 continue
             title = titles.get(key[1]) or "This item"
             if allocation.stock_limit is not None and allocation.units_sold + wanted > allocation.stock_limit:
-                raise _conflict(f"The flash sale price for {title} has sold out.")
+                units_left = max(allocation.stock_limit - allocation.units_sold, 0)
+                raise _conflict(
+                    f"Only {units_left} left at the flash sale price for {title}."
+                    if units_left
+                    else f"The flash sale price for {title} has sold out."
+                )
             if allocation.max_per_user is not None:
                 already = int(
                     db.scalar(

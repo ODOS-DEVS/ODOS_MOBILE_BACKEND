@@ -105,7 +105,7 @@ def application(**overrides):
         service_areas=overrides.pop("service_areas", ["Spintex", "Tema"]),
         location_modes=overrides.pop("location_modes", ["customer"]),
         credentials=overrides.pop("credentials", ["NVTI Grade 1"]),
-        portfolio_urls=overrides.pop("portfolio_urls", ["https://img/1.jpg"]),
+        portfolio_urls=overrides.pop("portfolio_urls", ["https://res.cloudinary.com/odos/image/upload/1.jpg"]),
     )
 
 
@@ -171,7 +171,7 @@ def test_applying_stores_the_answers_on_the_profile():
     assert store.provider_category_ids == ["svccat_electricians"]
     assert store.provider_service_areas == ["Spintex", "Tema"]
     assert store.provider_credentials == ["NVTI Grade 1"]
-    assert store.provider_portfolio_urls == ["https://img/1.jpg"]
+    assert store.provider_portfolio_urls == ["https://res.cloudinary.com/odos/image/upload/1.jpg"]
 
 
 def test_applying_requires_services_to_be_switched_on_first():

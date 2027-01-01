@@ -98,7 +98,7 @@ def _process_shopper_voucher_expiry_reminders(db, now: datetime) -> None:
                 user,
                 kind="voucher_expiring_soon",
                 title="A saved voucher is about to expire",
-                body=f"{voucher.title} ({voucher.code}) expires in about {hours_left}h — use it before it's gone.",
+                body=f"{voucher.title} ({voucher.code}) expires in about {hours_left} {'hour' if hours_left == 1 else 'hours'}.",
                 icon="pricetag-outline",
                 route_type="customer_vouchers",
                 route_target_id=str(voucher.id),
@@ -205,8 +205,8 @@ def _process_flash_sale_start_reminders(db, now: datetime) -> None:
                 kind="flash_sale_starting",
                 title=f"{event.title} is {'live now' if starts_now else 'about to start'}",
                 body=(
-                    f"The flash sale you asked about {'has started' if starts_now else 'starts in a few minutes'} — "
-                    "the best prices go to the quickest."
+                    f"The flash sale you asked about {'has started' if starts_now else 'starts in a few minutes'}. "
+                    "The best prices go to the quickest."
                 ),
                 icon="flash-outline",
                 route_type="flash_sale",

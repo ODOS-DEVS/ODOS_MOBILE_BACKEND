@@ -246,6 +246,9 @@ class Store(Base):
     #
     # Read by the services marketplace to decide who may publish a listing;
     # see app/services/service_catalog_service.py.
+    #: One person does every service here, so one booking takes the time for all
+    #: of them. Off for a team, whose services are booked side by side.
+    works_alone: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     offerings: Mapped[list[str] | None] = mapped_column(
         ARRAY(String(20)),
         nullable=True,
@@ -709,6 +712,10 @@ class MerchandisingCampaign(Base):
         nullable=False,
     )
     eligibility_rules: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    #: Made by an administrator, so no shop it features may read or rewrite it.
+    made_by_odos: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

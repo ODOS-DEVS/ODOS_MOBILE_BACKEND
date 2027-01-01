@@ -48,7 +48,7 @@ def report_lost(
     from app.controllers.wallet_controller import compensate_lost_package
     from app.services.delivery_admin_actions import _lock_delivery, suspend_courier
     from app.services.delivery_codes import end_dropoff_attempt
-    from app.services.order_package_service import recompute_order_rollup
+    from app.services.order_package_service import order_tracking_eta, recompute_order_rollup
     from app.services.order_state_service import refund_is_owed
 
     delivery = _lock_delivery(db, delivery_id)
@@ -71,6 +71,7 @@ def report_lost(
         was_paid = refund_is_owed(order)
         settle_cancelled_package(db, order, package, initiated_by=admin, previous_stage=before, lost=True)
         recompute_order_rollup(order)
+        order.tracking_eta = order_tracking_eta(order)
         notify_user(
             db, db.get(User, order.user_id), kind="order_cancelled", title="Your package was lost",
             body=(
@@ -102,6 +103,15 @@ def report_lost(
         trip_service.close_if_over(db, trip)
 
     courier = db.get(Courier, delivery.courier_id) if delivery.courier_id else None
+    if courier is not None:
+        notify_user(
+            db, db.get(User, courier.user_id), kind="delivery_cancelled", title="A package was reported lost",
+            body=(
+                f"ODOS closed order #{order.order_number} as lost, so there's no pay for it. "
+                "If you still have the package, call ODOS now."
+            ),
+            accent="warning", route_type="courier_delivery", route_target_id=str(delivery.id),
+        )
     if suspend and courier is not None:
         suspend_courier(db, admin, courier, "A package you collected was reported lost")
     db.flush()

@@ -68,6 +68,10 @@ def backfill_existing_admins(db: Session) -> dict[str, object]:
         if band == SUPER_ADMIN_FLAG:
             skipped_super += 1
             continue
+        if band == RBAC_MANAGED_FLAG:
+            # Someone took their roles away on purpose. An empty table must not
+            # hand them back at the next restart.
+            continue
         slug = BAND_TO_ROLE_SLUG.get(band, "migrated_admin")
         role = roles.get(slug)
         if role is None:

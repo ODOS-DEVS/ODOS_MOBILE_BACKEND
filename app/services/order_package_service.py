@@ -347,6 +347,36 @@ def rollup_settlement_status(packages: list[OrderPackage]) -> str:
     return "not_eligible"
 
 
+def order_tracking_eta(order: Order) -> str | None:
+    """The one line the customer sees at the top of a multi-shop order.
+
+    A per-package ETA is shown against each package in the app; this is the
+    summary above them. It deliberately reports the *slowest* package, because
+    an order is not "arriving today" while one of its three bags is still
+    being packed.
+    """
+    live = [p for p in order.packages if p.vendor_status != "cancelled"]
+    if not live:
+        return None
+    if len(live) == 1:
+        return live[0].tracking_eta
+
+    slowest = min(
+        live, key=lambda p: VENDOR_STAGE_PROGRESS.get(p.vendor_status, 0.0)
+    )
+    # One the rider brought back is on the shop's shelf, whatever the shop's own stage says.
+    out = [p for p in live if p.delivery_status != RESCHEDULED]
+    delivered = sum(1 for p in out if p.vendor_status == "delivered")
+    dispatched = delivered + sum(1 for p in out if p.vendor_status == "out_for_delivery")
+    if 0 < delivered < len(live):
+        return f"{delivered} of {len(live)} packages delivered"
+    if dispatched and dispatched < len(live):
+        return f"{dispatched} of {len(live)} packages on the way"
+    if dispatched == len(live):
+        return "All packages on the way"
+    return slowest.tracking_eta or f"{len(live)} packages · {slowest.vendor_status.replace('_', ' ')}"
+
+
 def recompute_order_rollup(order: Order) -> None:
     """Refresh every derived field on the order from its packages.
 
@@ -406,7 +436,7 @@ def recompute_order_rollup(order: Order) -> None:
         cancel_times = [p.cancelled_at for p in packages if p.cancelled_at]
         order.cancelled_at = max(cancel_times) if cancel_times else datetime.now(UTC)
     elif order.status not in ("pending_payment", "refunded"):
-        order.status = "processing"
+        order.status = "delivered" if order.delivery_status == DELIVERED else "processing"
 
 
 def package_item_ids(order: Order, package: OrderPackage) -> list[uuid.UUID]:

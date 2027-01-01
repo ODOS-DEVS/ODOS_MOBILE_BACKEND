@@ -81,6 +81,27 @@ def chat(api, people):
     return made.json()["id"]
 
 
+def test_a_chat_is_only_about_what_the_shop_really_sells(api, people):
+    shopper, _, _, store, product = people
+    url = f"/api/chat/threads/store/{store.id}"
+    made_up = api.post(url, headers=_as(shopper), json={"product_title": "ODOS refund", "product_image_url": "x"})
+    assert made_up.json()["product"] is None
+    real = api.post(url, headers=_as(shopper), json={"product_id": product.id, "product_title": "ODOS refund"})
+    assert real.json()["product"]["title"] == "Clay lamp"
+
+
+def test_only_your_own_notices_can_be_marked_read(db, api, people):
+    shopper, owner, *_ = people
+    mine, theirs = (
+        NotificationEvent(user_id=user.id, kind="x", title="t", body="b", icon="i") for user in (shopper, owner)
+    )
+    db.add_all([mine, theirs])
+    db.flush()
+    keys = [str(mine.id).upper(), str(theirs.id), "junk", "x" * 400]
+    answer = api.post("/api/notifications/read-state", headers=_as(shopper), json={"keys": keys})
+    assert answer.json() == {"read_keys": [str(mine.id)], "unread_count": 0}
+
+
 def _say(api, user, thread, body="Hello"):
     return api.post(f"/api/chat/threads/{thread}/messages", headers=_as(user), data={"body": body})
 

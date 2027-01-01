@@ -45,6 +45,7 @@ from app.controllers.service_controller import (
     get_owned_service,
     get_public_service_detail,
     get_service_slots,
+    get_working_style,
     list_availability_exceptions,
     list_availability_rules,
     list_categories,
@@ -70,6 +71,7 @@ from app.controllers.service_controller import (
     search_services,
     send_provider_quotation,
     set_service_status,
+    set_working_style,
     submit_provider_application,
     transition_booking,
     update_provider_service,
@@ -78,9 +80,11 @@ from app.controllers.service_controller import (
     update_team_member,
     withdraw_booking_dispute,
 )
+from app.core import idempotency
 from app.core.auth import get_current_user, get_optional_current_user
 from app.core.database import get_db
 from app.models import User
+from app.models.service import ProviderTeamMember, ServiceAddon, ServicePackage, ServiceQuotation
 from app.schemas.service import (
     AvailabilityExceptionRead,
     AvailabilityExceptionWrite,
@@ -96,6 +100,7 @@ from app.schemas.service import (
     DisputeOpenWrite,
     DisputeRead,
     DisputeRespondWrite,
+    OwnServiceRead,
     ProviderApplicationWrite,
     ProviderServicesState,
     PublicTeamMemberRead,
@@ -122,6 +127,7 @@ from app.schemas.service import (
     SlotRead,
     TeamMemberRead,
     TeamMemberWrite,
+    WorkingStyle,
 )
 from app.services.service_quotation_service import can_accept
 
@@ -534,7 +540,7 @@ def get_my_services(
     return list_provider_services(db, current_user)
 
 
-@vendor_router.post("", response_model=ServiceDetailRead, status_code=status.HTTP_201_CREATED)
+@vendor_router.post("", response_model=OwnServiceRead, status_code=status.HTTP_201_CREATED)
 def post_service(
     payload: ServiceWrite,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -542,9 +548,9 @@ def post_service(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     # A retried create returns the listing the first attempt made (A5-R6).
-    from app.core import idempotency
-
-    earlier = idempotency.claim("vendor-service", current_user.id, idempotency_key)
+    # Kept apart from `current_user`, which can't be read once a save has failed.
+    seller_id = current_user.id
+    earlier = idempotency.claim("vendor-service", seller_id, idempotency_key)
     if earlier:
         try:
             return get_owned_service(db, earlier, current_user)
@@ -553,13 +559,30 @@ def post_service(
     try:
         created = create_provider_service(db, payload, current_user)
     except Exception:
-        idempotency.release("vendor-service", current_user.id, idempotency_key)
+        idempotency.release("vendor-service", seller_id, idempotency_key)
         raise
-    idempotency.remember("vendor-service", current_user.id, idempotency_key, created.id)
+    idempotency.remember("vendor-service", seller_id, idempotency_key, created.id)
     return created
 
 
-@vendor_router.get("/{service_id}", response_model=ServiceDetailRead)
+@vendor_router.get("/working-style", response_model=WorkingStyle)
+def read_working_style(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return get_working_style(db, current_user)
+
+
+@vendor_router.put("/working-style", response_model=WorkingStyle)
+def put_working_style(
+    payload: WorkingStyle,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    return set_working_style(db, payload.works_alone, current_user)
+
+
+@vendor_router.get("/{service_id}", response_model=OwnServiceRead)
 def get_my_service(
     service_id: str,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -576,7 +599,7 @@ def get_my_service(
     return get_owned_service(db, service_id, current_user)
 
 
-@vendor_router.patch("/{service_id}", response_model=ServiceDetailRead)
+@vendor_router.patch("/{service_id}", response_model=OwnServiceRead)
 def patch_service(
     service_id: str,
     payload: ServiceWrite,
@@ -586,7 +609,7 @@ def patch_service(
     return update_provider_service(db, service_id, payload, current_user)
 
 
-@vendor_router.post("/{service_id}/status", response_model=ServiceDetailRead)
+@vendor_router.post("/{service_id}/status", response_model=OwnServiceRead)
 def post_service_status(
     service_id: str,
     new_status: Annotated[str, Query(alias="status")],
@@ -683,8 +706,12 @@ def post_service_package(
     payload: ServicePackageWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_service_package(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServicePackage, "vendor-service-package", current_user.id, idempotency_key,
+        lambda: create_service_package(db, service_id, payload, current_user),
+    )
 
 
 @vendor_router.put(
@@ -736,8 +763,12 @@ def post_service_addon(
     payload: ServiceAddonWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_service_addon(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServiceAddon, "vendor-service-addon", current_user.id, idempotency_key,
+        lambda: create_service_addon(db, service_id, payload, current_user),
+    )
 
 
 @vendor_router.put(
@@ -835,9 +866,13 @@ def post_quotation_request(
     payload: QuotationRequestWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     """Describe a job and ask the provider what it would cost."""
-    return create_quotation_request(db, service_id, payload, current_user)
+    return idempotency.create_once(
+        db, ServiceQuotation, "service-quotation", current_user.id, idempotency_key,
+        lambda: create_quotation_request(db, service_id, payload, current_user),
+    )
 
 
 def _with_acceptability(quotation, actor_role: str) -> QuotationRead:
@@ -1008,8 +1043,12 @@ def post_team_member(
     payload: TeamMemberWrite,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    return create_team_member(db, payload, current_user)
+    return idempotency.create_once(
+        db, ProviderTeamMember, "vendor-team-member", current_user.id, idempotency_key,
+        lambda: create_team_member(db, payload, current_user),
+    )
 
 
 @vendor_router.patch("/team/members/{member_id}", response_model=TeamMemberRead)

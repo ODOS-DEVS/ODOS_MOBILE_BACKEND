@@ -97,10 +97,10 @@ def _apportion_discount(
 def vendor_funded_discount(order: Order) -> float:
     """The part of the order's discount that comes off vendor gross.
 
-    Vouchers are vendor-funded under the standing policy. Platform-funded
-    lines -- today only the loyalty tier discount -- are ODOS's own cost:
-    the customer pays less, the vendor is settled as if the line did not
-    exist, and the difference comes out of ODOS's side of the ledger.
+    A shop pays for its own vouchers. Platform-funded lines -- ODOS's
+    vouchers and the loyalty tier discount -- are ODOS's own cost: the
+    customer pays less, the vendor is settled as if the line did not exist,
+    and the difference comes out of ODOS's side of the ledger.
 
     Derived from the promotion breakdown stored on the order at creation,
     so settlement months later cannot drift from what checkout computed.
@@ -305,6 +305,7 @@ def return_reversal_breakdown(
     commission_rate: float | None = None,
     voucher_store_id: str | None = None,
     units_before: int = 0,
+    share: float = 1.0,
 ) -> dict[str, float]:
     """What to take back from the vendor for returned units.
 
@@ -314,6 +315,9 @@ def return_reversal_breakdown(
     store-scoped voucher, so the store that funded the voucher was charged for
     another store's share and the other store kept part of a refunded sale
     (BIZ-006).
+
+    `share` is the part of their price the customer got back: a shop pays for
+    half a refund when half is what was refunded.
     """
     effective_commission_rate = (
         float(settings.vendor_commission_rate)
@@ -337,8 +341,8 @@ def return_reversal_breakdown(
         return int(round(_gross(units) * effective_commission_rate))
 
     after = units_before + quantity
-    refund_gross_amount = (_gross(after) - _gross(units_before)) / 100
-    refund_commission_amount = (_commission(after) - _commission(units_before)) / 100
+    refund_gross_amount = round_money((_gross(after) - _gross(units_before)) / 100 * share)
+    refund_commission_amount = round_money((_commission(after) - _commission(units_before)) / 100 * share)
     refund_net_amount = round_money(max(refund_gross_amount - refund_commission_amount, 0.0))
     return {
         "gross_amount": refund_gross_amount,

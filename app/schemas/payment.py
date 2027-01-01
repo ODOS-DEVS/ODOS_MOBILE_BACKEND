@@ -13,7 +13,7 @@ class CheckoutSessionCreate(OrderCreate):
     @field_validator("callback_url", "cancel_url", mode="before")
     @classmethod
     def strip_urls(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None

@@ -24,7 +24,7 @@ class DeliveryQuoteRequest(BaseModel):
     #: cannot tell a GH₵300 basket from one shop apart from the same GH₵300
     #: spread across three. Omitted, the quote falls back to the old
     #: single-package behaviour, which keeps existing clients working.
-    items: list[DeliveryQuoteCartItem] | None = None
+    items: list[DeliveryQuoteCartItem] | None = Field(default=None, max_length=100)
     #: "distance" prices by how far it travels. Apps that don't say so keep the
     #: flat fees they were built to show.
     pricing: Literal["flat", "distance"] = "flat"
@@ -34,8 +34,8 @@ class DeliveryQuoteRequest(BaseModel):
     @field_validator("region", mode="before")
     @classmethod
     def blank_region_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         return value.strip() or None
 
     @field_validator("region")

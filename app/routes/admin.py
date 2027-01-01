@@ -148,7 +148,7 @@ from app.core.admin_permissions import (
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import limit_login
-from app.helpers.request_models import validated
+from app.helpers.request_models import json_body, validated
 from app.models import User
 from app.routes.admin_list_params import AdminListParams
 from app.schemas.admin import (
@@ -386,7 +386,11 @@ def _parse_optional_datetime(value: str | None) -> datetime | None:
     cleaned = value.strip()
     if not cleaned:
         return None
-    return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Enter a valid date and time.") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @router.get("/auth/bootstrap-status", response_model=AdminBootstrapStatusRead)
@@ -414,7 +418,7 @@ async def admin_login(request: Request, db: Session = Depends(get_db)):
                 password=str(form_data.get("password", "")),
             )
         else:
-            payload = await request.json()
+            payload = await json_body(request)
             credentials = UserLogin.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc

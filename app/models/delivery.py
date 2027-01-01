@@ -160,7 +160,7 @@ class Delivery(Base):
     # them separately is what makes that boundary enforceable server-side
     # instead of being a formatting decision in the client.
     dropoff_area: Mapped[str | None] = mapped_column(String(160), nullable=True)
-    dropoff_address: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    dropoff_address: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     dropoff_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     dropoff_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
 

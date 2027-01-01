@@ -20,6 +20,7 @@ from app.services.promotion_service import (
     VoucherQuote,
     normalize_voucher_code,
     validate_voucher_for_checkout,
+    voucher_owner,
 )
 
 PROMOTION_TYPES = frozenset(
@@ -48,10 +49,9 @@ class AppliedPromotion:
     priority: int
     stackable: bool
     eligible_subtotal_amount: float = 0.0
-    #: Who absorbs this line. "vendor" is the standing policy for vouchers --
-    #: the discount comes off the vendor's gross in vendor_allocation_map.
-    #: "platform" lines (the loyalty tier discount) are ODOS's own cost and
-    #: must leave vendor settlement untouched.
+    #: Who absorbs this line: whoever made the offer. "vendor" comes off that
+    #: shop's gross in vendor_allocation_map. "platform" (an ODOS voucher or the
+    #: loyalty tier discount) is ODOS's own cost and leaves the shop's pay whole.
     funding: str = "vendor"
 
 
@@ -119,6 +119,7 @@ def _quote_to_applied(quote: VoucherQuote) -> AppliedPromotion:
         priority=int(getattr(voucher, "priority", 0) or 0),
         stackable=bool(getattr(voucher, "stackable", False)),
         eligible_subtotal_amount=quote.eligible_subtotal_amount,
+        funding=voucher_owner(voucher),
     )
 
 
@@ -427,6 +428,11 @@ def calculate_best_discount(
 
     selected = _resolve_promotion_set(candidates)
     result = _merge_quotes(base_subtotal, shipping_amount, selected)
+    if manual is not None and str(manual.id) in seen_ids:
+        # Typing a code never leaves the shopper with less than that code is worth.
+        alone = _merge_quotes(base_subtotal, shipping_amount, [candidates[0]])
+        if alone.discount_amount > result.discount_amount:
+            result = alone
     result.rejected_promotions = rejected
     _apply_loyalty_tier_discount(db, user, result)
     return result

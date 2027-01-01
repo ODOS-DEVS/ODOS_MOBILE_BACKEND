@@ -45,7 +45,7 @@ from app.controllers.notification_controller import create_notification_event, o
 from app.controllers.wallet_controller import publish_vendor_wallet_updates, settle_vendor_wallets_for_order
 from app.models import Order, OrderPackage, User
 from app.services.loyalty_service import award_order_loyalty_points
-from app.services.order_package_service import ensure_packages, recompute_order_rollup
+from app.services.order_package_service import ensure_packages, order_tracking_eta, recompute_order_rollup
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import dispatch_customer_order_push
@@ -124,6 +124,10 @@ def _lock_order_for_customer(db: Session, user_id: uuid.UUID, order_id: str) -> 
 
 
 def _lock_order_by_id(db: Session, order_id) -> Order | None:
+    """The order and its packages as they are once the lock is ours. A caller that
+    had read them before waiting would otherwise keep the old ones, and work the
+    order's status out from another shop's package as it was."""
+    db.flush()
     return db.scalar(
         select(Order)
         .options(
@@ -134,6 +138,7 @@ def _lock_order_by_id(db: Session, order_id) -> Order | None:
         )
         .where(Order.id == order_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
 
 
@@ -297,16 +302,17 @@ def dispatch_package_with_courier(
     package.delivery_reminder_sent_at = None
     package.reschedule_requested_at = None
     package.reschedule_note = None
-    package.tracking_eta = "Out for delivery · with your ODOS rider"
+    package.tracking_eta = "Out for delivery · with your rider"
 
     recompute_order_rollup(order)
+    order.tracking_eta = order_tracking_eta(order)
     _record_event(
         db,
         order,
         status_value=OUT_FOR_DELIVERY,
         actor_role="courier",
         actor_id=rider_user_id,
-        note=_package_note(order, package, "collected by the ODOS rider"),
+        note=_package_note(order, package, "collected by the rider"),
         event_type="COURIER_PICKED_UP",
         extra_metadata={
             "attempt": package.dispatch_attempt_count,
@@ -647,7 +653,7 @@ def confirm_delivery_by_customer(
             db,
             order,
             title="Order delivered",
-            body=f"Order #{order.order_number} has arrived successfully.",
+            body=f"Order #{order.order_number} has arrived.",
         )
 
     db.commit()

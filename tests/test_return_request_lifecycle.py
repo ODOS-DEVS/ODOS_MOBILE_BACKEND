@@ -14,7 +14,11 @@ shape."""
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
 
 from app.core.config import settings
 from app.services.return_request_service import (
@@ -176,3 +180,18 @@ def test_unknown_refund_amount_is_not_treated_as_over_the_limit():
     """refund_amount is nullable until someone sets it; None must not be read as
     an enormous refund."""
     assert exceeds_vendor_self_refund_limit(None) is False
+
+
+@pytest.mark.parametrize(("amount", "by_odos"), [(None, True), (150.0, False), (390.0, True)])
+def test_a_shop_is_told_before_it_tries_which_refunds_odos_settles(amount, by_odos):
+    """With no amount agreed yet, what the item cost counts, as it does when the refund is asked for."""
+    from app.controllers.vendor.returns import _serialize_vendor_return_request
+
+    now = datetime.now(UTC)
+    request = SimpleNamespace(
+        id=uuid.uuid4(), order_id=uuid.uuid4(), order_item_id=uuid.uuid4(), request_type="refund", status="received",
+        quantity=2, reason="Damaged", details=None, evidence_image_urls=None, admin_note=None, refund_amount=amount,
+        created_at=now, updated_at=now, order=SimpleNamespace(order_number="ORD-1", address_full_name="Ama"),
+        order_item=SimpleNamespace(product_id="p-1", title="Lamp", image_url=None, unit_price=120.0),
+    )
+    assert _serialize_vendor_return_request(request).odos_settles is by_odos
