@@ -503,8 +503,10 @@ def _compare(turn: Turn) -> AssistantChatResponse | None:
     sides = re.split(r"\b(?:versus|vs|and|with|or)\b", re.sub(r"\b(?:compare|difference|between|which is better|the)\b", " ", turn.text))
     if len(sides) > 1:
         for side in sides[:3]:
-            found = shopping.product_named(turn.db, side, store_id=turn.store_id) if read(side).words else None
-            if found and found.id not in {item.id for item in named}:
+            # A black and gold mirror answers to both names, so each side takes one of its own.
+            taken = {item.id for item in named}
+            found = shopping.product_named(turn.db, side, store_id=turn.store_id, besides=taken) if read(side).words else None
+            if found:
                 named.append(found)
     if len(named) < 2:
         picked = [turn.shown[at] for word, at in _ORDINALS.items() if has(turn.text, word) and -len(turn.shown) <= at < len(turn.shown)]

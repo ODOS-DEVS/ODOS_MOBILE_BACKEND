@@ -224,14 +224,16 @@ def _mixed(items: list[AssistantProductRead]) -> list[AssistantProductRead]:
     return [kind[at] for at in range(max(map(len, kinds.values()), default=0)) for kind in kinds.values() if at < len(kind)]
 
 
-def product_named(db: Session, words: str, *, store_id: str | None = None) -> AssistantProductRead | None:
+def product_named(db: Session, words: str, *, store_id: str | None = None, besides: set[str] | None = None) -> AssistantProductRead | None:
     from app.services.assistant_request import read
 
     wanted = read(words)
     if not wanted.words:
         return None
     hits = find(db, replace(wanted, low=None, high=None), store_id=store_id)
-    return hits.products[0] if hits.products and "words" not in hits.gave_up else None
+    if "words" in hits.gave_up:
+        return None
+    return next((item for item in hits.products if item.id not in (besides or set())), None)
 
 
 def visible(db: Session, ids: list[str]) -> list[AssistantProductRead]:
