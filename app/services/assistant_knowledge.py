@@ -52,7 +52,7 @@ FACTS: tuple[Fact, ...] = (
          "Never pay a shop outside ODOS.",
          None, ("How do returns work?",)),
     Fact((("refund", "money"), ("long", "when", "back", "take")),
-         "Once your return is approved, the refund goes to your ODOS wallet or back to the way you paid. To a bank or mobile money it usually takes a few business days.",
+         "Once the return is settled, the refund goes into your ODOS wallet and you get a message. You can pay for your next order with it.",
          ("My returns", f"{ACCOUNT}/Returns")),
     Fact((("return", "refund", "exchange", "damaged", "broken", "faulty"),),
          "You can ask for a return within 14 days of getting your order. Open **Returns** in your account, pick the item, say what is wrong and add photos. The shop or the ODOS team looks at it.",
