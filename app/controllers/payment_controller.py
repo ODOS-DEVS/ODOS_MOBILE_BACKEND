@@ -77,6 +77,7 @@ from app.services.paystack_service import (
     verify_transaction,
     verify_webhook_signature,
 )
+from app.services.sms_service import notify_admins_by_sms
 
 logger = logging.getLogger(__name__)
 
@@ -501,6 +502,21 @@ def _apply_successful_payment(
     )
 
 
+def _tell_finance_of_a_wrong_amount(
+    db: Session, order: Order, transaction: PaymentTransaction, paid_subunit: int | None, currency: str
+) -> None:
+    """The gateway took money that doesn't match the order. The order stays unpaid, so
+    unless a person sends the money back nobody would ever know it was there."""
+    paid = "an unknown amount" if paid_subunit is None else f"{currency} {paid_subunit / 100:.2f}"
+    due = f"{transaction.currency} {transaction.amount_subunit / 100:.2f}"
+    logger.error("Order %s was paid %s but costs %s (payment %s)", order.order_number, paid, due, transaction.reference)
+    notify_admins_by_sms(
+        db,
+        feature="payouts",
+        message=f"ODOS: {order.order_number} was paid {paid} but costs {due}. It is not marked as paid. Check the payment and refund the shopper.",
+    )
+
+
 def _reconcile_payment_transaction(
     db: Session,
     payment_transaction: PaymentTransaction,
@@ -525,6 +541,7 @@ def _reconcile_payment_transaction(
     payment_transaction.last_checked_at = now
 
     if amount_subunit != payment_transaction.amount_subunit or currency != payment_transaction.currency:
+        first_time = payment_transaction.status != "failed"
         payment_transaction.status = "failed"
         payment_transaction.verified_at = now
         payment_transaction.gateway_response = "Transaction amount or currency mismatch."
@@ -532,6 +549,8 @@ def _reconcile_payment_transaction(
         _release_agreements(db, order)
         db.commit()
         db.refresh(order)
+        if first_time and provider_status == "success":
+            _tell_finance_of_a_wrong_amount(db, order, payment_transaction, amount_subunit, currency)
         return _serialize_payment_verification(
             order,
             payment_transaction,
@@ -1426,6 +1445,7 @@ def _verify_kutanapay_payment(
     # the comparison against our own stored subunit total stays.
     paid_subunit = kutanapay_parse_amount_to_subunit(payload.get("amount"))
     if paid_subunit is None or paid_subunit != transaction.amount_subunit:
+        first_time = transaction.status != "failed"
         transaction.status = "failed"
         transaction.gateway_response = "Transaction amount mismatch."
         transaction.verified_at = now
@@ -1433,6 +1453,8 @@ def _verify_kutanapay_payment(
         _release_agreements(db, order)
         db.commit()
         db.refresh(order)
+        if first_time:
+            _tell_finance_of_a_wrong_amount(db, order, transaction, paid_subunit, transaction.currency)
         return _serialize_payment_verification(
             order,
             transaction,
