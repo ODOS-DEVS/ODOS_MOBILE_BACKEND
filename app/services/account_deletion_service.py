@@ -57,6 +57,7 @@ from app.models import (
     WishlistItem,
 )
 from app.models.courier import COURIER_SUSPENDED
+from app.models.support_email import INBOUND, SupportEmailThread
 from app.schemas.courier import DOCUMENT_KINDS
 from app.services.media_service import remove_private_document
 from app.services.profile_photo_service import remove_profile_photo
@@ -283,6 +284,23 @@ def _erase_seller(db: Session, user: User) -> list[str]:
     return list(dict.fromkeys(documents))
 
 
+def _erase_support_email(db: Session, user: User, marker: str) -> list[str]:
+    """What they wrote to support stays, as their chats do, without who wrote it
+    or the files they sent."""
+    nobody = f"deleted-{marker}@odos.invalid"
+    threads = db.scalars(select(SupportEmailThread).where(SupportEmailThread.customer_user_id == user.id)).all()
+    files: list[str] = []
+    for thread in threads:
+        thread.customer_email, thread.customer_name = nobody, "Deleted user"
+        for message in thread.messages:
+            if message.direction == INBOUND:
+                message.from_email, message.from_name = nobody, "Deleted user"
+            message.reply_to, message.copied_to, message.quoted = None, [], ""
+            files += [file.storage_key for file in message.attachments if file.storage_key]
+            message.attachments = []
+    return files
+
+
 def delete_account(db: Session, user: User) -> None:
     """Anonymise the account and lock it out. Assumes blockers were checked.
 
@@ -344,7 +362,7 @@ def delete_account(db: Session, user: User) -> None:
         update(ContentReport).where(ContentReport.reporter_user_id == user.id).values(note=None)
     )
 
-    documents = _erase_rider(db, user) + _erase_seller(db, user)
+    documents = _erase_rider(db, user) + _erase_seller(db, user) + _erase_support_email(db, user, marker)
     db.commit()
     realtime_manager.close_user_sync(str(user.id))
     remove_profile_photo(db, photo)

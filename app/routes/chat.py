@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Form, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.controllers.chat_controller import (
+    assign_support_thread,
     delete_chat_message,
     ensure_booking_chat_thread,
     ensure_store_chat_thread,
@@ -22,6 +23,7 @@ from app.schemas.chat import (
     ChatMessageRead,
     ChatThreadEnsurePayload,
     ChatThreadRead,
+    SupportAssignPayload,
     SupportChatStatusUpdate,
     SupportChatThreadEnsurePayload,
 )
@@ -128,3 +130,14 @@ def patch_support_thread_status(
     db: Session = Depends(get_db),
 ):
     return update_support_thread_status(db, current_user, thread_id, payload)
+
+
+@router.post("/threads/{thread_id}/assign", response_model=ChatThreadRead)
+def assign_thread(
+    thread_id: str,
+    payload: SupportAssignPayload,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Give a support chat to another member of the desk."""
+    return assign_support_thread(db, current_user, thread_id, payload.admin_user_id)

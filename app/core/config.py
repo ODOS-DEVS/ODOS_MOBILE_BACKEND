@@ -97,6 +97,18 @@ class Settings(BaseSettings):
     #: The mailbox people write to, shown in emails and on the support page.
     #: Replies to every email go here, so somebody must be reading it.
     support_email: str = "support@odos.market"
+    #: The Gmail account that receives the support address. With an app password
+    #: here, its email is read into the admin's support desk. Empty: it is not.
+    support_mailbox_host: str = "imap.gmail.com"
+    support_mailbox_user: str = ""
+    support_mailbox_password: str = ""
+    #: Sends support replies. Brevo's ordinary API can't mark an email as an
+    #: answer to another, so without these a reply may arrive as a new
+    #: conversation in the customer's inbox.
+    support_smtp_host: str = "smtp-relay.brevo.com"
+    support_smtp_port: int = 587
+    support_smtp_user: str = ""
+    support_smtp_password: str = ""
     #: Questions about the policies.
     legal_email: str = "legal@odos.market"
     #: Brevo's transactional-send endpoint. Configurable for one reason: local
@@ -340,6 +352,14 @@ class Settings(BaseSettings):
             and self.brevo_sender_name.strip()
             and self.brevo_sender_email.strip()
         )
+
+    @property
+    def support_mailbox_is_configured(self) -> bool:
+        return bool(self.support_mailbox_user.strip() and self.support_mailbox_password.strip())
+
+    @property
+    def support_smtp_is_configured(self) -> bool:
+        return bool(self.support_smtp_user.strip() and self.support_smtp_password.strip())
 
     @property
     def s3_is_configured(self) -> bool:

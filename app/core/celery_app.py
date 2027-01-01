@@ -47,6 +47,8 @@ PROMO_REMINDER_INTERVAL_SECONDS = 1800
 #: tick could leave the "expiring soon" nudge arriving with 2.5h left instead of 3.
 NEGOTIATION_REMINDER_INTERVAL_SECONDS = 600
 ORDER_EXPIRY_INTERVAL_SECONDS = 300
+#: How long a customer's email takes to reach the support desk, at most.
+SUPPORT_MAILBOX_INTERVAL_SECONDS = 60
 PAYMENT_RECONCILIATION_INTERVAL_SECONDS = 300
 BOOKING_ESCROW_INTERVAL_SECONDS = 900
 SERVICES_MAINTENANCE_INTERVAL_SECONDS = 300
@@ -168,6 +170,10 @@ celery_app.conf.beat_schedule = {
     "shopper-alerts": {
         "task": "app.tasks.shopper_alerts",
         "schedule": float(SHOPPER_ALERTS_INTERVAL_SECONDS),
+    },
+    "support-mailbox": {
+        "task": "app.tasks.support_mailbox",
+        "schedule": float(SUPPORT_MAILBOX_INTERVAL_SECONDS),
     },
     "financial-integrity-check": {
         "task": "app.tasks.financial_integrity_check",

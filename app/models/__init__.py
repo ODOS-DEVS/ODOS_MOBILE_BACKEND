@@ -302,3 +302,9 @@ from app.core.cache import install_store_cache_invalidation  # noqa: E402
 
 install_store_cache_invalidation()
 from app.models.email_outbox import OutboxEmail  # noqa: E402,F401
+from app.models.support_email import (  # noqa: E402,F401
+    SupportEmailAttachment,
+    SupportEmailMessage,
+    SupportEmailThread,
+    SupportMailboxFolder,
+)

@@ -49,6 +49,10 @@ class SupportChatStatusUpdate(BaseModel):
     status: str = Field(pattern="^(waiting_on_admin|waiting_on_customer|resolved)$")
 
 
+class SupportAssignPayload(BaseModel):
+    admin_user_id: uuid.UUID
+
+
 class ChatStoreSummaryRead(BaseModel):
     id: str
     title: str
