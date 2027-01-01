@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -40,3 +41,4 @@ class NotificationPageRead(BaseModel):
 
 class PushTokenUpdate(BaseModel):
     expo_push_token: str = Field(min_length=1, max_length=255)
+    app: Literal["shop", "rider"] = "shop"

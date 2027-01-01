@@ -91,7 +91,7 @@ def _is_token_revoked(user_id: uuid.UUID, payload: dict) -> bool:
 @router.websocket("/ws")
 async def websocket_events(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token")
-    user_id = _resolve_websocket_user_id(token) if token else None
+    user_id = await asyncio.to_thread(_resolve_websocket_user_id, token) if token else None
     if token and not user_id:
         await websocket.accept()
         await websocket.close(code=4401, reason="Unauthorized")

@@ -30,6 +30,7 @@ from app.services.finance_math import (
     round_money,
     vendor_allocation_map,
 )
+from app.services.order_state_service import SETTLED_PAYMENT_STATUSES
 
 
 def get_or_create_platform_treasury_account(
@@ -740,6 +741,18 @@ def record_vendor_payout_returned(db: Session, withdrawal_request: VendorWithdra
     )
 
 
+def record_rider_payout_paid(db: Session, *, request_id: uuid.UUID, name: str, amount: float) -> None:
+    """A rider was paid from ODOS's own side: their pay was never held for a shop."""
+    account = get_or_create_platform_treasury_account(db)
+    account.current_balance = round_money(account.current_balance - amount)
+    account.total_payouts_sent = round_money(account.total_payouts_sent + amount)
+    _create_ledger_entry(
+        db, account, kind="rider_payout_paid", direction="debit",
+        title="Rider payout marked paid", description=f"Payout sent to {name}.",
+        amount=amount, metadata={"courier_withdrawal_request_id": str(request_id)},
+    )
+
+
 def list_admin_payment_transactions(
     db: Session,
     current_user: User,
@@ -856,13 +869,13 @@ def get_admin_finance_overview(
         or 0
     )
     paid_order_count = int(
-        db.scalar(select(func.count(Order.id)).where(Order.payment_status == "paid"))
+        db.scalar(select(func.count(Order.id)).where(Order.payment_status.in_(SETTLED_PAYMENT_STATUSES)))
         or 0
     )
     paid_order_volume = round_money(
         db.scalar(
             select(func.coalesce(func.sum(Order.total_amount), 0)).where(
-                Order.payment_status.in_(["paid", "partially_refunded", "refunded"])
+                Order.payment_status.in_(SETTLED_PAYMENT_STATUSES)
             )
         )
         or 0

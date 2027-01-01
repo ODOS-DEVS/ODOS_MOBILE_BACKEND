@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.notification_controller import create_notification_event, order_notification_image
 from app.controllers.order_cancellation_controller import settle_cancelled_package
@@ -94,6 +95,7 @@ from app.services.media_service import (
 )
 from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
 from app.services.order_fulfilment_service import (
+    CLOSED_ORDER_STATUSES,
     fulfilment_block_reason,
     order_awaits_cancellation_answer,
     order_is_fulfilment_eligible,
@@ -105,7 +107,7 @@ from app.services.order_package_service import (
     package_for_vendor,
     recompute_order_rollup,
 )
-from app.services.order_state_service import can_advance_fulfilment
+from app.services.order_state_service import HOLDS_MONEY, can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.package_handover_service import give_shopper_a_code, hand_over_with_code, is_waiting
 from app.services.package_pricing_service import (
@@ -156,7 +158,7 @@ def normalise_ghana_card_number(value: str | None) -> str | None:
 
 
 VENDOR_ACTIVE_ORDER_STATUSES = {"pending", "confirmed", "processing", "ready", "out_for_delivery"}
-VENDOR_OPEN_RETURN_STATUSES = {"requested", "under_review", "approved"}
+VENDOR_OPEN_RETURN_STATUSES = {"requested", "under_review", "approved", "awaiting_return", "received"}
 # Canonical countable sales statuses for dashboard + analytics (keep in sync).
 VENDOR_SALES_ORDER_STATUSES = {
     "confirmed",
@@ -759,6 +761,7 @@ def list_vendor_orders_payloads(
     *,
     include_unfulfillable: bool = False,
     include_paid_cancelled: bool = False,
+    open_only: bool = False,
 ) -> list[VendorOrderRead]:
     """Orders this vendor may work on.
 
@@ -769,13 +772,13 @@ def list_vendor_orders_payloads(
     shop has to answer it. `include_unfulfillable` is for the places that are
     explicitly auditing rather than dispatching.
     """
-    order_ids = list(
-        db.scalars(
-            select(OrderItem.order_id)
-            .where(OrderItem.vendor_user_id == user.id)
-            .distinct()
-        ).all()
-    )
+    wanted = select(OrderItem.order_id).where(OrderItem.vendor_user_id == user.id).distinct()
+    if open_only:
+        # The reminder job asks every few minutes and has no use for finished orders.
+        wanted = wanted.join(Order, Order.id == OrderItem.order_id).where(
+            Order.status.not_in((*CLOSED_ORDER_STATUSES, "delivered", "completed"))
+        )
+    order_ids = list(db.scalars(wanted).all())
     if not order_ids:
         return []
 
@@ -1143,8 +1146,8 @@ async def submit_vendor_application(
     db.commit()
     db.refresh(application)
     db.refresh(user)
-    _dispatch_vendor_application_pending_email(user=user, application=application)
-    _dispatch_admin_vendor_application_alert(db, user=user, application=application)
+    await run_in_threadpool(_dispatch_vendor_application_pending_email, user=user, application=application)
+    await run_in_threadpool(_dispatch_admin_vendor_application_alert, db, user=user, application=application)
 
     return application
 
@@ -1509,20 +1512,7 @@ async def create_vendor_product(
         )
     db.commit()
     db.refresh(product)
-    broadcast_catalog_product_change(product)
-    serialized_product = serialize_vendor_product(product)
-    realtime_manager.publish_user_event_sync(
-        str(user.id),
-        "vendor.product.updated",
-        serialized_product.model_dump(mode="json"),
-    )
-    dashboard = fetch_vendor_dashboard(db, user)
-    realtime_manager.publish_user_event_sync(
-        str(user.id),
-        "vendor.dashboard.updated",
-        dashboard.model_dump(mode="json"),
-    )
-    return serialized_product
+    return await run_in_threadpool(_publish_vendor_product_change, db, user, product)
 
 
 def _review_fingerprint(product: Product) -> tuple:
@@ -1744,31 +1734,22 @@ async def update_vendor_product(
         )
 
     db.commit()
+    return await run_in_threadpool(_after_product_update, db, user, product, removed_urls)
+
+
+def _after_product_update(db: Session, user: User, product: Product, removed_urls: list[str]) -> VendorProductRead:
     # Only once the product is saved without them.
     for removed_url in removed_urls:
         if not _picture_is_used(db, removed_url):
             remove_media_file(removed_url)
     db.refresh(product)
-    broadcast_catalog_product_change(product)
     # After the commit: a shopper watching this price hears about a drop now,
     # not at the next scheduled sweep. Never raises.
     from app.services.shopper_alerts_service import notify_price_drop
 
     notify_price_drop(db, product.id)
     db.refresh(product)
-    serialized_product = serialize_vendor_product(product)
-    realtime_manager.publish_user_event_sync(
-        str(user.id),
-        "vendor.product.updated",
-        serialized_product.model_dump(mode="json"),
-    )
-    dashboard = fetch_vendor_dashboard(db, user)
-    realtime_manager.publish_user_event_sync(
-        str(user.id),
-        "vendor.dashboard.updated",
-        dashboard.model_dump(mode="json"),
-    )
-    return serialized_product
+    return _publish_vendor_product_change(db, user, product)
 
 
 def delete_vendor_product(db: Session, user: User, product_id: str) -> None:
@@ -2767,12 +2748,7 @@ def update_vendor_order_status(
                 # Perhaps the last of several shops: a rider can set off for that time.
                 offer_when_all_nearly_ready(db, order, package)
         if next_status == "ready":
-            package.ready_at = datetime.now(UTC)
-            if order.delivery_method == "collect" and order.payment_status == "paid":
-                give_shopper_a_code(db, order, package)
-            # No-op unless this vendor asked ODOS to deliver this order. Every
-            # order that stays on the vendor's own dispatch flow is unaffected.
-            offer_ready_order(db, order, actor=user)
+            package_is_packed(db, order, package, actor=user)
         package.tracking_eta = tracking_eta_for_vendor_status(
             next_status,
             order.delivery_method,
@@ -2846,6 +2822,16 @@ def update_vendor_order_status(
         dashboard.model_dump(mode="json"),
     )
     return vendor_order
+
+
+def package_is_packed(db: Session, order: Order, package: OrderPackage, *, actor: User) -> None:
+    """What follows once a package is ready: the shopper's code, or a rider."""
+    package.ready_at = datetime.now(UTC)
+    if order.delivery_method == "collect" and order.payment_status in HOLDS_MONEY:
+        give_shopper_a_code(db, order, package)
+    # No-op unless this vendor asked ODOS to deliver this order. Every
+    # order that stays on the vendor's own dispatch flow is unaffected.
+    offer_ready_order(db, order, actor=actor, package=package)
 
 
 def hand_over_vendor_order(db: Session, user: User, order_id: uuid.UUID, code: str) -> VendorOrderRead:

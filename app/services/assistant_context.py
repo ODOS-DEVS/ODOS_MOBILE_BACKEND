@@ -21,7 +21,7 @@ class AssistantUserSnapshot:
     is_vendor: bool = False
 
 
-OPEN_RETURN_STATUSES = ("requested", "pending", "approved", "in_review", "processing")
+OPEN_RETURN_STATUSES = ("requested", "under_review", "approved", "awaiting_return", "received")
 
 
 def _format_money(value: float | str | None) -> str:

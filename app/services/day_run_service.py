@@ -50,6 +50,7 @@ from app.services import trip_service as trips
 from app.services.courier_wallet_service import cash_out_for_the_day
 from app.services.delivery_service import ACCRA_TZ, get_delivery_settings_row
 from app.services.delivery_zone_service import money
+from app.services.order_state_service import HOLDS_MONEY
 from app.services.package_handover_service import remind_uncollected
 
 logger = logging.getLogger(__name__)
@@ -268,7 +269,7 @@ def _doors_waiting(db: Session, zone: DeliveryZone, today: date) -> list[_Door]:
         .join(Order, Order.id == Delivery.order_id)
         .where(
             Delivery.service == "day", Delivery.status == S.PENDING_ASSIGNMENT.value,
-            Delivery.zone_id == zone.id, Delivery.deliver_on <= today, Order.payment_status == "paid",
+            Delivery.zone_id == zone.id, Delivery.deliver_on <= today, Order.payment_status.in_(HOLDS_MONEY),
             # Already on a run a rider is thinking about: this looks again every minute.
             func.coalesce(Delivery.trip_id.not_in(on_a_run), True),
             func.coalesce(Order.cancellation_status, "") != "requested",

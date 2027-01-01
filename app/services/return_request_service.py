@@ -99,16 +99,6 @@ _STATUS_BODY = {
 }
 
 
-class ReturnGoodsNotAccountedError(ValueError):
-    """Refunding before the item is back, without an explicit waiver."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "Confirm the item was received before refunding, or waive the return "
-            "explicitly if the seller does not want it back."
-        )
-
-
 class ReturnWindowClosedError(ValueError):
     def __init__(self, days: int) -> None:
         super().__init__(
@@ -121,6 +111,16 @@ class ReturnRequestError(ValueError):
     """Base class for return-request status-change failures. Callers can
     catch this alone (instead of the specific subclasses) and always get a
     safe, user-facing message via str(exc)."""
+
+
+class ReturnGoodsNotAccountedError(ReturnRequestError):
+    """Refunding before the item is back, without an explicit waiver."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Confirm the item was received before refunding, or waive the return "
+            "explicitly if the seller does not want it back."
+        )
 
 
 class ReturnRequestNotFoundError(ReturnRequestError):
@@ -228,6 +228,8 @@ def _load_return_request_for_update(db: Session, request_id: str) -> ReturnReque
         )
         .where(ReturnRequest.id == request_id)
         .with_for_update()
+        # Or a caller that already loaded it keeps the status from before the wait.
+        .execution_options(populate_existing=True)
     )
 
 

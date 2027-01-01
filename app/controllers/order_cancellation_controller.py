@@ -30,7 +30,6 @@ from app.services.delivery_settlement_service import (
     returned_deliveries,
     returned_delivery,
 )
-from app.services.inventory_service import record_stock_change
 from app.services.money_text import cedis
 from app.services.negotiation_service import give_back_agreements
 from app.services.order_timeline_service import record_order_status_event
@@ -827,7 +826,7 @@ def settle_cancelled_package(
 
     # Only before dispatch. Once a parcel is in a van the goods are not on a
     # shelf, and adding them back would oversell.
-    from app.services.order_reservation_service import order_holds_inventory
+    from app.services.order_reservation_service import give_back_package, order_holds_inventory
 
     # And only if the order holds stock at all: an unpaid legacy order took
     # none, so there is nothing to give back (BIZ-001). Lines restocked here are
@@ -836,22 +835,7 @@ def settle_cancelled_package(
     returned = returned_delivery(db, order, package) if dispatched and package is not None else None
     on_the_shelf = not dispatched or (returned is not None and can_resell(returned))
     if on_the_shelf and order_holds_inventory(order):
-        for item in order.items:
-            if vendor_user_id is not None and item.vendor_user_id != vendor_user_id:
-                continue
-            if not item.product_id:
-                continue
-            product = db.get(Product, item.product_id)
-            if product is not None:
-                record_stock_change(
-                    db,
-                    product,
-                    new_stock=int(product.stock or 0) + int(item.quantity or 0),
-                    reason="return_restock",
-                    reference_type="order",
-                    reference_id=str(order.id),
-                    note=f"Package cancelled on order #{order.order_number}",
-                )
+        give_back_package(db, order, vendor_user_id)
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):

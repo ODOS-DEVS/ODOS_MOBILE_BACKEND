@@ -64,12 +64,13 @@ def save_push_token(
     session_key: Annotated[str | None, Depends(current_session_key)],
     db: Session = Depends(get_db),
 ):
-    return register_expo_push_token(db, current_user, payload.expo_push_token, session_key=session_key)
+    return register_expo_push_token(db, current_user, payload.expo_push_token, session_key=session_key, app=payload.app)
 
 
 @router.delete("/push-token", response_model=UserRead)
 def clear_push_token(
     current_user: Annotated[User, Depends(get_current_user)],
+    session_key: Annotated[str | None, Depends(current_session_key)],
     db: Session = Depends(get_db),
 ):
-    return unregister_expo_push_token(db, current_user)
+    return unregister_expo_push_token(db, current_user, session_key=session_key)

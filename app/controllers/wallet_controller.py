@@ -1960,9 +1960,6 @@ def update_admin_vendor_withdrawal_request(
         )
         request.paid_at = None
 
-    # Read before the overwrite: request.status is mutated in place, so the
-    # audit entry would otherwise record the new value as both before and after.
-    previous_status = request.status
     request.status = next_status
     request.admin_note = payload.admin_note
     request.reviewed_by_user_id = current_user.id
@@ -2010,7 +2007,8 @@ def update_admin_vendor_withdrawal_request(
     elif next_status == "rejected":
         message_title = "Withdrawal declined"
         message_body = (
-            f"Your {wallet.currency} {request.amount:.2f} withdrawal was declined."
+            f"Your {wallet.currency} {request.amount:.2f} withdrawal was declined. The money is back in your wallet."
+            + (f" Reason: {request.admin_note}" if request.admin_note else "")
         )
         accent = "warning"
     else:

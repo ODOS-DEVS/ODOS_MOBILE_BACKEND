@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
+from sqlalchemy import update
 
 from app.models import NotificationEvent, Order, User
 
@@ -202,7 +204,47 @@ def send_expo_push_notification(
         "channelId": channel_id,
     }
 
-    response = requests.post(
+    _send_later(_post_to_expo, payload, user_id=user.id)
+
+
+#: Expo can take seconds to answer. Nobody's request waits for it.
+_SENDERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="push")
+
+
+def _send_later(job, *args, **kwargs) -> None:
+    _SENDERS.submit(job, *args, **kwargs)
+
+
+def _post_to_expo(payload: dict, *, user_id) -> None:
+    try:
+        response = _ask_expo(payload)
+        if response.status_code >= 400:
+            logger.warning("Expo push send failed for user %s with status %s: %s", user_id, response.status_code, response.text)
+            return
+        # A 200 can still carry a refusal for the phone itself.
+        ticket = (response.json() or {}).get("data") or {}
+        if ticket.get("status") != "error":
+            return
+        reason = (ticket.get("details") or {}).get("error")
+        logger.warning("Expo refused a push for user %s: %s %s", user_id, reason, ticket.get("message"))
+        if reason == "DeviceNotRegistered":
+            _forget_token(payload["to"])
+    except Exception:
+        logger.exception("Push to user %s failed", user_id)
+
+
+def _forget_token(token: str) -> None:
+    """The app was removed from that phone."""
+    from app.core.database import SessionLocal
+
+    with SessionLocal() as db:
+        db.execute(update(User).where(User.expo_push_token == token).values(expo_push_token=None, push_session_key=None))
+        db.execute(update(User).where(User.rider_push_token == token).values(rider_push_token=None, rider_push_session_key=None))
+        db.commit()
+
+
+def _ask_expo(payload: dict) -> requests.Response:
+    return requests.post(
         EXPO_PUSH_ENDPOINT,
         headers={
             "accept": "application/json",
@@ -211,14 +253,6 @@ def send_expo_push_notification(
         json=payload,
         timeout=15,
     )
-
-    if response.status_code >= 400:
-        logger.warning(
-            "Expo push send failed for user %s with status %s: %s",
-            user.id,
-            response.status_code,
-            response.text,
-        )
 
 
 def can_receive_customer_chat_alerts(user: User) -> bool:

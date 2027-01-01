@@ -175,7 +175,11 @@ def odos_carried(db: Session, order: Order, package: OrderPackage) -> bool:
 def lock_courier_wallet(db: Session, courier_id: uuid.UUID) -> CourierWallet:
     """Row-lock (creating on first use) -- the same insert-or-nothing then
     lock dance as _lock_vendor_wallet, for the same race (BIZ-034)."""
-    lock = select(CourierWallet).where(CourierWallet.courier_id == courier_id).with_for_update()
+    lock = (
+        select(CourierWallet).where(CourierWallet.courier_id == courier_id).with_for_update()
+        # A caller may have read it before waiting for the lock.
+        .execution_options(populate_existing=True)
+    )
     wallet = db.scalar(lock)
     if wallet is not None:
         return wallet
@@ -184,7 +188,7 @@ def lock_courier_wallet(db: Session, courier_id: uuid.UUID) -> CourierWallet:
         .values(id=uuid.uuid4(), courier_id=courier_id, currency="GHS")
         .on_conflict_do_nothing(index_elements=["courier_id"])
     )
-    return db.scalar(lock.execution_options(populate_existing=True))
+    return db.scalar(lock)
 
 
 def _has_event(db: Session, delivery: Delivery, event: str) -> bool:

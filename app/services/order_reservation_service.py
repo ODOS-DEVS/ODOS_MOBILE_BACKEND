@@ -66,9 +66,9 @@ def _aggregate(order: Order) -> tuple[dict[str, int], dict[str, str]]:
     return dict(quantities), titles
 
 
-def _flash_quantities(order: Order) -> dict[tuple, int]:
+def _flash_quantities(items) -> dict[tuple, int]:
     totals: dict[tuple, int] = defaultdict(int)
-    for item in order.items:
+    for item in items:
         if item.product_id and item.is_flash_sale and item.flash_sale_event_id:
             # Pricing hands the event id over as a string; the allocation row
             # holds a UUID. Normalise, or the lookup silently matches nothing
@@ -120,7 +120,7 @@ def _take_stock(db: Session, order: Order, *, reason: str, note: str) -> None:
                 f"Only {on_hand} left in stock for {title}." if on_hand else f"{title} is out of stock."
             )
 
-    flash = _flash_quantities(order)
+    flash = _flash_quantities(order.items)
     if flash:
         allocations = {
             (row.event_id, row.product_id): row
@@ -202,14 +202,27 @@ def _already_returned_vendor_ids(order: Order) -> set:
 
 
 def _give_back(db: Session, order: Order, *, note: str) -> None:
+    skip_vendors = _already_returned_vendor_ids(order)
+    items = [item for item in order.items if item.vendor_user_id not in skip_vendors]
+    _give_back_items(db, order, items, reason="order_release", note=note)
+
+
+def give_back_package(db: Session, order: Order, vendor_user_id) -> None:
+    """One shop's part was cancelled on its own: its stock and flash units go back."""
+    items = [item for item in order.items if vendor_user_id is None or item.vendor_user_id == vendor_user_id]
+    _give_back_items(
+        db, order, items, reason="return_restock", note=f"Package cancelled on order #{order.order_number}"
+    )
+
+
+def _give_back_items(db: Session, order: Order, items, *, reason: str, note: str) -> None:
     from app.controllers.vendor_controller import broadcast_catalog_product_change
     from app.models import FlashSaleEventProduct
     from app.services.inventory_service import record_stock_change
 
-    skip_vendors = _already_returned_vendor_ids(order)
     quantities: dict[str, int] = defaultdict(int)
-    for item in order.items:
-        if item.product_id and item.vendor_user_id not in skip_vendors:
+    for item in items:
+        if item.product_id:
             quantities[item.product_id] += int(item.quantity or 0)
     for product_id in sorted(quantities):
         product = db.scalar(
@@ -224,7 +237,7 @@ def _give_back(db: Session, order: Order, *, note: str) -> None:
             db,
             product,
             new_stock=int(product.stock or 0) + quantities[product_id],
-            reason="order_release",
+            reason=reason,
             reference_type="order",
             reference_id=str(order.id),
             note=note,
@@ -235,7 +248,7 @@ def _give_back(db: Session, order: Order, *, note: str) -> None:
         if changed:
             broadcast_catalog_product_change(product)
 
-    for (event_id, product_id), qty in _flash_quantities(order).items():
+    for (event_id, product_id), qty in _flash_quantities(items).items():
         allocation = db.scalar(
             select(FlashSaleEventProduct)
             .where(

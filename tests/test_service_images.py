@@ -46,6 +46,10 @@ class FakeDb:
         if isinstance(obj, ServiceImage):
             self.service.images.append(obj)
 
+    def add_all(self, rows):
+        for row in rows:
+            self.add(row)
+
     def delete(self, obj):
         self.deleted.append(obj)
         if obj in self.service.images:

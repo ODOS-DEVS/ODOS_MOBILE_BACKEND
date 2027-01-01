@@ -18,7 +18,8 @@ from app.models import Order
 #: `payment_status` values that mean money has actually been verified as
 #: received. "pending" is a payment in flight, "failed" speaks for itself, and
 #: "cancelled" is written by the cancellation path — none of them are money.
-PAID_PAYMENT_STATUSES = frozenset({"paid", "success", "successful"})
+#: Part of an order can be refunded while the rest is still to be packed.
+PAID_PAYMENT_STATUSES = frozenset({"paid", "partially_refunded", "success", "successful"})
 
 #: An order in one of these states is finished or void; no vendor should be
 #: preparing, dispatching or otherwise touching it whatever its payment says.

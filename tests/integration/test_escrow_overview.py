@@ -68,6 +68,7 @@ def _booking(db, service, customer, vendor, *, status, paid, released_at=None):
         total_amount=paid or 1200.0,
         base_amount=paid or 1200.0,
         amount_paid=paid,
+        payment_status="paid" if paid else "unpaid",
         earnings_released_at=released_at or (datetime.now(UTC) if released_at else None),
     )
     if released_at is None:

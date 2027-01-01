@@ -64,6 +64,7 @@ from app.services.notification_audience import (
     PRIVATE_KINDS,
     is_delivery_news_for_someone_else,
 )
+from app.services.order_package_service import ensure_packages, order_tracking_eta, recompute_order_rollup
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import (
@@ -657,13 +658,27 @@ def update_admin_order_status(
                 detail=decision.reason or "That status change is not allowed.",
             )
 
-    order.vendor_status = payload.status
     if payload.status == "out_for_delivery":
+        order.vendor_status = payload.status
         dispatch_order(db, order, actor=current_user)
         order.status = "processing"
         order.progress = 0.9
         order.tracking_eta = "Out for delivery"
+    elif packages := ensure_packages(db, order):
+        # The stage lives on each shop's package: the order's own is worked out
+        # from them. The shops furthest behind move, the others are already there.
+        from app.controllers.vendor_controller import package_is_packed
+
+        behind = order.vendor_status
+        for package in packages:
+            if package.vendor_status == behind != payload.status:
+                package.vendor_status = payload.status
+                if payload.status == "ready":
+                    package_is_packed(db, order, package, actor=current_user)
+        recompute_order_rollup(order)
+        order.tracking_eta = order_tracking_eta(order)
     else:
+        order.vendor_status = payload.status
         order.status = "processing"
         progress_map = {
             "pending": 0.1,

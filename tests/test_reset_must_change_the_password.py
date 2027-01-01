@@ -57,6 +57,7 @@ def user():
         is_verified=True,
         token_version=3,
         full_name="A Shopper",
+        forget_phones=lambda: None,
     )
 
 

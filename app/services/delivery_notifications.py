@@ -54,7 +54,7 @@ def notify_user(
         logger.exception("Could not record %s notification for user %s", kind, user.id)
         return
     try:
-        if user.expo_push_token and user.allow_notifications:
+        if user.rider_phone and user.allow_notifications:
             queue_push(
                 db,
                 user,

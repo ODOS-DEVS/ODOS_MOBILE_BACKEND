@@ -40,6 +40,7 @@ from app.models import (
 from app.models.delivery_trip import TRIP_ACTIVE, TRIP_CANCELLED, TRIP_COMBINED, TRIP_DAY, TRIP_DONE, TRIP_WAITING
 from app.services.delivery_zone_service import compute_rider_pay, money, resolve_zone, road_distance_km
 from app.services.distance_pricing import LARGE_ITEM_EXTRA, split_evenly
+from app.services.order_state_service import HOLDS_MONEY
 
 logger = logging.getLogger(__name__)
 S = DeliveryStatus
@@ -346,7 +347,7 @@ def package_ready(db: Session, order: Order, package: OrderPackage, *, actor, no
 
 
 def offer_when_all_nearly_ready(db: Session, order: Order, package: OrderPackage) -> None:
-    if order.payment_status != "paid" or not settings.courier_dispatch_enabled or order.delivery_method == "collect":
+    if order.payment_status not in HOLDS_MONEY or not settings.courier_dispatch_enabled or order.delivery_method == "collect":
         return
     if travels_together(order, package) and live_delivery(db, order, package) is None:
         package_ready(db, order, package, actor=None)
@@ -356,7 +357,7 @@ def offer_ahead(db: Session, now: datetime) -> None:
     """Combined orders whose shops all said they'd be packed about now."""
     for order in db.scalars(
         select(Order).where(
-            Order.payment_status == "paid", Order.status == "processing",
+            Order.payment_status.in_(HOLDS_MONEY), Order.status == "processing",
             Order.id.in_(
                 select(OrderPackage.order_id).where(
                     OrderPackage.trip_group.is_not(None), OrderPackage.ready_by <= now + LOOK_AHEAD,
@@ -406,7 +407,7 @@ def chase_late_shops(db: Session, now: datetime) -> None:
 
     waiting = db.scalars(
         select(Order).where(
-            Order.payment_status == "paid",
+            Order.payment_status.in_(HOLDS_MONEY),
             Order.status.not_in(("cancelled", "refunded", "expired", "delivered", "completed")),
             Order.id.in_(
                 select(OrderPackage.order_id).where(

@@ -426,6 +426,16 @@ def _bootstrap_admin_rbac() -> None:
         db.close()
 
 
+_background: set[asyncio.Task] = set()
+
+
+def _keep_running(job) -> None:
+    """Python may drop a task nobody holds on to, and its job would stop without a word."""
+    task = asyncio.create_task(job)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
     # Initialize payment providers
@@ -433,7 +443,7 @@ async def on_startup() -> None:
     initialize_payment_providers()
 
     realtime_manager.bind_loop(asyncio.get_running_loop())
-    asyncio.create_task(asyncio.to_thread(get_redis))
+    _keep_running(asyncio.to_thread(get_redis))
 
     # Administrator roles and the permission catalogue. Idempotent and guarded
     # by an advisory lock, so every worker can call it and only one does the
@@ -457,23 +467,23 @@ async def on_startup() -> None:
         )
         return
 
-    asyncio.create_task(_vendor_order_reminder_loop())
-    asyncio.create_task(_delivery_sla_monitor_loop())
-    asyncio.create_task(_delivery_offer_expiry_loop())
-    asyncio.create_task(_delivery_watch_loop())
-    asyncio.create_task(_day_run_loop())
-    asyncio.create_task(_promo_reminder_loop())
-    asyncio.create_task(_negotiation_reminder_loop())
-    asyncio.create_task(_order_lifecycle_loop())
-    asyncio.create_task(_payment_reconciliation_loop())
-    asyncio.create_task(_delivery_auto_release_loop())
-    asyncio.create_task(_return_auto_approval_loop())
-    asyncio.create_task(_refund_escalation_loop())
-    asyncio.create_task(_financial_integrity_loop())
-    asyncio.create_task(_booking_escrow_loop())
-    asyncio.create_task(_services_maintenance_loop())
-    asyncio.create_task(_shopper_alerts_loop())
-    asyncio.create_task(_support_mailbox_loop())
+    _keep_running(_vendor_order_reminder_loop())
+    _keep_running(_delivery_sla_monitor_loop())
+    _keep_running(_delivery_offer_expiry_loop())
+    _keep_running(_delivery_watch_loop())
+    _keep_running(_day_run_loop())
+    _keep_running(_promo_reminder_loop())
+    _keep_running(_negotiation_reminder_loop())
+    _keep_running(_order_lifecycle_loop())
+    _keep_running(_payment_reconciliation_loop())
+    _keep_running(_delivery_auto_release_loop())
+    _keep_running(_return_auto_approval_loop())
+    _keep_running(_refund_escalation_loop())
+    _keep_running(_financial_integrity_loop())
+    _keep_running(_booking_escrow_loop())
+    _keep_running(_services_maintenance_loop())
+    _keep_running(_shopper_alerts_loop())
+    _keep_running(_support_mailbox_loop())
 
 
 @app.on_event("shutdown")

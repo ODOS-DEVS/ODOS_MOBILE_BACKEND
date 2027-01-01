@@ -414,7 +414,7 @@ def test_scheduler_wiring():
     assert "shopper-alerts" in celery_app.conf.beat_schedule
     assert hasattr(tasks, "shopper_alerts")
     main_src = inspect.getsource(__import__("app.main", fromlist=["x"]))
-    assert "asyncio.create_task(_shopper_alerts_loop())" in main_src
+    assert "_keep_running(_shopper_alerts_loop())" in main_src
 
 
 def test_models_registered():

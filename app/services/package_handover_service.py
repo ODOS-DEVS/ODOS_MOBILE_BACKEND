@@ -23,6 +23,7 @@ from app.models import Order, OrderPackage, User
 from app.services import delivery_codes as codes
 from app.services.delivery_notifications import notify_user
 from app.services.notification_audience import DELIVERY_CODE
+from app.services.order_state_service import HOLDS_MONEY
 
 CONFIRMED_BY_CODE = "shop_code"
 COLLECT = "collect"
@@ -98,7 +99,7 @@ def hand_over_with_code(db: Session, user: User, order_id: uuid.UUID, code: str)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That order was not found.")
     if package.delivery_status == "delivered":
         return set()
-    if not is_waiting(order, package) or order.payment_status != "paid" or order_awaits_cancellation_answer(order):
+    if not is_waiting(order, package) or order.payment_status not in HOLDS_MONEY or order_awaits_cancellation_answer(order):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order isn't waiting for a code.")
     if package.handover_failed_attempts >= codes.MAX_CODE_ATTEMPTS:
         raise HTTPException(
@@ -135,7 +136,7 @@ def remind_uncollected(db: Session, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     for order, package in db.execute(
         select(Order, OrderPackage).join(OrderPackage, OrderPackage.order_id == Order.id).where(
-            Order.delivery_method == COLLECT, Order.payment_status == "paid",
+            Order.delivery_method == COLLECT, Order.payment_status.in_(HOLDS_MONEY),
             OrderPackage.vendor_status == "ready", OrderPackage.ready_at < now - NOT_COLLECTED,
             OrderPackage.late_reminded_at.is_(None),
         )

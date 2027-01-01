@@ -98,6 +98,10 @@ class User(Base):
     expo_push_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
     #: The sign-in that registered it. Ending that one stops the pushes.
     push_session_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: The same for ODOS Rider. One person can have both apps, and a delivery
+    #: request has to ring in the one that can answer it.
+    rider_push_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    rider_push_session_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     allow_notifications: Mapped[bool] = mapped_column(
         Boolean,
         default=True,
@@ -457,6 +461,15 @@ class User(Base):
 
     def __repr__(self) -> str:
         return f"User(id={self.id!s}, email={self.email!r}, role={self.role.value!r})"
+
+    @property
+    def rider_phone(self) -> str | None:
+        """Where rider work is pushed. Older rider apps registered without saying which app they were."""
+        return self.rider_push_token or self.expo_push_token
+
+    def forget_phones(self) -> None:
+        self.expo_push_token = self.push_session_key = None
+        self.rider_push_token = self.rider_push_session_key = None
 
     @property
     def roles(self) -> list[str]:

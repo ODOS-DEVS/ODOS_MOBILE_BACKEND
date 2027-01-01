@@ -136,7 +136,7 @@ class TestScheduling:
 
         main_src = inspect.getsource(__import__("app.main", fromlist=["x"]))
         assert "_booking_escrow_loop" in main_src
-        assert "asyncio.create_task(_booking_escrow_loop())" in main_src
+        assert "_keep_running(_booking_escrow_loop())" in main_src
 
     def test_maintenance_sweeps_run_in_both_schedulers(self):
         """Unpaid bookings hold slots; unswept, the calendar seizes up."""
@@ -147,7 +147,7 @@ class TestScheduling:
         assert hasattr(tasks, "services_maintenance")
 
         main_src = inspect.getsource(__import__("app.main", fromlist=["x"]))
-        assert "asyncio.create_task(_services_maintenance_loop())" in main_src
+        assert "_keep_running(_services_maintenance_loop())" in main_src
 
     def test_maintenance_isolates_its_two_sweeps(self):
         """One failing sweep must not stop the other."""
