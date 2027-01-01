@@ -199,6 +199,7 @@ def log_admin_withdrawal_decision(
     before_status: str,
     after_status: str,
     admin_note: str | None,
+    payout_reference: str | None = None,
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> None:
@@ -218,7 +219,7 @@ def log_admin_withdrawal_decision(
         entity_id=withdrawal_request_id,
         before_state={"status": before_status},
         after_state={"status": after_status, "amount": amount, "currency": currency},
-        metadata={"vendor_user_id": vendor_user_id, "admin_note": admin_note},
+        metadata={"vendor_user_id": vendor_user_id, "admin_note": admin_note, "reference": payout_reference},
         ip_address=ip_address,
         user_agent=user_agent,
     )

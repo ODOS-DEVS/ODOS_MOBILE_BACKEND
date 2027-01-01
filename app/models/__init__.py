@@ -91,6 +91,7 @@ from app.models.payment import (
     PlatformLedgerEntry,
     PlatformTreasuryAccount,
 )
+from app.models.payout_settings import PayoutSettings
 from app.models.promo_analytics import PromoAnalyticsEvent
 from app.models.resource import (
     Resource,
@@ -212,6 +213,7 @@ __all__ = [
     "CustomerWalletTopUp",
     "CustomerWalletTransaction",
     "DeliverySettings",
+    "PayoutSettings",
     "DayBooking",
     "DeliveryTrip",
     "RiderAlert",

@@ -595,6 +595,9 @@ class RiderPayoutItem(BaseModel):
     momo_number: str | None
     admin_note: str | None
     reference: str | None
+    paid_from_ending: str | None = None
+    #: Whether the administrator reading this is the one who pays it.
+    you_pay: bool = False
     reviewed_by_name: str | None
     reviewed_at: datetime | None
     paid_at: datetime | None
