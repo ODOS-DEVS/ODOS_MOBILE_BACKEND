@@ -18,16 +18,13 @@ Legal & Policies screen, which is the third.
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
+from app.core.config import settings
+
 router = APIRouter(tags=["public"], include_in_schema=False)
 
-# Must match constants/legal.ts in the mobile app, so the in-app route and the
-# hosted page reach the same monitored inbox.
-#
-# Split by purpose: a question about an order and a question about the privacy
-# policy want different people, and an App Store reviewer opening the Support
-# URL should not land in a legal inbox.
-SUPPORT_EMAIL = "odos.support@gmail.com"
-LEGAL_EMAIL = "odos.infos@gmail.com"
+# The mailboxes emails point at too, so every place names the same address.
+SUPPORT_EMAIL = settings.support_email
+LEGAL_EMAIL = settings.legal_email
 
 _STYLE = """
 :root {
@@ -94,8 +91,8 @@ def support_page() -> HTMLResponse:
 <h2>Where is my order?</h2>
 <p>Open the app, go to your profile and choose Orders. Each order shows its own
 progress. If your order contains items from more than one shop, each shop
-delivers its own part, so those parts can arrive separately and each shows its
-own status.</p>
+packs its own part. An ODOS rider can bring them together in one visit, or they
+can arrive separately. Each part shows its own status.</p>
 
 <h2>My order hasn't arrived</h2>
 <p>You confirm delivery yourself — a seller cannot mark your order as delivered
@@ -166,6 +163,26 @@ outside ODOS.</p>
   Card details are handled by the provider and never stored by us.</li>
   <li><strong>Messaging and email providers</strong> — to send verification
   codes, receipts and order updates.</li>
+</ul>
+
+<h2>If you ride with the ODOS Rider app</h2>
+<ul>
+  <li><strong>Your application</strong> — your name, phone number, Ghana Card,
+  driving licence, selfie and vehicle details, so we can check who carries our
+  customers' orders. Only ODOS staff who approve riders can open your documents.
+  A shop you agree to ride for sees your name, phone number and vehicle.</li>
+  <li><strong>Your location while you're online</strong> — about once a minute
+  with the app open, to offer you deliveries near you. A shop sees how many
+  minutes away you are, not where. We forget it when you go offline.</li>
+  <li><strong>Your location during a delivery</strong> — shown to the shop and
+  the customer waiting for it until the delivery is done, also when your phone
+  is locked. To draw your route, your position is sent to a routing service
+  without your name.</li>
+  <li><strong>Your pay</strong> — what you earned, your mobile money number and
+  your withdrawals, so we can pay you.</li>
+  <li><strong>Deleting your account</strong> — you can do it in the app. Your
+  application, documents, position and mobile money details are erased. Records
+  of deliveries and payments stay, without your name on your account.</li>
 </ul>
 
 <h2>Your choices</h2>

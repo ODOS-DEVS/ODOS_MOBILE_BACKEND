@@ -299,7 +299,7 @@ class _Db:
     def scalar(self, *_a, **_k):
         return self.obj
 
-    def get(self, model, _pk):
+    def get(self, model, _pk, **_k):
         from app.models import Store
 
         return self.store if model is Store else self.obj

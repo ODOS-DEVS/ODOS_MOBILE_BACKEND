@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -17,19 +17,22 @@ from app.controllers.auth_controller import (
     resend_verification_code,
     reset_password,
     send_phone_verification_code_for_user,
+    set_profile_photo,
     signup_user,
     update_user_profile,
     verify_password_reset_code,
     verify_user_email,
     verify_user_phone,
 )
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, oauth2_scheme_optional
 from app.core.database import get_db
+from app.core.phone import normalize_ghana_mobile
 from app.core.rate_limit import (
     limit_apple_auth,
     limit_forgot_password,
     limit_google_auth,
     limit_login,
+    limit_profile_photo,
     limit_resend_email_verification,
     limit_resend_email_verification_by_email,
     limit_reset_password,
@@ -47,6 +50,7 @@ from app.schemas.user import (
     ConfirmEmailVerificationRequest,
     ForgotPasswordRequest,
     GoogleAuthRequest,
+    LogoutRequest,
     LogoutResponse,
     MessageResponse,
     PasswordResetTokenResponse,
@@ -62,6 +66,7 @@ from app.schemas.user import (
     VerifyPasswordResetCodeRequest,
     VerifyPhoneRequest,
 )
+from app.services.session_service import end_all_sessions, end_session
 
 router = APIRouter(tags=["auth"])
 
@@ -102,6 +107,11 @@ async def login(
             credentials = UserLogin.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Send your email and password.",
+        ) from exc
 
     # The body had to be awaited, which makes this an async route; the rest is
     # blocking (Redis rate limit, the password hash, the database), so it runs
@@ -144,10 +154,11 @@ def verify_email(
 def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     limit_forgot_password(request, payload.email)
-    return request_password_reset(db, payload)
+    return request_password_reset(db, payload, background)
 
 
 @router.post("/verify-reset-code", response_model=PasswordResetTokenResponse)
@@ -189,10 +200,11 @@ def confirm_email_verification_route(
 def resend_email_verification_public_route(
     payload: ResendEmailVerificationRequest,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     limit_resend_email_verification_by_email(request, payload.email)
-    return resend_email_verification_public(db, payload)
+    return resend_email_verification_public(db, payload, background)
 
 
 @router.post("/resend-verification-code", response_model=MessageResponse)
@@ -210,6 +222,8 @@ def send_phone_verification_code_route(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    # Read as a number first: the same phone written another way has one limit.
+    payload.phone_number = normalize_ghana_mobile(payload.phone_number)
     limit_send_phone_code(current_user, payload.phone_number)
     return send_phone_verification_code_for_user(db, current_user, payload)
 
@@ -246,8 +260,34 @@ def update_me(
     return update_user_profile(db, current_user, payload)
 
 
+@router.put("/me/photo", response_model=UserRead)
+async def put_my_photo(
+    current_user: Annotated[User, Depends(get_current_user)],
+    photo: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+):
+    """Replace the profile photo. `PATCH /me` with a null `avatar_url` takes it off."""
+    limit_profile_photo(current_user)
+    return await set_profile_photo(db, current_user, photo)
+
+
 @router.post("/logout", response_model=LogoutResponse)
-def logout():
-    return LogoutResponse(
-        message="Logged out successfully. Remove the token on the app."
-    )
+def logout(
+    token: Annotated[str | None, Depends(oauth2_scheme_optional)],
+    payload: LogoutRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """End this sign-in. Safe to repeat, and never refuses: a client that is
+    already signed out has nothing to be told off about."""
+    end_session(db, token, rider_offline=payload is not None and payload.rider_offline)
+    return LogoutResponse(message="You're signed out.")
+
+
+@router.post("/logout-all", response_model=LogoutResponse)
+def logout_all(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """End every sign-in on this account, for a lost phone."""
+    end_all_sessions(db, current_user)
+    return LogoutResponse(message="You're signed out on all your devices.")

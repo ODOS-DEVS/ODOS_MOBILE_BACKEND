@@ -160,7 +160,7 @@ def _get_vendor_voucher(db: Session, user: User, voucher_id: str) -> Voucher:
     except (TypeError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That store promotion was not found.",
+            detail="That voucher is no longer in your shop.",
         ) from exc
 
     voucher = db.scalar(
@@ -169,12 +169,13 @@ def _get_vendor_voucher(db: Session, user: User, voucher_id: str) -> Voucher:
             Voucher.scope == "store",
             Voucher.store_id == store.id,
             Voucher.owner_type == "vendor",
+            Voucher.archived_at.is_(None),
         )
     )
     if not voucher:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="That store promotion was not found.",
+            detail="That voucher is no longer in your shop.",
         )
     return voucher
 
@@ -195,6 +196,7 @@ def list_vendor_vouchers(db: Session, user: User) -> list[VendorVoucherRead]:
                 Voucher.scope == "store",
                 Voucher.store_id == store.id,
                 Voucher.owner_type == "vendor",
+                Voucher.archived_at.is_(None),
             )
             .order_by(Voucher.created_at.desc(), Voucher.title.asc())
         ).all()
@@ -283,7 +285,7 @@ def create_vendor_voucher(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That voucher code already exists.",
+            detail="That code is taken, perhaps by a voucher you archived. Choose another one.",
         ) from exc
     db.refresh(voucher)
     _dispatch_admin_voucher_review_alert(db, voucher=voucher, store_title=store.title)
@@ -381,7 +383,7 @@ def update_vendor_voucher(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That voucher code already exists.",
+            detail="That code is taken, perhaps by a voucher you archived. Choose another one.",
         ) from exc
 
     db.refresh(voucher)
@@ -399,6 +401,7 @@ def archive_vendor_voucher(db: Session, user: User, voucher_id: str) -> None:
     require_vendor_access(user)
     voucher = _get_vendor_voucher(db, user, voucher_id)
     voucher.is_active = False
+    voucher.archived_at = datetime.now(UTC)
     db.commit()
 
 

@@ -1,11 +1,14 @@
 """Loyalty rewards service for managing points and tiers."""
 
+import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import LoyaltyAccount, LoyaltyTransaction, Order, User
+from app.core.config import settings
+from app.models import LoyaltyAccount, LoyaltyTransaction, Order, ReturnRequest, User
 from app.services.money_text import cedis
 
 # Tier configuration (can be moved to database later)
@@ -48,23 +51,32 @@ MIN_REDEEMABLE_POINTS = POINTS_PER_GHS_REDEEMED
 
 
 def get_or_create_loyalty_account(db: Session, user: User) -> LoyaltyAccount:
-    """Get or create a loyalty account for a user."""
-    account = db.scalar(
-        select(LoyaltyAccount).where(LoyaltyAccount.user_id == user.id)
+    """Get or create a loyalty account for a user.
+
+    Never commits: a delivery being settled holds its order locked while it
+    comes through here, and a commit would let go of it half way.
+    """
+    find = select(LoyaltyAccount).where(LoyaltyAccount.user_id == user.id)
+    account = db.scalar(find)
+    if account:
+        return account
+    db.execute(
+        pg_insert(LoyaltyAccount)
+        .values(id=uuid.uuid4(), user_id=user.id, tier_level="bronze", total_points=0, lifetime_spend=0.0)
+        .on_conflict_do_nothing(index_elements=["user_id"])
     )
+    return db.scalar(find)
 
-    if not account:
-        account = LoyaltyAccount(
-            user_id=user.id,
-            tier_level="bronze",
-            total_points=0,
-            lifetime_spend=0.0,
-        )
-        db.add(account)
-        db.commit()
-        db.refresh(account)
 
-    return account
+def _lock_loyalty_account(db: Session, user_id) -> LoyaltyAccount | None:
+    """The account with its row held, so two requests can't both spend the same points."""
+    db.flush()
+    return db.scalar(
+        select(LoyaltyAccount)
+        .where(LoyaltyAccount.user_id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
 
 def calculate_tier(lifetime_spend: float) -> str:
@@ -83,16 +95,45 @@ def _order_goods_subtotal(order: Order) -> float:
     fee — so a shopper earned loyalty on the rider's wage. Delivery is a
     pass-through cost that ODOS does not profit from (see
     `vendor_allocation_map`, which likewise never commissions it), so it is
-    not a base to pay rewards on either.
+    not a base to pay rewards on either. Nor is a part that was cancelled and
+    refunded before the order was finished.
     """
+    cancelled = {
+        package.vendor_user_id: package
+        for package in (order.packages or [])
+        if package.vendor_status == "cancelled"
+    }
+    refunded = sum(float(package.items_subtotal or 0) - _discount_on(order, package) for package in cancelled.values())
     subtotal = float(order.subtotal_amount or 0)
     if subtotal > 0:
-        return max(0.0, subtotal - float(order.discount_amount or 0))
+        return max(0.0, subtotal - float(order.discount_amount or 0) - refunded)
 
     # Older orders predate subtotal_amount being populated; fall back to the
     # line items rather than paying out on a zero.
     line_total = sum(float(item.line_total or 0) for item in (order.items or []))
     return max(0.0, line_total - float(order.discount_amount or 0))
+
+
+def _discount_on(order: Order, package) -> float:
+    """What came off this shop's part, whoever paid for it. `discount_share` is only the shop's own."""
+    shares = [
+        item.discount_allocated for item in (order.items or []) if item.vendor_user_id == package.vendor_user_id
+    ]
+    if not shares or None in shares:
+        return float(package.discount_share or 0)
+    return sum(float(share) for share in shares)
+
+
+def _returned_before_finishing(db: Session, order: Order) -> float:
+    """Refunds for goods sent back while another shop's part was still to come."""
+    return float(
+        db.scalar(
+            select(func.coalesce(func.sum(ReturnRequest.refund_amount), 0)).where(
+                ReturnRequest.order_id == order.id, ReturnRequest.status == "refunded"
+            )
+        )
+        or 0
+    )
 
 
 def has_earned_points_for_order(db: Session, order_id) -> bool:
@@ -141,11 +182,11 @@ def award_order_loyalty_points(db: Session, order: Order) -> int:
     if has_earned_points_for_order(db, order.id):
         return 0
 
-    goods = _order_goods_subtotal(order)
+    goods = _order_goods_subtotal(order) - _returned_before_finishing(db, order)
     if goods <= 0:
         return 0
 
-    account = db.scalar(select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id))
+    account = _lock_loyalty_account(db, user_id)
     if not account:
         user = db.scalar(select(User).where(User.id == user_id))
         if not user:
@@ -198,9 +239,9 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     is a withdrawal path, not a generosity.
 
     Reversal is proportional to the refund and never pushes a balance below
-    zero: the points may already have been spent, and a negative balance would
-    silently swallow future earnings rather than surfacing a debt anyone can
-    act on.
+    zero, which would silently swallow future earnings. Points already turned
+    into wallet money are taken back as that money, out of the refund that has
+    just landed in the same wallet.
     """
     if refund_amount <= 0 or not order.user_id:
         return 0
@@ -214,25 +255,34 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     if not earn_row:
         return 0
 
-    goods = _order_goods_subtotal(order)
+    # The goods the points were given for, which leaves out anything returned before then.
+    goods = float((earn_row.metadata_json or {}).get("goods_subtotal") or _order_goods_subtotal(order))
     if goods <= 0:
         return 0
 
     share = min(1.0, float(refund_amount) / goods)
-    points_to_reverse = int(round(earn_row.points_amount * share))
-    if points_to_reverse <= 0:
+    points_owed = int(round(earn_row.points_amount * share))
+    if points_owed <= 0:
         return 0
 
-    account = db.get(LoyaltyAccount, earn_row.account_id)
+    account = db.get(LoyaltyAccount, earn_row.account_id, with_for_update=True, populate_existing=True)
     if not account:
         return 0
 
-    points_to_reverse = min(points_to_reverse, account.total_points)
+    level_before = calculate_tier(account.lifetime_spend)
+    account.lifetime_spend = max(0.0, account.lifetime_spend - float(refund_amount))
+    level_now = calculate_tier(account.lifetime_spend)
+    if level_now != level_before:
+        # A level reached with this order goes back with it.
+        account.tier_level = level_now
+
+    points_to_reverse = min(points_owed, account.total_points)
+    if points_owed > points_to_reverse:
+        _take_back_redeemed_points(db, order, points_owed - points_to_reverse)
     if points_to_reverse <= 0:
         return 0
 
     account.total_points -= points_to_reverse
-    account.lifetime_spend = max(0.0, account.lifetime_spend - float(refund_amount))
 
     db.add(
         LoyaltyTransaction(
@@ -249,6 +299,32 @@ def reverse_order_loyalty_points(db: Session, order: Order, refund_amount: float
     )
 
     return points_to_reverse
+
+
+def _take_back_redeemed_points(db: Session, order: Order, points: int) -> None:
+    from app.controllers.customer_wallet_controller import (
+        get_or_create_customer_wallet_for_update,
+    )
+    from app.models import CustomerWalletTransaction
+    from app.services.finance_math import round_money
+
+    wallet = get_or_create_customer_wallet_for_update(db, order.user_id)
+    amount = min(round_money(points / POINTS_PER_GHS_REDEEMED), wallet.available_balance)
+    if amount <= 0:
+        return
+    wallet.available_balance = round_money(wallet.available_balance - amount)
+    db.add(
+        CustomerWalletTransaction(
+            wallet_id=wallet.id,
+            user_id=order.user_id,
+            order_id=order.id,
+            kind="debit_loyalty_reversal",
+            title=f"Points from order {order.order_number} you had already redeemed",
+            amount=-amount,
+            balance_after=wallet.available_balance,
+            metadata_json={"points": points},
+        )
+    )
 
 
 def redeem_points_to_wallet(
@@ -294,7 +370,9 @@ def redeem_points_to_wallet(
             "message": f"Redeem in multiples of {POINTS_PER_GHS_REDEEMED} points.",
         }
 
-    account = db.scalar(select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id))
+    # The wallet first, as a refund does, or the two could wait for each other.
+    wallet = get_or_create_customer_wallet_for_update(db, user_id)
+    account = _lock_loyalty_account(db, user_id)
     if not account or account.total_points < points_to_redeem:
         return {"success": False, "message": "Insufficient loyalty points."}
 
@@ -304,7 +382,6 @@ def redeem_points_to_wallet(
 
     account.total_points -= points_to_redeem
 
-    wallet = get_or_create_customer_wallet_for_update(db, user_id)
     wallet.available_balance = round_money(wallet.available_balance + cash_value)
 
     db.add(
@@ -347,9 +424,7 @@ def award_bonus_points(
     reason: str,
 ) -> bool:
     """Award bonus points (admin/system function)."""
-    account = db.scalar(
-        select(LoyaltyAccount).where(LoyaltyAccount.user_id == user_id)
-    )
+    account = _lock_loyalty_account(db, user_id)
 
     if not account:
         user = db.scalar(select(User).where(User.id == user_id))
@@ -410,8 +485,10 @@ def get_account_with_benefits(
             next_threshold - current_threshold
         )
         progress_percent = min(max(progress * 100, 0), 100)
+        spend_to_next_level = round(max(next_threshold - account.lifetime_spend, 0), 2)
     else:
         progress_percent = 100
+        spend_to_next_level = None
 
     return {
         "account_id": str(account.id),
@@ -419,13 +496,19 @@ def get_account_with_benefits(
         "total_points": account.total_points,
         "tier_level": account.tier_level,
         "tier_progress_percent": progress_percent,
+        # What is still to be spent before the next level. None at the top one.
+        "spend_to_next_level": spend_to_next_level,
         "lifetime_spend": account.lifetime_spend,
         "tier_upgraded_at": account.tier_upgraded_at,
+        # Only what ODOS really gives. Checkout takes the level's discount off when the
+        # switch is on; nothing gives free delivery or birthday points by level yet.
         "benefits": {
-            "discount_percent": tier_benefits["discount_percent"],
+            "discount_percent": (
+                tier_benefits["discount_percent"] if settings.loyalty_tier_discounts_enabled else 0
+            ),
             "points_multiplier": tier_benefits["points_multiplier"],
-            "free_shipping_threshold": tier_benefits["free_shipping_threshold"],
-            "birthday_bonus": tier_benefits["birthday_bonus"],
+            "free_shipping_threshold": None,
+            "birthday_bonus": 0,
         },
         "points_value_ghs": account.total_points / POINTS_PER_GHS_REDEEMED,
     }

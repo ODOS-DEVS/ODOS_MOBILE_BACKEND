@@ -11,7 +11,6 @@ quietly stranded on the receipt page again — hence this test.
 
 from __future__ import annotations
 
-from unittest.mock import patch
 
 import pytest
 

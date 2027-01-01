@@ -72,6 +72,7 @@ def test_get_current_user_accepts_matching_token_version():
 
     db = MagicMock()
     db.get.return_value = user
+    db.scalar.return_value = None  # not signed out
 
     result = get_current_user(token=access, db=db)
     assert result is user

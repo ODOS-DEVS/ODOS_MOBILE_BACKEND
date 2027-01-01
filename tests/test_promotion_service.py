@@ -176,7 +176,7 @@ def test_eligible_subtotal_respects_product_scope():
         "p1": {"store_id": "s1", "category_slugs": [], "category": None},
         "p2": {"store_id": "s1", "category_slugs": [], "category": None},
     }
-    prices = {"p1": 10.0, "p2": 50.0}
+    prices = {("p1", None, None): 10.0, ("p2", None, None): 50.0}
     total = eligible_subtotal_for_voucher(
         voucher,
         items,

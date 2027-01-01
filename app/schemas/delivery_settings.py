@@ -3,6 +3,12 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
+class DistanceBand(BaseModel):
+    up_to_km: float = Field(gt=0, le=100)
+    day: float = Field(ge=0, le=1000)
+    fast: float = Field(ge=0, le=1000)
+
+
 class AdminDeliverySettingsRead(BaseModel):
     free_shipping_threshold: float
     economy_fee: float
@@ -19,6 +25,12 @@ class AdminDeliverySettingsRead(BaseModel):
     express_eta: str
     same_day_title: str
     same_day_eta: str
+    distance_pricing: bool
+    distance_bands: list[DistanceBand]
+    extra_shop_fee: float
+    day_cutoff_hour: int
+    odos_free_delivery: bool
+    collect_enabled: bool
     updated_at: datetime
 
 
@@ -38,6 +50,26 @@ class AdminDeliverySettingsUpdate(BaseModel):
     express_eta: str = Field(min_length=1, max_length=80)
     same_day_title: str = Field(min_length=1, max_length=80)
     same_day_eta: str = Field(min_length=1, max_length=80)
+
+    # Prices by distance. Left out (an older admin page), they stay as they are.
+    distance_pricing: bool | None = None
+    distance_bands: list[DistanceBand] | None = Field(default=None, min_length=1, max_length=8)
+    extra_shop_fee: float | None = Field(default=None, ge=0, le=100)
+    day_cutoff_hour: int | None = Field(default=None, ge=6, le=16)
+    odos_free_delivery: bool | None = None
+    collect_enabled: bool | None = None
+
+    @field_validator("distance_bands")
+    @classmethod
+    def bands_must_climb(cls, bands: list[DistanceBand] | None) -> list[DistanceBand] | None:
+        for near, far in zip(bands or [], (bands or [])[1:], strict=False):
+            if far.up_to_km <= near.up_to_km:
+                raise ValueError("Each distance must be longer than the one before it.")
+            if far.day < near.day or far.fast < near.fast:
+                raise ValueError(f"Up to {far.up_to_km:g} km can't cost less than up to {near.up_to_km:g} km.")
+        if any(band.fast < band.day for band in bands or []):
+            raise ValueError("Fast delivery can't cost less than day delivery.")
+        return bands
 
     @model_validator(mode="after")
     def tiers_must_climb(self) -> "AdminDeliverySettingsUpdate":
@@ -72,4 +104,4 @@ class AdminDeliverySettingsUpdate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value

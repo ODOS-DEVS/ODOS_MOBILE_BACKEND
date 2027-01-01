@@ -5,7 +5,23 @@ from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.core.password_policy import PasswordRejected, validate_password
+from app.core.person_name import clean_person_name, holds_a_link
+from app.core.phone import is_valid_ghana_phone, normalize_ghana_phone
+from app.core.place_name import clean_place_name
 from app.models import UserRole, VendorStatus
+
+EARLIEST_BIRTH_YEAR = 1900
+
+
+def _checked_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    name = clean_person_name(value)
+    if len(name) < 2:
+        raise ValueError("Enter your full name.")
+    if holds_a_link(name):
+        raise ValueError("A name can't contain a web address.")
+    return name
 
 
 class UserCreate(BaseModel):
@@ -20,11 +36,25 @@ class UserCreate(BaseModel):
     @field_validator("full_name", "phone_number", mode="before")
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned_value = value.strip()
         return cleaned_value or None
+
+    @field_validator("full_name")
+    @classmethod
+    def check_name(cls, value: str) -> str | None:
+        return _checked_name(value)
+
+    @field_validator("phone_number")
+    @classmethod
+    def check_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not is_valid_ghana_phone(value):
+            raise ValueError("Phone number must be 10 digits (e.g. 0541234567).")
+        return normalize_ghana_phone(value)
 
     @field_validator("password")
     @classmethod
@@ -89,7 +119,7 @@ class SendPhoneVerificationRequest(BaseModel):
     @field_validator("phone_number", mode="before")
     @classmethod
     def strip_phone(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class VerifyPhoneRequest(BaseModel):
@@ -100,7 +130,7 @@ class VerifyPhoneRequest(BaseModel):
     @field_validator("phone_number", mode="before")
     @classmethod
     def strip_phone(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class VerifiedPhonesResponse(BaseModel):
@@ -160,7 +190,7 @@ class WishlistItemCreate(BaseModel):
     )
     @classmethod
     def strip_wishlist_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned_value = value.strip()
@@ -202,7 +232,7 @@ class CartItemCreate(BaseModel):
     )
     @classmethod
     def strip_cart_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned_value = value.strip()
@@ -261,13 +291,23 @@ class UserUpdate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
 
         cleaned_value = value.strip()
         return cleaned_value or None
 
+    @field_validator("full_name")
+    @classmethod
+    def check_name(cls, value: str | None) -> str | None:
+        return _checked_name(value)
 
+    @field_validator("date_of_birth")
+    @classmethod
+    def check_birth_date(cls, value: date | None) -> date | None:
+        if value and not (value.year >= EARLIEST_BIRTH_YEAR and value <= date.today()):
+            raise ValueError("Enter your real date of birth.")
+        return value
 
     @field_validator("gender")
     @classmethod
@@ -313,6 +353,13 @@ class UserUpdate(BaseModel):
         if len(re.findall(r"[^\W\d_]", cleaned, flags=re.UNICODE)) < 2:
             raise ValueError("Enter a real town or region name.")
         return cleaned
+
+    @field_validator("city")
+    @classmethod
+    def check_city(cls, value: str | None) -> str | None:
+        return None if value is None else clean_place_name(value)
+
+
 class UserRead(BaseModel):
     id: uuid.UUID
     full_name: str
@@ -361,6 +408,11 @@ class AuthToken(BaseModel):
     token_type: str = "bearer"
     expires_in: int
     user: UserRead
+
+
+class LogoutRequest(BaseModel):
+    #: Sent by the rider app: this rider is also done taking offers.
+    rider_offline: bool = False
 
 
 class LogoutResponse(BaseModel):

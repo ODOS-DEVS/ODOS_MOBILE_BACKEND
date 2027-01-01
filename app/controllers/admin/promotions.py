@@ -354,19 +354,28 @@ def _replace_flash_sale_event_products(
                 detail="One or more selected products could not be found.",
             )
 
-    db.execute(
-        FlashSaleEventProduct.__table__.delete().where(
-            FlashSaleEventProduct.event_id == event.id
-        )
-    )
+    # Products that stay keep their flash price, limits and units sold: renaming a
+    # sale used to put everything in it back to the shelf price.
+    kept = {
+        row.product_id: row
+        for row in db.scalars(
+            select(FlashSaleEventProduct).where(FlashSaleEventProduct.event_id == event.id)
+        ).all()
+    }
+    for product_id, row in kept.items():
+        if product_id not in seen:
+            db.delete(row)
     for index, product_id in enumerate(normalized_ids):
-        db.add(
-            FlashSaleEventProduct(
-                event_id=event.id,
-                product_id=product_id,
-                sort_order=index + 1,
+        if product_id in kept:
+            kept[product_id].sort_order = index + 1
+        else:
+            db.add(
+                FlashSaleEventProduct(
+                    event_id=event.id,
+                    product_id=product_id,
+                    sort_order=index + 1,
+                )
             )
-        )
 
 
 def list_admin_flash_sale_events(

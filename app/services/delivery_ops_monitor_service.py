@@ -47,7 +47,22 @@ def _already_processed(db: Session, order_id) -> bool:
 
 
 def _admin_users(db: Session) -> list[User]:
-    return list(db.scalars(select(User).where(User.role == UserRole.ADMIN)).all())
+    """Administrators whose access covers deliveries.
+
+    It used to be every account with role ADMIN, whatever they could do -- on
+    staging a test account that had been made an admin for something else was
+    receiving late-delivery pushes. Now: super admins, plus anyone the RBAC
+    resolver says holds `delivery.view` (legacy band admins are answered by
+    their band through the same resolver, so nobody who could act loses it).
+    """
+    from app.services.admin_rbac import has_permission, is_super_admin
+
+    admins = db.scalars(select(User).where(User.role == UserRole.ADMIN)).all()
+    return [
+        admin
+        for admin in admins
+        if is_super_admin(admin) or has_permission(db, admin, "delivery.view")
+    ]
 
 
 def process_delivery_sla_alerts() -> None:
@@ -160,9 +175,9 @@ def _notify_customer_running_late(db: Session, order: Order, minutes_in_stage: i
             kind=CUSTOMER_LATE_KIND,
             title="Your order is running late",
             body=(
-                f"Order #{order.order_number} has been in its current step for {waited}. "
-                "Our team has been alerted and is chasing it now — tap to see live "
-                "status or message support."
+                f"Order {order.order_number} has not moved for {waited}. "
+                "Our team knows and is on it. Open the order to see where it is, "
+                "or to message support."
             ),
             icon="time-outline",
             accent="warning",
@@ -174,7 +189,7 @@ def _notify_customer_running_late(db: Session, order: Order, minutes_in_stage: i
             user=user,
             title="Your order is running late",
             body=(
-                f"We're chasing order #{order.order_number} — our team has been alerted."
+                f"Our team is on order {order.order_number}. Open it to see where it is."
             ),
             order=order,
             notification_event=event,

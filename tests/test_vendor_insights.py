@@ -178,3 +178,39 @@ def test_another_vendor_gets_empty_counters(db, make_user):
     _approve(db, stranger)
 
     assert fetch_vendor_order_summary(db, stranger).total == 0
+
+
+def test_a_shops_order_list_looks_up_payouts_once(db, make_user):
+    from sqlalchemy import event
+    from test_wallet_paid_cancellations_refund_to_wallet import _paid_order
+
+    from app.controllers.vendor_controller import list_vendor_orders
+    from app.models import OrderItem, OrderPackage, VendorWallet, VendorWalletTransaction
+
+    first, shopper, vendor = _paid_order(db, make_user, paid_with="momo")
+    _approve(db, vendor)
+    second, _, other = _paid_order(db, make_user, paid_with="momo")
+    for model in (OrderItem, OrderPackage):
+        db.query(model).filter_by(order_id=second.id, vendor_user_id=other.id).update({"vendor_user_id": vendor.id})
+    wallet = db.query(VendorWallet).filter_by(vendor_user_id=vendor.id).first() or VendorWallet(vendor_user_id=vendor.id)
+    db.add(wallet)
+    db.flush()
+    db.add(VendorWalletTransaction(
+        wallet_id=wallet.id, vendor_user_id=vendor.id, order_id=first.id, kind="sale_settlement",
+        title="Sale", amount=10, balance_after=10,
+    ))
+    db.commit()
+
+    asked = []
+
+    def note(_conn, _cursor, statement, *_rest):
+        asked.append("FROM vendor_wallet_transactions" in statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        orders = {order.id: order.is_settled for order in list_vendor_orders(db, vendor)}
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert orders == {first.id: True, second.id: False}
+    assert sum(asked) == 1

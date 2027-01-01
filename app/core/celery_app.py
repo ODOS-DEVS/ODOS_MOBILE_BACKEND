@@ -56,6 +56,7 @@ REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 # Hourly: this detects slow drift rather than a live incident, and it scans
 # every wallet on each run.
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
+SHOPPER_ALERTS_INTERVAL_SECONDS = 3600
 
 
 def _broker_url() -> str:
@@ -118,6 +119,14 @@ celery_app.conf.beat_schedule = {
     },
     "delivery-offer-expiry": {
         "task": "app.tasks.delivery_offer_expiry",
+        "schedule": 10.0,
+    },
+    "delivery-watch": {
+        "task": "app.tasks.delivery_watch",
+        "schedule": 120.0,
+    },
+    "day-runs": {
+        "task": "app.tasks.day_runs",
         "schedule": 60.0,
     },
     "promo-expiry-reminders": {
@@ -155,6 +164,10 @@ celery_app.conf.beat_schedule = {
     "services-maintenance": {
         "task": "app.tasks.services_maintenance",
         "schedule": float(SERVICES_MAINTENANCE_INTERVAL_SECONDS),
+    },
+    "shopper-alerts": {
+        "task": "app.tasks.shopper_alerts",
+        "schedule": float(SHOPPER_ALERTS_INTERVAL_SECONDS),
     },
     "financial-integrity-check": {
         "task": "app.tasks.financial_integrity_check",

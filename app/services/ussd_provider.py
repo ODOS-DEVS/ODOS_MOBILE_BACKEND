@@ -1,5 +1,6 @@
 """USSD (Unstructured Supplementary Service Data) payment provider."""
 
+import logging
 from typing import Any
 
 import httpx
@@ -12,6 +13,8 @@ from app.services.payment_provider import (
     PaymentVerificationRequest,
     PaymentVerificationResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class USSDProvider(PaymentProvider):
@@ -89,11 +92,12 @@ class USSDProvider(PaymentProvider):
                 success=False,
                 message="USSD service timeout. Please try again.",
             )
-        except Exception as e:
+        except Exception:
+            logger.warning("USSD request failed", exc_info=True)
             return PaymentInitiationResponse(
                 provider=self.provider_type,
                 success=False,
-                message=f"Error initiating USSD payment: {str(e)}",
+                message="Error initiating USSD payment.",
             )
 
     async def verify_payment(
@@ -140,12 +144,13 @@ class USSDProvider(PaymentProvider):
                     status="pending",
                 )
 
-        except Exception as e:
+        except Exception:
+            logger.warning("USSD request failed", exc_info=True)
             return PaymentVerificationResponse(
                 provider=self.provider_type,
                 order_id=request.order_id,
                 status="pending",
-                gateway_response=f"Verification error: {str(e)}",
+                gateway_response="Unable to verify payment status",
             )
 
     def get_supported_payment_methods(self) -> list[dict[str, Any]]:

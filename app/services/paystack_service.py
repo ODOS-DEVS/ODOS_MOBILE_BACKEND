@@ -13,6 +13,10 @@ from app.core.config import settings
 PAYSTACK_API_BASE_URL = "https://api.paystack.co"
 
 
+class TransferOutcomeUnknown(Exception):
+    """Paystack may have accepted the transfer, but its answer never reached us."""
+
+
 def ensure_paystack_configured() -> None:
     if not settings.paystack_is_configured:
         raise HTTPException(
@@ -194,19 +198,19 @@ def initiate_transfer(
     if reason:
         payload["reason"] = reason
 
-    response = requests.post(
-        f"{PAYSTACK_API_BASE_URL}/transfer",
-        headers=_headers(),
-        json=payload,
-        timeout=30,
-    )
-    parsed = _parse_json_response(response)
-    data = parsed.get("data")
-    if not isinstance(data, dict):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Paystack did not return a valid transfer response.",
+    headers = _headers()
+    try:
+        response = requests.post(
+            f"{PAYSTACK_API_BASE_URL}/transfer", headers=headers, json=payload, timeout=30
         )
+        body = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise TransferOutcomeUnknown from exc
+    if response.status_code >= 500:
+        raise TransferOutcomeUnknown
+    data = _parse_json_response(response).get("data")
+    if not isinstance(data, dict):
+        raise TransferOutcomeUnknown(body)
     return data
 
 

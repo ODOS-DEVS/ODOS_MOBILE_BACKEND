@@ -1,8 +1,8 @@
 """Stock visibility, vendor inventory alerts, and stock movement ledger.
 
 Customer catalog only shows active products with stock > 0.
-When stock hits 0, products are auto-marked out_of_stock until the vendor
-restocks and republishes.
+When stock hits 0, products are auto-marked out_of_stock and hidden. Restocking
+puts them back on sale: only selling out took them down.
 """
 
 from __future__ import annotations
@@ -112,13 +112,32 @@ def mark_product_out_of_stock(product: Product) -> bool:
     """Hide a zero-stock product from the shopper app. Returns True if changed."""
     if product.stock > 0:
         return False
-    # Preserve admin suspension and pending review states.
-    if product.status in {"suspended", "pending"}:
+    # Preserve admin suspension, pending review and a deliberate hide. A hidden
+    # product relabelled "out_of_stock" would come back on sale at the next
+    # restock, undoing what the seller or a moderator decided.
+    if product.status in {"suspended", "pending", "hidden"}:
         return False
     if product.status == OUT_OF_STOCK_STATUS and not product.is_active:
         return False
     product.status = OUT_OF_STOCK_STATUS
     product.is_active = False
+    return True
+
+
+def relist_restocked_product(product: Product) -> bool:
+    """Put a sold-out product back on sale once it has stock. True if changed.
+
+    Only undoes what `mark_product_out_of_stock` did. A product somebody hid
+    before it sold out goes back to hidden, not on sale.
+    """
+    if product.status != OUT_OF_STOCK_STATUS or int(product.stock or 0) <= 0:
+        return False
+    if getattr(product, "hidden_by", None):
+        product.status = "hidden"
+        product.is_active = False
+        return True
+    product.status = "active"
+    product.is_active = True
     return True
 
 
@@ -219,7 +238,7 @@ def apply_inventory_side_effects(
             title="Out of stock",
             body=(
                 f"{product.title} is sold out and hidden from shoppers. "
-                "Restock and republish it to sell again."
+                "Add stock and it goes back on sale."
             ),
         )
     elif crossed_to_low:
@@ -235,7 +254,7 @@ def apply_inventory_side_effects(
     if new_stock <= 0 and product.status == "active":
         visibility_changed = mark_product_out_of_stock(product) or visibility_changed
 
-    return visibility_changed
+    return relist_restocked_product(product) or visibility_changed
 
 
 def record_stock_change(

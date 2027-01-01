@@ -20,9 +20,10 @@ from app.controllers.order_controller import (
     request_order_reschedule,
     submit_order_delivery_rating,
 )
+from app.controllers.voucher_controller import count_unknown_code
 from app.core.auth import get_current_user
 from app.core.database import get_db
-from app.helpers.request_models import validated_from
+from app.helpers.request_models import json_body, validated_from
 from app.models import User
 from app.schemas.order import (
     OrderCancellationDecision,
@@ -30,11 +31,14 @@ from app.schemas.order import (
     OrderCreate,
     OrderDeliveryProblemRequest,
     OrderDeliveryRatingUpdate,
+    OrderLocationUpdate,
     OrderRead,
+    OrderReceiverUpdate,
     OrderRescheduleRequest,
     ReturnRequestCreate,
     ReturnRequestRead,
 )
+from app.schemas.tracking import OrderTrackingRead
 from app.schemas.user import MessageResponse
 from app.services.media_service import save_image_uploads
 
@@ -55,7 +59,72 @@ def get_order_by_id(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
-    return get_order(db, current_user, order_id)
+    order = get_order(db, current_user, order_id)
+    # The ODOS rider carrying each bag, and the shopper's own drop-off code
+    # while it is useful (delivery stage 2). get_order is owner-scoped, and
+    # this is attached here -- not inside get_order -- so no internal caller
+    # (the assistant, returns) ever has the code in hand.
+    from app.services.delivery_views import attach_shopper_deliveries
+
+    attach_shopper_deliveries(db, order, current_user)
+    return order
+
+
+@router.get("/{order_id}/tracking", response_model=OrderTrackingRead)
+def get_order_tracking(
+    order_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Where each package of the shopper's own order is, live while a rider has it."""
+    from app.services.delivery_tracking_service import shopper_tracking
+
+    return shopper_tracking(db, current_user, order_id)
+
+
+@router.put("/{order_id}/location", response_model=OrderRead)
+def put_order_location(
+    order_id: UUID,
+    payload: OrderLocationUpdate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """The shopper pins where their own order is going, after ordering."""
+    from app.services.delivery_views import attach_shopper_deliveries
+    from app.services.order_location_service import set_order_location
+
+    set_order_location(db, current_user, order_id, payload.latitude, payload.longitude)
+    order = get_order(db, current_user, str(order_id))
+    attach_shopper_deliveries(db, order, current_user)
+    return order
+
+
+@router.put("/{order_id}/receiver", response_model=OrderRead)
+def put_order_receiver(
+    order_id: UUID,
+    payload: OrderReceiverUpdate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """Tell the rider who else may take the order at the door."""
+    from app.services.order_location_service import set_receiver
+
+    set_receiver(db, current_user, order_id, payload.name)
+    return get_order_by_id(str(order_id), current_user, db)
+
+
+@router.post("/{order_id}/packages/{package_id}/new-code", response_model=OrderRead)
+def post_new_handover_code(
+    order_id: UUID,
+    package_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """A fresh code after the shop typed five wrong ones."""
+    from app.services.package_handover_service import new_code_for_shopper
+
+    new_code_for_shopper(db, current_user, order_id, package_id)
+    return get_order_by_id(str(order_id), current_user, db)
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)
@@ -64,6 +133,7 @@ def create_new_order(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Session = Depends(get_db),
 ):
+    count_unknown_code(db, current_user, payload.voucher_code)
     return create_order(db, current_user, payload)
 
 
@@ -207,6 +277,8 @@ async def create_order_return_request(
             for upload in form_data.getlist("images")
             if getattr(upload, "filename", None)
         ]
+        # Nothing goes into storage for an order that isn't theirs.
+        await run_in_threadpool(get_order, db, current_user, order_id)
         evidence_image_urls = await save_image_uploads(uploads, folder="returns/evidence")
         payload = validated_from(
             ReturnRequestCreate,
@@ -220,7 +292,7 @@ async def create_order_return_request(
             }
         )
     else:
-        payload = validated_from(ReturnRequestCreate, await request.json())
+        payload = validated_from(ReturnRequestCreate, await json_body(request))
 
     # Blocking database work: off the event loop (INT-009).
     return await run_in_threadpool(create_return_request, db, current_user, order_id, payload)

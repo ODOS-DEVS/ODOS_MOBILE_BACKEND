@@ -21,6 +21,8 @@ from app.models import (
     User,
     UserBehaviorEvent,
 )
+from app.services.inventory_service import customer_visible_product_filters
+from app.services.order_state_service import EARNED_REVENUE
 
 
 @dataclass(slots=True)
@@ -115,7 +117,7 @@ def get_collaborative_recommendations(
     user_purchases = db.scalars(
         select(OrderItem.product_id)
         .join(Order, OrderItem.order_id == Order.id)
-        .where(Order.user_id == user_id, Order.status.in_(["paid", "delivered"]))
+        .where(Order.user_id == user_id, *EARNED_REVENUE)
     ).all()
 
     if not user_purchases:
@@ -131,7 +133,7 @@ def get_collaborative_recommendations(
         .where(
             Order.user_id != user_id,  # Other users
             OrderItem.product_id.in_(user_purchases),  # Same products
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
         .group_by(Order.user_id)
         .order_by(func.count(OrderItem.id).desc())
@@ -153,7 +155,7 @@ def get_collaborative_recommendations(
         .where(
             Order.user_id.in_(similar_user_ids),
             OrderItem.product_id.notin_(user_purchases),  # NOT what you bought
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
         .group_by(OrderItem.product_id)
         .order_by(func.count(OrderItem.id).desc())
@@ -179,9 +181,11 @@ def get_trending_products(db: Session, days: int = 7, limit: int = 100) -> dict:
             func.count(func.distinct(Order.user_id)).label("unique_buyers"),
         )
         .join(Order, OrderItem.order_id == Order.id)
+        .join(Product, OrderItem.product_id == Product.id)
         .where(
+            customer_visible_product_filters(),
             Order.paid_at >= cutoff,
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
         .group_by(OrderItem.product_id)
         .order_by(func.count(OrderItem.id).desc())
@@ -305,11 +309,10 @@ def get_recommendations(
     if not final_scores:
         return []
 
-    products = db.execute(
+    products = db.scalars(
         select(Product).where(
             Product.id.in_(final_scores.keys()),
-            Product.status == "active",
-            Product.stock > 0,
+            customer_visible_product_filters(),
         )
     ).all()
 

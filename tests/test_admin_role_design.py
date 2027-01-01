@@ -26,7 +26,11 @@ from __future__ import annotations
 import pytest
 
 from app.core.admin_permission_catalogue import ALL_CODES, SENSITIVE_CODES
-from app.services.admin_rbac_seed import DELIBERATELY_UNASSIGNED, RECOMMENDED_ROLES
+from app.services.admin_rbac_seed import (
+    DELIBERATELY_UNASSIGNED,
+    RECOMMENDED_ROLES,
+    SHARED_WRITES,
+)
 
 
 def _codes(spec: dict) -> set[str]:
@@ -81,9 +85,29 @@ def test_no_two_roles_own_the_same_write():
     clashes = {}
     for code in MUTATING_CODES:
         holders = sorted(slug for slug, codes in ROLES.items() if code in codes)
-        if len(holders) > 1:
+        if len(holders) > 1 and set(holders) != SHARED_WRITES.get(code):
             clashes[code] = holders
     assert clashes == {}, f"writes owned by more than one role: {clashes}"
+
+
+def test_shared_writes_are_exactly_what_is_declared():
+    """The exception list must describe reality, and stay about dispatch."""
+    for code, holders in SHARED_WRITES.items():
+        actual = {slug for slug, codes in ROLES.items() if code in codes}
+        assert actual == holders, f"{code}: declared {sorted(holders)}, held by {sorted(actual)}"
+    assert set(SHARED_WRITES) == {"delivery.assign", "delivery.update_status"}
+
+
+def test_the_dispatcher_cannot_touch_pricing_zones_or_riders():
+    dispatcher = ROLES["dispatcher"]
+    assert {"delivery.view", "delivery.assign", "delivery.update_status"} <= dispatcher
+    for code in ("delivery.manage_settings", "delivery.manage_personnel", "delivery.export"):
+        assert code not in dispatcher
+
+
+def test_the_delivery_manager_holds_every_delivery_permission():
+    delivery_codes = {code for code in ALL_CODES if code.startswith("delivery.")}
+    assert delivery_codes <= ROLES["delivery_manager"]
 
 
 def test_approving_money_and_sending_it_are_different_roles():
@@ -206,7 +230,12 @@ def test_the_migration_and_the_seed_describe_the_same_roles():
     later_spec.loader.exec_module(later)
 
     differences = {}
-    for slug in sorted(set(ROLES) | set(migration.TARGET)):
+    # Roles added after the realignment are not in its TARGET: on an existing
+    # database the startup seed creates them fresh, with every permission (it
+    # tops up only roles it creates), so there is nothing for a migration to
+    # repair and seed and database agree by construction.
+    created_by_seed_only = {"dispatcher"}
+    for slug in sorted((set(ROLES) - created_by_seed_only) | set(migration.TARGET)):
         seeded = ROLES.get(slug, set())
         migrated = later.granted_alongside_guides(migration.TARGET.get(slug, set()))
         if seeded != migrated:
@@ -223,6 +252,8 @@ def test_the_migration_and_the_seed_describe_the_same_roles():
     # description. Finance Manager said "approving refunds and payouts are
     # separate permissions you grant deliberately" while holding both.
     for spec in RECOMMENDED_ROLES:
+        if spec["slug"] in created_by_seed_only:
+            continue
         name, description = migration.COPY[spec["slug"]]
         assert name == spec["name"], f"{spec['slug']}: name differs from the seed"
         assert description == spec["description"], (

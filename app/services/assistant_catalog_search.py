@@ -14,6 +14,7 @@ from app.controllers.catalog_controller import (
 from app.models import Market, Product, Store
 from app.schemas.assistant import AssistantProductRead, AssistantStoreRead
 from app.schemas.catalog import ProductRead
+from app.services.inventory_service import customer_visible_product_filters
 
 PRODUCT_RECOMMENDATION_KEYWORDS = (
     "find",
@@ -157,8 +158,8 @@ def is_store_intent(message: str) -> bool:
 def parse_max_price_cedis(message: str) -> int | None:
     text = _normalize(message)
     patterns = (
-        r"(?:under|below|less than|max|maximum)\s*(?:gh[₵c]?|₵|cedis?)?\s*(\d+(?:\.\d+)?)",
-        r"(?:gh[₵c]?|₵)\s*(\d+(?:\.\d+)?)\s*(?:or less|max|maximum)?",
+        r"(?:under|below|less than|max|maximum)\s*(?:gh[₵cs]?|₵|cedis?)?\s*(\d{1,9}(?:\.\d{1,4})?)",
+        r"(?:gh[₵cs]?|₵)\s*(\d{1,9}(?:\.\d{1,4})?)\s*(?:or less|max|maximum)?",
     )
     for pattern in patterns:
         match = re.search(pattern, text)
@@ -240,11 +241,7 @@ def _search_products(
         select(Product, Store, Market)
         .outerjoin(Store, Product.store_id == Store.id)
         .outerjoin(Market, Store.market_slug == Market.slug)
-        .where(
-            Product.is_active.is_(True),
-            Product.status == "active",
-            Product.stock > 0,
-        )
+        .where(customer_visible_product_filters())
     )
     if store_id:
         statement = statement.where(Product.store_id == store_id)

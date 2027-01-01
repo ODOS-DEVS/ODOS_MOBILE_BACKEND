@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.order import OrderItemCreate
+from app.schemas.order import MAX_CART_LINES, OrderItemCreate
 
 VoucherScope = Literal["odos", "store", "category", "product"]
 VoucherAvailability = Literal["auto", "claim", "assigned", "private"]
@@ -13,22 +13,22 @@ VoucherWalletStatus = Literal["active", "used", "expired"]
 
 class VoucherPreviewRequest(BaseModel):
     voucher_code: str = Field(min_length=2, max_length=40)
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
 
     @field_validator("voucher_code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
 
 class VoucherSuggestionsRequest(BaseModel):
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
 
 
 class PromotionCalculateRequest(BaseModel):
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     shipping_amount: float = Field(default=0, ge=0)
     voucher_code: str | None = Field(default=None, max_length=40)
     include_auto_apply: bool = True
@@ -36,14 +36,15 @@ class PromotionCalculateRequest(BaseModel):
     @field_validator("voucher_code", mode="before")
     @classmethod
     def normalize_optional_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip().upper()
         return cleaned or None
 
 
 class AppliedPromotionRead(BaseModel):
-    voucher_id: uuid.UUID
+    #: None for a member discount, which is not a voucher.
+    voucher_id: uuid.UUID | None = None
     code: str
     title: str
     promotion_type: str
@@ -99,9 +100,17 @@ class VoucherWalletRead(BaseModel):
     store_name: str | None = None
     reward_text: str
     min_subtotal: float
+    #: The most it takes off, however large the order.
+    max_discount: float | None = None
+    #: It takes money off some products only, not everything the shop or ODOS sells.
+    chosen_products_only: bool = False
     expires_at: datetime | None = None
     status: VoucherWalletStatus
     source: str | None = None
+
+
+class VoucherCodeRequest(BaseModel):
+    code: str = Field(min_length=2, max_length=40)
 
 
 class StoreVoucherRead(BaseModel):
@@ -116,6 +125,10 @@ class StoreVoucherRead(BaseModel):
     store_name: str | None = None
     reward_text: str
     min_subtotal: float
+    #: The most it takes off, however large the order.
+    max_discount: float | None = None
+    #: It takes money off some products only, not everything the shop or ODOS sells.
+    chosen_products_only: bool = False
     expires_at: datetime | None = None
     claimed: bool = False
     campaign_tag: str | None = None

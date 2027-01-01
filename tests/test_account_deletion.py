@@ -53,7 +53,7 @@ def test_vendor_owed_money_blocks_deletion(db, make_vendor_wallet):
     vendor = db.get(User, wallet.vendor_user_id)
 
     blockers = deletion_blockers(db, vendor)
-    assert any("vendor wallet" in b for b in blockers)
+    assert any("seller wallet" in b for b in blockers)
 
 
 def test_unfulfilled_package_blocks_vendor_deletion(db, make_user, make_order):

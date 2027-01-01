@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -11,6 +12,7 @@ from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import settings
 from app.services import object_storage
+from app.services.image_privacy import without_hidden_details
 from app.services.image_validation import (
     ImageRejected,
     ensure_safe_image_dimensions,
@@ -74,6 +76,9 @@ CONCURRENT_IMAGE_UPLOADS = 4
 STORAGE_REQUEST_TIMEOUT_SECONDS = 90
 
 _READ_CHUNK_BYTES = 1024 * 1024
+
+UPLOAD_FAILED = "We couldn't store that file right now. Please try again."
+DOCUMENT_UNAVAILABLE = "We couldn't open that document right now."
 
 _AUDIO_SIGNATURES: tuple[tuple[int, bytes], ...] = (
     (4, b"ftyp"),  # m4a / mp4 / aac in an MP4 container
@@ -165,12 +170,10 @@ def _require_cloudinary_configuration() -> None:
     if settings.cloudinary_is_configured:
         return
 
+    logger.error("An upload was refused: neither object storage nor Cloudinary is configured.")
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=(
-            "Cloudinary is not configured yet. Add the Cloudinary credentials to the backend "
-            "environment before uploading images."
-        ),
+        detail="Photos and files can't be uploaded right now. Please try again later.",
     )
 
 
@@ -293,10 +296,18 @@ def _cloudinary_request_error(response: requests.Response) -> HTTPException:
     except ValueError:
         detail = response.text.strip() or "Cloudinary request failed."
 
-    return HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=f"Cloudinary upload failed: {detail}",
-    )
+    # Their words can quote the folder and the signed request, so they stay here.
+    logger.warning("Cloudinary refused an upload (%s): %s", response.status_code, str(detail)[:300])
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=UPLOAD_FAILED)
+
+
+async def _post_to_cloudinary(url: str, *, failed: str = UPLOAD_FAILED, **request: Any) -> requests.Response:
+    """A connection that drops or takes too long is an answer to try again, not a fault of ours."""
+    try:
+        return await asyncio.to_thread(requests.post, url, timeout=STORAGE_REQUEST_TIMEOUT_SECONDS, **request)
+    except requests.RequestException as exc:
+        logger.warning("Cloudinary could not be reached: %s", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=failed) from exc
 
 
 async def save_image_upload(upload: UploadFile, folder: str) -> str:
@@ -336,6 +347,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
             detail=str(exc),
         ) from exc
 
+    file_bytes = await asyncio.to_thread(without_hidden_details, content_type, file_bytes)
     target = _resolve_target(folder)
 
     if settings.s3_is_configured:
@@ -360,8 +372,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
         "folder": target["asset_folder"],
     }
 
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         _cloudinary_upload_url(),
         data={
             **upload_payload,
@@ -375,7 +386,6 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
                 content_type,
             )
         },
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
 
     if not response.ok:
@@ -386,7 +396,7 @@ async def save_image_upload(upload: UploadFile, folder: str) -> str:
     if not secure_url:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a secure image URL.",
+            detail=UPLOAD_FAILED,
         )
 
     return str(secure_url)
@@ -470,8 +480,7 @@ async def _upload_raw_to_cloudinary(
         "folder": target["asset_folder"],
     }
 
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/{resource_type}/upload",
         data={
             **upload_payload,
@@ -479,7 +488,6 @@ async def _upload_raw_to_cloudinary(
             "signature": _sign_cloudinary_payload(upload_payload),
         },
         files={"file": (filename, file_bytes, content_type)},
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
 
     if not response.ok:
@@ -490,7 +498,7 @@ async def _upload_raw_to_cloudinary(
     if not secure_url:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a secure file URL.",
+            detail=UPLOAD_FAILED,
         )
     return str(secure_url)
 
@@ -562,7 +570,10 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="That file doesn't look like a valid image. Try a different file.",
             )
-        ensure_safe_image_dimensions(content_type, file_bytes)
+        try:
+            ensure_safe_image_dimensions(content_type, file_bytes)
+        except ImageRejected as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     else:
         magic = ALLOWED_DOCUMENT_CONTENT_TYPES[content_type]
         if magic and not file_bytes.startswith(magic):
@@ -601,8 +612,7 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
         # on every delivery URL, including the one Cloudinary returns.
         "type": "authenticated",
     }
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/upload",
         data={
             **upload_payload,
@@ -610,7 +620,6 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
             "signature": _sign_cloudinary_payload(upload_payload),
         },
         files={"file": (filename, file_bytes, content_type)},
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
     if not response.ok:
         raise _cloudinary_request_error(response)
@@ -619,7 +628,7 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
     if not public_id:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Cloudinary did not return a file reference.",
+            detail=UPLOAD_FAILED,
         )
     return f"cloudinary:{public_id}"
 
@@ -631,6 +640,35 @@ def _document_extension(content_type: str) -> str:
         "image/png": ".png",
         "image/webp": ".webp",
     }[content_type]
+
+
+def remove_private_document(storage_key: str | None) -> None:
+    """Destroy a document saved by save_private_document_upload. A failure is
+    logged, never raised: the caller has already let go of the key."""
+    key = (storage_key or "").strip()
+    try:
+        if key.startswith("s3:"):
+            directory, separator, _ = key[len("s3:") :].rpartition("/")
+            if separator:
+                object_storage.delete_prefix(f"{directory}/")
+        elif key.startswith("cloudinary:"):
+            payload = {
+                "public_id": key[len("cloudinary:") :],
+                "timestamp": str(int(time.time())),
+                "type": "authenticated",
+            }
+            requests.post(
+                _cloudinary_destroy_url().replace("/image/destroy", "/raw/destroy"),
+                data={
+                    **payload,
+                    "api_key": settings.cloudinary_api_key,
+                    "signature": _sign_cloudinary_payload(payload),
+                },
+                timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
+            ).raise_for_status()
+    except Exception as exc:
+        # The type only: a key names the person it belonged to.
+        logger.warning("A private document could not be deleted (%s)", type(exc).__name__)
 
 
 async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
@@ -657,7 +695,7 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
             logger.exception("Could not read private document %s", object_key)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="We couldn't open that document right now.",
+                detail=DOCUMENT_UNAVAILABLE,
             ) from exc
         return body, content_type
 
@@ -674,15 +712,14 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
         "expires_at": str(int(time.time()) + _DOCUMENT_DOWNLOAD_TTL_SECONDS),
         "type": "authenticated",
     }
-    response = await asyncio.to_thread(
-        requests.post,
+    response = await _post_to_cloudinary(
         f"https://api.cloudinary.com/v1_1/{settings.cloudinary_cloud_name.strip()}/raw/download",
+        failed=DOCUMENT_UNAVAILABLE,
         data={
             **payload,
             "api_key": settings.cloudinary_api_key,
             "signature": _sign_cloudinary_payload(payload),
         },
-        timeout=STORAGE_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == 404:
         # A key with nothing behind it is a missing document, not a broken
@@ -698,7 +735,7 @@ async def fetch_private_document(storage_key: str) -> tuple[bytes, str]:
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="We couldn't open that document right now.",
+            detail=DOCUMENT_UNAVAILABLE,
         )
 
     content_type = response.headers.get("content-type", "application/octet-stream")

@@ -48,7 +48,7 @@ async def verify_payment_endpoint(
     current_user: User = Depends(get_current_user),
     order_id: str = Query(..., min_length=1, max_length=100),
     provider: str = Query(..., min_length=1, max_length=50),
-    provider_reference: str | None = Query(default=None, max_length=200),
+    provider_reference: str | None = Query(default=None, max_length=200, pattern=r"^[\w-]+$"),
 ):
     """Verify payment status."""
     return await verify_payment_status(

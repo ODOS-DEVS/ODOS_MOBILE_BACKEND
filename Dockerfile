@@ -85,4 +85,6 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=5 \
 # then finds the database already at head and starts immediately.
 #
 # --proxy-headers so uvicorn honours X-Forwarded-Proto from nginx and generates https:// URLs.
-CMD ["sh", "-c", "python scripts/migrate.py && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]
+# --timeout-keep-alive above the live map's 5 s polling: at uvicorn's default of 5 s the server closes a
+# connection just as the proxy reuses it, and that request fails.
+CMD ["sh", "-c", "python scripts/migrate.py && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*' --timeout-keep-alive 75"]

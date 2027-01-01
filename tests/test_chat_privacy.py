@@ -58,7 +58,8 @@ def _guard_body() -> str:
 def test_participants_are_allowed_without_any_permission():
     """The customer and the vendor own the conversation."""
     body = _guard_body()
-    assert "if user.id in {thread.customer_user_id, thread.vendor_user_id}:" in body
+    assert "else {thread.customer_user_id, thread.vendor_user_id}" in body
+    assert "if user.id in participants:" in body
     # and they return before any permission is consulted
     assert body.index("return") < body.index("has_permission")
 

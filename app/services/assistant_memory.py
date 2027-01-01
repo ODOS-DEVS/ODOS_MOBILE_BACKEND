@@ -26,6 +26,8 @@ from app.schemas.assistant import (
 from app.services.assistant_context import build_assistant_user_context
 from app.services.assistant_reference import normalize_reference_context, resolve_store_reference
 
+# A question and its answer are saved together with one time, so the role settles their order.
+NEWEST_FIRST = (AssistantMessage.created_at.desc(), AssistantMessage.role.asc())
 MAX_STORED_MESSAGES = 20
 
 
@@ -148,7 +150,7 @@ def load_conversation_messages(
         db.scalars(
             select(AssistantMessage)
             .where(AssistantMessage.conversation_id == conversation_id)
-            .order_by(AssistantMessage.created_at.desc())
+            .order_by(*NEWEST_FIRST)
             .limit(limit)
         ).all()
     )
@@ -216,7 +218,7 @@ def _trim_conversation_messages(db: Session, conversation_id: uuid.UUID) -> None
         db.scalars(
             select(AssistantMessage.id)
             .where(AssistantMessage.conversation_id == conversation_id)
-            .order_by(AssistantMessage.created_at.desc())
+            .order_by(*NEWEST_FIRST)
             .offset(MAX_STORED_MESSAGES)
         ).all()
     )
@@ -235,7 +237,7 @@ def history_from_conversation(
         db.scalars(
             select(AssistantMessage)
             .where(AssistantMessage.conversation_id == conversation_id)
-            .order_by(AssistantMessage.created_at.desc())
+            .order_by(*NEWEST_FIRST)
             .limit(limit)
         ).all()
     )
@@ -383,7 +385,7 @@ def build_proactive_nudge(db: Session, user: User | None) -> AssistantNudgeRead 
     if expiring_voucher is not None:
         return AssistantNudgeRead(
             message=(
-                f"Your voucher {expiring_voucher.code} expires soon — want help using it at checkout?"
+                f"Your voucher {expiring_voucher.code} runs out soon. Do you want help using it?"
             ),
             prompt="How do I use my expiring voucher at checkout?",
             kind="voucher",

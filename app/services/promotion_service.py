@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.models import Order, Product, Store, User, Voucher, VoucherAssignment, VoucherRedemption
 from app.schemas.order import OrderItemCreate
 from app.services.finance_math import round_money
-from app.services.pricing_service import resolve_cart_line_prices
+from app.services.pricing_service import LineKey, line_key, resolve_cart_line_prices
 
 PROMOTION_TYPES = frozenset(
     {"coupon", "automatic", "product", "cart", "bogo", "free_shipping"}
@@ -72,6 +72,17 @@ def build_voucher_reward_text(
         value = int(discount_value) if float(discount_value).is_integer() else round(discount_value, 2)
         return f"GH₵{value} OFF"
     return "FREE DELIVERY"
+
+
+def closed_shops(db: Session, store_ids) -> set[str]:
+    """Which of these shops shoppers can't open right now. A suspended shop's
+    vouchers are neither shown nor taken until it is back."""
+    from app.controllers.saved_store_controller import PUBLIC_STORE_STATUSES
+
+    ids = {store_id for store_id in store_ids if store_id}
+    if not ids:
+        return set()
+    return set(db.scalars(select(Store.id).where(Store.id.in_(ids), Store.status.notin_(PUBLIC_STORE_STATUSES))))
 
 
 def voucher_status(voucher: Voucher, *, now: datetime, overall_count: int) -> str:
@@ -139,7 +150,8 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
     """Row-lock + recount immediately before order persistence, closing the TOCTOU
     window between the unlocked check in validate_voucher_for_checkout and the
     locked recheck in activate_order_after_payment. No-ops for unlimited vouchers."""
-    if voucher.per_user_limit is None and voucher.usage_limit is None:
+    first_order_only = bool(getattr(voucher, "first_order_only", False))
+    if voucher.per_user_limit is None and voucher.usage_limit is None and not first_order_only:
         return
     try:
         db.execute(text("SET LOCAL lock_timeout = '3000ms'"))
@@ -159,6 +171,10 @@ def reserve_voucher_usage(db: Session, user_id: uuid.UUID, voucher: Voucher) -> 
         _raise_voucher_error("This voucher is no longer available.")
     if locked.per_user_limit is not None and user_count >= locked.per_user_limit:
         _raise_voucher_error("This voucher has already been used.")
+    if first_order_only and user_count > 0:
+        _raise_voucher_error(
+            "This voucher is only valid on your first order, and an order you haven't paid for is holding it."
+        )
 
 
 def _assignment_for_user(db: Session, voucher_id: uuid.UUID, user_id: uuid.UUID) -> VoucherAssignment | None:
@@ -235,10 +251,7 @@ def _line_is_eligible(
     if eligible_stores and store_id not in eligible_stores:
         return False
 
-    owner_type = getattr(voucher, "owner_type", None) or (
-        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
-    )
-    if owner_type == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
+    if voucher_owner(voucher) == "vendor":  # noqa: SIM102 (nested for the comment between the conditions)
         # Vendor vouchers may never discount another store's products.
         if not voucher.store_id or store_id != voucher.store_id:
             return False
@@ -267,12 +280,12 @@ def eligible_subtotal_for_voucher(
     items: list[OrderItemCreate],
     *,
     product_meta_map: dict[str, dict[str, object]],
-    line_prices: dict[str, float],
+    line_prices: dict[LineKey, float],
 ) -> float:
     total = 0.0
     for item in items:
         meta = product_meta_map.get(item.product_id, {})
-        unit_price = line_prices.get(item.product_id, float(item.unit_price))
+        unit_price = line_prices.get(line_key(item), float(item.unit_price))
         if _line_is_eligible(voucher, item, product_meta=meta, unit_price=unit_price):
             total += unit_price * item.quantity
     return round_money(total)
@@ -302,7 +315,7 @@ def discount_for_voucher(
     *,
     items: list[OrderItemCreate] | None = None,
     product_meta_map: dict[str, dict[str, object]] | None = None,
-    line_prices: dict[str, float] | None = None,
+    line_prices: dict[LineKey, float] | None = None,
 ) -> float:
     promotion_type = getattr(voucher, "promotion_type", None) or "coupon"
 
@@ -339,7 +352,7 @@ def _bogo_discount_for_voucher(
     items: list[OrderItemCreate],
     *,
     product_meta_map: dict[str, dict[str, object]],
-    line_prices: dict[str, float],
+    line_prices: dict[LineKey, float],
 ) -> float:
     buy_qty = int(getattr(voucher, "bogo_buy_quantity", None) or 0)
     get_qty = int(getattr(voucher, "bogo_get_quantity", None) or 0)
@@ -354,7 +367,7 @@ def _bogo_discount_for_voucher(
     unit_prices: list[float] = []
     for item in items:
         meta = product_meta_map.get(item.product_id, {})
-        unit_price = line_prices.get(item.product_id, float(item.unit_price))
+        unit_price = line_prices.get(line_key(item), float(item.unit_price))
         if not _line_is_eligible(voucher, item, product_meta=meta, unit_price=unit_price):
             continue
         unit_prices.extend([unit_price] * item.quantity)
@@ -410,7 +423,7 @@ def validate_voucher_for_checkout(
         _raise_voucher_error("This voucher has expired.")
     if current_status == "limit_reached":
         _raise_voucher_error("This voucher has reached its usage limit.")
-    if current_status == "disabled":
+    if current_status == "disabled" or closed_shops(db, [voucher.store_id]):
         _raise_voucher_error("This voucher is no longer available.")
 
     if voucher.availability == "assigned" and assignment is None:
@@ -447,12 +460,15 @@ def validate_voucher_for_checkout(
             if not ok:
                 _raise_voucher_error(reason or "This voucher is not available for your account.")
 
-    pricing = resolve_cart_line_prices(db, items)
-    line_prices = {
-        product_id: price.sale_price for product_id, price in pricing.items()
-    }
+    # With the shopper's agreed prices, or a percentage would be taken off the
+    # list price of something they are paying less for.
+    try:
+        pricing = resolve_cart_line_prices(db, items, user_id=user.id)
+    except ValueError as exc:
+        _raise_voucher_error(str(exc))
+    line_prices = {key: price.sale_price for key, price in pricing.items()}
     subtotal_amount = round_money(
-        sum(line_prices.get(item.product_id, item.unit_price) * item.quantity for item in items)
+        sum(line_prices.get(line_key(item), item.unit_price) * item.quantity for item in items)
     )
     product_meta_map = _product_metadata_map(db, items)
     eligible_subtotal_amount = eligible_subtotal_for_voucher(
@@ -469,7 +485,8 @@ def validate_voucher_for_checkout(
     if voucher.scope in {"store", "product", "category"} and eligible_subtotal_amount <= 0:
         if voucher.scope == "store":
             label = store_name or "that store"
-            _raise_voucher_error(f"This voucher only applies to items from {label}.")
+            what = "chosen products" if voucher.product_ids or voucher.excluded_product_ids else "items"
+            _raise_voucher_error(f"This voucher only applies to {what} from {label}.")
         if voucher.scope == "product":
             _raise_voucher_error("This voucher does not apply to items in your cart.")
         _raise_voucher_error("This voucher does not apply to items in your cart.")
@@ -509,6 +526,13 @@ def is_voucher_publicly_listable(voucher: Voucher) -> bool:
     if voucher.availability not in PUBLIC_VOUCHER_AVAILABILITY:
         return False
     return getattr(voucher, "approval_status", APPROVED_VOUCHER_STATUS) == APPROVED_VOUCHER_STATUS
+
+
+def voucher_owner(voucher: Voucher) -> str:
+    """Who made the offer, and so who pays for it: "vendor" or "platform"."""
+    return getattr(voucher, "owner_type", None) or (
+        "vendor" if voucher.scope == "store" and voucher.store_id else "platform"
+    )
 
 
 def resolve_voucher_owner_type(
@@ -571,6 +595,17 @@ def validate_voucher_configuration(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Percent vouchers cannot exceed 100%.",
+        )
+    if discount_type in {"percent", "fixed"} and discount_value <= 0 and promotion_type != "bogo":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter how much the voucher takes off.",
+        )
+    if owner_type == "vendor" and discount_type == "bogo":
+        # The seller form has no buy and get quantities, so it could never take anything off.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Shop vouchers take off a percentage or a fixed amount.",
         )
     if owner_type == "vendor":
         if scope != "store" or not store_id:

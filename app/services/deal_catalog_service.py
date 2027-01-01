@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.controllers.catalog_controller import (
@@ -12,7 +12,13 @@ from app.controllers.catalog_controller import (
     serialize_catalog_products,
 )
 from app.models import Product
-from app.services.pricing_service import get_flash_sale_context_map, resolve_effective_product_price
+from app.models.catalog import MerchandisingCampaignOptIn
+from app.services.inventory_service import customer_visible_product_filters
+from app.services.pricing_service import (
+    get_campaign_price_map,
+    get_flash_sale_context_map,
+    resolve_effective_product_price,
+)
 
 
 def _discount_percent(compare_at: float, sale_price: float) -> float:
@@ -36,48 +42,33 @@ def list_deal_products(
     safe_limit = max(1, min(limit, 100))
     safe_offset = max(offset, 0)
 
-    candidate_map: dict[str, Product] = {}
-
-    from app.services.inventory_service import customer_visible_product_filters
-
-    base_statement = select(Product).where(
+    statement = select(Product).where(
         customer_visible_product_filters(),
+        or_(
+            Product.old_price > Product.price,
+            Product.id.in_(_get_live_flash_event_product_ids(db)),
+            Product.id.in_(
+                select(MerchandisingCampaignOptIn.product_id).where(
+                    MerchandisingCampaignOptIn.status == "approved",
+                    MerchandisingCampaignOptIn.proposed_price.is_not(None),
+                )
+            ),
+        ),
     )
     if normalized_campaign:
-        base_statement = base_statement.where(
-            Product.placement_tags.contains([normalized_campaign])
-        )
+        statement = statement.where(Product.placement_tags.contains([normalized_campaign]))
+    candidates = db.scalars(statement.order_by(Product.updated_at.desc()).limit(500)).all()
 
-    for product in db.scalars(
-        base_statement.order_by(Product.updated_at.desc()).limit(240)
-    ).all():
-        candidate_map[product.id] = product
-
-    for product_id in _get_live_flash_event_product_ids(db):
-        if product_id in candidate_map:
-            continue
-        product = db.scalar(
-            select(Product).where(
-                Product.id == product_id,
-                customer_visible_product_filters(),
-            )
-        )
-        if not product:
-            continue
-        if normalized_campaign:
-            tags = product.placement_tags or []
-            if normalized_campaign not in tags:
-                continue
-        candidate_map[product.id] = product
-
-    product_ids = list(candidate_map.keys())
+    product_ids = [product.id for product in candidates]
     flash_context_map = get_flash_sale_context_map(db, product_ids, now=now)
+    campaign_map = get_campaign_price_map(db, product_ids, now=now)
 
     scored: list[tuple[float, Product]] = []
-    for product in candidate_map.values():
+    for product in candidates:
         pricing = resolve_effective_product_price(
             product,
             flash_context=flash_context_map.get(product.id),
+            campaign_context=campaign_map.get(product.id),
             now=now,
         )
         if not pricing.is_on_sale and not pricing.is_flash_sale:

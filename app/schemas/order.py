@@ -1,10 +1,16 @@
 import uuid
-from datetime import datetime
-from typing import Literal
+from datetime import date, datetime
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.core.ghana_regions import require_ghana_region
+from app.core.address_words import clean_gps_code, fill_street
+from app.core.ghana_regions import require_ghana_region, require_pin_in_ghana
+from app.core.place_name import refuse_link
+from app.services.image_host_policy import validate_image_url
+
+#: Far more than anyone buys at once. Every line is priced against every promotion.
+MAX_CART_LINES = 100
 
 
 class OrderItemCreate(BaseModel):
@@ -30,7 +36,7 @@ class OrderItemCreate(BaseModel):
     )
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -38,10 +44,12 @@ class OrderItemCreate(BaseModel):
 
 class OrderCreate(BaseModel):
     source: Literal["buy_now", "cart"] = "buy_now"
-    items: list[OrderItemCreate] = Field(min_length=1)
+    items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_CART_LINES)
     subtotal_amount: float = Field(ge=0)
     shipping_amount: float = Field(default=0, ge=0)
-    delivery_method: Literal["economy", "express", "same_day"] = "economy"
+    delivery_method: Literal["economy", "express", "same_day", "collect"] = "economy"
+    #: Must match the quote the shopper was shown (DeliveryQuoteRequest.pricing).
+    delivery_pricing: Literal["flat", "distance"] = "flat"
     discount_amount: float = Field(default=0, ge=0)
     total_amount: float = Field(ge=0)
     voucher_code: str | None = Field(default=None, min_length=2, max_length=40)
@@ -51,7 +59,15 @@ class OrderCreate(BaseModel):
     address_street: str = Field(min_length=1, max_length=255)
     address_city: str = Field(min_length=1, max_length=120)
     address_region: str = Field(min_length=1, max_length=120)
+    #: What it is near stands in for the street when there isn't one.
+    address_landmark: str | None = Field(default=None, max_length=255)
+    address_house_number: str | None = Field(default=None, max_length=40)
+    address_area: str | None = Field(default=None, max_length=120)
+    address_gps_code: str | None = Field(default=None, max_length=32)
     delivery_instructions: str | None = Field(default=None, max_length=280)
+    #: Where the shopper put the pin. Optional: a written address is enough.
+    address_latitude: float | None = None
+    address_longitude: float | None = None
 
     payment_type: str = Field(min_length=1, max_length=30)
     payment_label: str = Field(min_length=1, max_length=120)
@@ -65,6 +81,10 @@ class OrderCreate(BaseModel):
         "address_street",
         "address_city",
         "address_region",
+        "address_landmark",
+        "address_house_number",
+        "address_area",
+        "address_gps_code",
         "delivery_instructions",
         "payment_type",
         "payment_label",
@@ -76,16 +96,60 @@ class OrderCreate(BaseModel):
     )
     @classmethod
     def strip_order_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
+
+    @model_validator(mode="before")
+    @classmethod
+    def use_the_landmark_for_a_street(cls, data: object) -> object:
+        return fill_street(data, "address_street", "address_landmark")
+
+    @field_validator("address_city", "address_landmark", "address_house_number", "address_area")
+    @classmethod
+    def check_place(cls, value: str | None) -> str | None:
+        return None if value is None else refuse_link(value)
+
+    @field_validator("address_gps_code")
+    @classmethod
+    def tidy_gps_code(cls, value: str | None) -> str | None:
+        return clean_gps_code(value)
 
     @field_validator("address_region")
     @classmethod
     def validate_address_region(cls, value: str | None) -> str | None:
         # BIZ-025: one of Ghana's 16 regions, stored under its proper name.
         return require_ghana_region(value)
+
+    @model_validator(mode="after")
+    def validate_address_pin(self) -> "OrderCreate":
+        if (self.address_latitude is None) != (self.address_longitude is None):
+            raise ValueError("Send both the latitude and the longitude of the map pin.")
+        if self.address_latitude is not None:
+            require_pin_in_ghana(self.address_latitude, self.address_longitude)
+        return self
+
+
+class OrderReceiverUpdate(BaseModel):
+    """Someone else will be at the door. Null: the shopper takes it themselves."""
+
+    name: str | None = Field(default=None, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def tidy(cls, value: str | None) -> str | None:
+        return " ".join((value or "").split()) or None
+
+
+class OrderLocationUpdate(BaseModel):
+    latitude: float
+    longitude: float
+
+    @model_validator(mode="after")
+    def validate_pin(self) -> "OrderLocationUpdate":
+        require_pin_in_ghana(self.latitude, self.longitude)
+        return self
 
 
 class OrderItemRead(BaseModel):
@@ -124,12 +188,14 @@ class ReturnRequestCreate(BaseModel):
     quantity: int = Field(default=1, ge=1, le=99)
     reason: str = Field(min_length=2, max_length=160)
     details: str | None = Field(default=None, max_length=1000)
-    evidence_image_urls: list[str] | None = None
+    evidence_image_urls: list[Annotated[str, AfterValidator(validate_image_url)]] | None = Field(
+        default=None, max_length=10
+    )
 
     @field_validator("reason", "details", mode="before")
     @classmethod
     def strip_return_text(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned_value = value.strip()
         return cleaned_value or None
@@ -200,7 +266,7 @@ class OrderRescheduleRequest(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def strip_reschedule_note(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
@@ -215,15 +281,34 @@ class OrderDeliveryProblemRequest(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def normalize_reason(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("details", mode="before")
     @classmethod
     def strip_details(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None
+
+
+class ShopperPackageDeliveryRead(BaseModel):
+    """An ODOS rider carrying this bag, as the shopper sees it.
+
+    `dropoff_code` is the shopper's own handover code: present only on the
+    owner's order, and only from pickup until it has been handed over.
+    `rider_phone` only while the rider is heading to them.
+    """
+
+    status: str
+    step_label: str
+    rider_first_name: str | None = None
+    vehicle_type: str | None = None
+    rider_phone: str | None = None
+    dropoff_code: str | None = None
+    #: The rider typed it wrong five times. ODOS support makes a new one.
+    dropoff_code_locked: bool = False
+    eta_minutes: int | None = None
 
 
 class OrderPackageRead(BaseModel):
@@ -267,6 +352,15 @@ class OrderPackageRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     item_ids: list[uuid.UUID] = []
+    #: Packages with the same number come in one visit, with one code.
+    trip_group: int | None = None
+    ready_by: datetime | None = None
+    #: The shopper's code when the shop hands it over itself, at the counter or
+    #: the door. Only on the owner's own GET /orders/{id}.
+    handover_code: str | None = None
+    handover_code_locked: bool = False
+    #: Set on GET /orders/{id} when an ODOS rider is (or was) carrying it.
+    delivery: ShopperPackageDeliveryRead | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -299,6 +393,11 @@ class OrderRead(BaseModel):
     refund_status: str = "not_applicable"
     refunds: list["OrderRefundRead"] = []
     delivery_instructions: str | None
+    #: The day promised at checkout. Null on orders with flat delivery fees.
+    deliver_on: date | None = None
+    receiver_name: str | None = None
+    #: A rider can be guided straight there, not just told the written address.
+    has_map_pin: bool = False
     delivery_rating: int | None
     delivery_rated_at: datetime | None
     delivery_status: str
@@ -317,6 +416,8 @@ class OrderRead(BaseModel):
     address_street: str
     address_city: str
     address_region: str
+    #: Everything that finds the door but the town and region, in one line.
+    address_line: str | None = None
     payment_type: str
     payment_label: str
     payment_network: str | None

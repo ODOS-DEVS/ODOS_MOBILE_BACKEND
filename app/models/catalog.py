@@ -61,6 +61,8 @@ class Product(Base):
     __tablename__ = "products"
 
     id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    #: small | medium | large. Large needs a car or van.
+    package_size: Mapped[str] = mapped_column(String(8), nullable=False, default="small", server_default="small")
     audience_slug: Mapped[str | None] = mapped_column(String(50), index=True, nullable=True)
     section: Mapped[str | None] = mapped_column(String(50), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -244,6 +246,9 @@ class Store(Base):
     #
     # Read by the services marketplace to decide who may publish a listing;
     # see app/services/service_catalog_service.py.
+    #: One person does every service here, so one booking takes the time for all
+    #: of them. Off for a team, whose services are booked side by side.
+    works_alone: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     offerings: Mapped[list[str] | None] = mapped_column(
         ARRAY(String(20)),
         nullable=True,
@@ -371,6 +376,24 @@ class Store(Base):
     )
     same_day_delivery_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="true", nullable=False
+    )
+
+    # --- Who carries this shop's orders ------------------------------------
+    # own    the shop's own riders / its own dispatch (the original flow)
+    # odos   ODOS riders carry every order once it is marked ready
+    # hybrid the shop's own riders on the ODOS app get first refusal; after
+    #        `hybrid_fallback_minutes` unclaimed the offer widens to ODOS riders
+    # A CHECK constraint, not a native enum: see app/models/delivery.py.
+    delivery_mode: Mapped[str] = mapped_column(
+        String(16), default="own", server_default="own", nullable=False
+    )
+    hybrid_fallback_minutes: Mapped[int] = mapped_column(
+        Integer, default=10, server_default="10", nullable=False
+    )
+    #: First time the shop handed deliveries to ODOS riders. Kept when it
+    #: switches back, so "customer since" survives a trial.
+    odos_delivery_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
@@ -689,6 +712,10 @@ class MerchandisingCampaign(Base):
         nullable=False,
     )
     eligibility_rules: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    #: Made by an administrator, so no shop it features may read or rewrite it.
+    made_by_odos: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

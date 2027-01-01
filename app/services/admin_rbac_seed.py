@@ -154,6 +154,19 @@ DELIBERATELY_UNASSIGNED: frozenset[str] = frozenset(
 )
 
 
+#: Writes more than one built-in role holds, on purpose, with the roles that
+#: hold them. Everything else in the catalogue has exactly one owning role.
+#:
+#: Dispatch is a shift job: the Delivery Manager owns delivery end to end, and
+#: the Dispatcher is the subset of that a dispatcher on shift needs. Both
+#: assigning a rider is not two owners fighting over one record -- it is the
+#: manager able to cover the desk.
+SHARED_WRITES: dict[str, frozenset[str]] = {
+    "delivery.assign": frozenset({"delivery_manager", "dispatcher"}),
+    "delivery.update_status": frozenset({"delivery_manager", "dispatcher"}),
+}
+
+
 RECOMMENDED_ROLES: tuple[dict, ...] = (
     # --- Vendors -----------------------------------------------------------
     {
@@ -219,6 +232,21 @@ RECOMMENDED_ROLES: tuple[dict, ...] = (
             "dashboard.view", "delivery.view", "delivery.assign", "delivery.update_status",
             "delivery.manage_personnel", "delivery.view_proof", "delivery.export",
             "delivery.manage_settings", "orders.view",
+        },
+    },
+    {
+        # A deliberate subset of the Delivery Manager, for the people watching
+        # the live board: they hand deliveries to riders and move them along,
+        # and nothing that changes money or who may ride. This is the one place
+        # two roles share writes (delivery.assign, delivery.update_status) --
+        # see SHARED_WRITES and the role-design tests.
+        "slug": "dispatcher",
+        "name": "Dispatcher",
+        "description": "Watches live deliveries and assigns riders. Cannot change "
+        "pricing, zones or rider approvals.",
+        "codes": lambda: {
+            "dashboard.view", "delivery.view", "delivery.assign",
+            "delivery.update_status", "orders.view",
         },
     },
     {

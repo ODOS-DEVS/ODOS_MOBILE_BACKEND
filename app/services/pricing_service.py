@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import FlashSaleEvent, FlashSaleEventProduct, Product
@@ -28,6 +28,7 @@ class EffectiveProductPrice:
     flash_sale_ends_at: datetime | None
     flash_stock_limit: int | None
     flash_units_remaining: int | None
+    flash_max_per_user: int | None
     savings_amount: float
     discount_label: str | None
     #: True when a live campaign's approved price is what the shopper pays. Kept distinct from
@@ -79,6 +80,7 @@ def get_flash_sale_context_map(
             FlashSaleEventProduct.flash_sale_old_price,
             FlashSaleEventProduct.stock_limit,
             FlashSaleEventProduct.units_sold,
+            FlashSaleEventProduct.max_per_user,
             FlashSaleEvent.id,
             FlashSaleEvent.ends_at,
             FlashSaleEvent.slug,
@@ -87,14 +89,18 @@ def get_flash_sale_context_map(
         .join(FlashSaleEvent, FlashSaleEvent.id == FlashSaleEventProduct.event_id)
         .where(
             FlashSaleEventProduct.product_id.in_(product_ids),
+            # A product listed in a sale before its price is agreed has no flash price yet.
+            FlashSaleEventProduct.flash_sale_price.is_not(None),
             FlashSaleEvent.is_active.is_(True),
+            or_(FlashSaleEvent.starts_at.is_(None), FlashSaleEvent.starts_at <= current),
             FlashSaleEvent.ends_at > current,
         )
-        .order_by(FlashSaleEvent.ends_at.asc())
+        # In two sales at once, the shopper gets the better price, as with campaigns.
+        .order_by(FlashSaleEventProduct.flash_sale_price.asc(), FlashSaleEvent.ends_at.asc())
     ).all()
 
     context: dict[str, dict[str, object]] = {}
-    for product_id, flash_price, flash_old_price, stock_limit, units_sold, event_id, ends_at, slug, title in rows:
+    for product_id, flash_price, flash_old_price, stock_limit, units_sold, each, event_id, ends_at, slug, title in rows:
         if product_id in context:
             continue
         # A stock-limited flash item that has sold through its allocation is no
@@ -112,6 +118,7 @@ def get_flash_sale_context_map(
             "title": title,
             "stock_limit": stock_limit,
             "units_remaining": remaining,
+            "max_per_user": each,
         }
     return context
 
@@ -188,6 +195,26 @@ def get_campaign_price_map(
     return best
 
 
+def seconds_until_prices_change(db: Session, at_most: int) -> int:
+    """How long a price may be kept: no longer than the next sale or campaign to start or end.
+
+    A price held past that point is one checkout refuses, however often the
+    shopper refreshes.
+    """
+    now = datetime.now(UTC)
+    soon = now + timedelta(seconds=at_most)
+    moments = [
+        db.scalar(select(func.min(column)).where(live, column > now, column < soon))
+        for model, live in (
+            (FlashSaleEvent, FlashSaleEvent.is_active.is_(True)),
+            (MerchandisingCampaign, MerchandisingCampaign.is_active.is_(True)),
+        )
+        for column in (model.starts_at, model.ends_at)
+    ]
+    # Rounded down: a cache that can't hold less than a second then holds nothing.
+    return min([at_most, *(int((moment - now).total_seconds()) for moment in moments if moment)])
+
+
 def resolve_effective_product_price(
     product: Product,
     *,
@@ -209,6 +236,7 @@ def resolve_effective_product_price(
     flash_title = None
     flash_stock_limit = None
     flash_units_remaining = None
+    flash_max_per_user = None
     is_flash_sale = False
 
     if flash_context:
@@ -232,6 +260,7 @@ def resolve_effective_product_price(
             flash_title = str(flash_context.get("title") or "")
             flash_stock_limit = flash_context.get("stock_limit")  # type: ignore[assignment]
             flash_units_remaining = flash_context.get("units_remaining")  # type: ignore[assignment]
+            flash_max_per_user = flash_context.get("max_per_user")  # type: ignore[assignment]
             is_flash_sale = True
             catalog_price = flash_price
             compare_at = flash_old_price
@@ -253,11 +282,14 @@ def resolve_effective_product_price(
                 is_campaign_price = True
                 campaign_slug = str(campaign_context.get("campaign_slug") or "") or None
                 campaign_title = str(campaign_context.get("campaign_title") or "") or None
+                # Not sold at the flash price, so its clock, stock and per-shopper limit don't apply.
+                is_flash_sale = False
+                flash_ends_at = flash_event_id = flash_slug = flash_title = None
+                flash_stock_limit = flash_units_remaining = flash_max_per_user = None
 
-    # A privately agreed price is applied last and wins outright, even against a
-    # cheaper public offer. The two parties settled on this number for these
-    # units; silently substituting a different one in either direction would
-    # make the agreement a lie.
+    # A privately agreed price is applied last and replaces the public one.
+    # `resolve_cart_line_prices` leaves it out for a line that asks for a public
+    # price that has since dropped below it.
     is_negotiated_price = False
     negotiated_agreement_id = None
     negotiated_reference = None
@@ -277,7 +309,7 @@ def resolve_effective_product_price(
         ends_at=product.sale_ends_at,
         now=current,
     )
-    is_on_sale = False
+    is_on_sale = is_campaign_price
     if not is_flash_sale and sale_window_active:
         if compare_at is not None and compare_at > catalog_price:
             is_on_sale = True
@@ -315,6 +347,7 @@ def resolve_effective_product_price(
         flash_sale_ends_at=flash_ends_at,  # type: ignore[arg-type]
         flash_stock_limit=flash_stock_limit,  # type: ignore[arg-type]
         flash_units_remaining=flash_units_remaining,  # type: ignore[arg-type]
+        flash_max_per_user=flash_max_per_user,  # type: ignore[arg-type]
         savings_amount=savings,
         discount_label=label,
         is_campaign_price=is_campaign_price,
@@ -326,11 +359,26 @@ def resolve_effective_product_price(
     )
 
 
+#: One line of a cart: the product, its colour and its size. A price agreed for
+#: the red one says nothing about the blue one, so prices are never looked up by
+#: product alone.
+LineKey = tuple[str, str | None, str | None]
+
+
+def line_key(item) -> LineKey:
+    return (
+        item.product_id,
+        getattr(item, "selected_color", None) or None,
+        getattr(item, "selected_size", None) or None,
+    )
+
+
 def get_negotiated_price_map(
     db: Session,
     items: list[OrderItemCreate],
     user_id,
-) -> dict[str, dict[str, object]]:
+    public: dict[str, EffectiveProductPrice] | None = None,
+) -> dict[LineKey, dict[str, object]]:
     """This shopper's live agreements for the lines they are buying.
 
     Looked up from the authenticated user id and the product, never from
@@ -342,18 +390,35 @@ def get_negotiated_price_map(
     than silently falling back to the list price — the shopper built that cart
     expecting the negotiated figure, and charging them list without saying so
     is the same failure as charging them list after showing them a discount.
+
+    `public` is what anyone pays today. When a sale has taken it below the
+    agreed price and the shopper asks for the sale price, they get it, and
+    keep their agreement.
     """
     if not items or user_id is None:
         return {}
 
+    from app.models.negotiation import NegotiationAgreement
     from app.services.negotiation_service import live_agreement_for
 
-    resolved: dict[str, dict[str, object]] = {}
+    # Most carts hold nothing that was negotiated. One look instead of one per line.
+    negotiated = set(
+        db.scalars(
+            select(NegotiationAgreement.product_id).where(
+                NegotiationAgreement.customer_user_id == user_id,
+                NegotiationAgreement.product_id.in_({item.product_id for item in items}),
+            )
+        )
+    )
+
+    resolved: dict[LineKey, dict[str, object]] = {}
     # Units already claimed against each agreement by earlier lines. The cap
     # is per agreement, not per line: splitting 4 units into two lines of 2
     # used to buy all four at a price agreed for 2 (BIZ-008).
     claimed: dict[object, int] = {}
     for item in items:
+        if item.product_id not in negotiated:
+            continue
         agreement = live_agreement_for(
             db,
             customer_user_id=user_id,
@@ -363,13 +428,20 @@ def get_negotiated_price_map(
         )
         if agreement is None:
             continue
+        today = (public or {}).get(item.product_id)
+        if (
+            today
+            and today.sale_price < float(agreement.agreed_unit_price)
+            and abs(item.unit_price - today.sale_price) <= 0.01
+        ):
+            continue
         claimed[agreement.id] = claimed.get(agreement.id, 0) + int(item.quantity)
         if claimed[agreement.id] > agreement.quantity:
             raise ValueError(
                 f"Your agreed price covers {agreement.quantity} of "
                 f"{item.title}. Reduce the quantity or negotiate again."
             )
-        resolved[item.product_id] = {
+        resolved[line_key(item)] = {
             "agreement_id": agreement.id,
             "reference": agreement.reference,
             "agreed_unit_price": float(agreement.agreed_unit_price),
@@ -384,7 +456,7 @@ def resolve_cart_line_prices(
     items: list[OrderItemCreate],
     *,
     user_id=None,
-) -> dict[str, EffectiveProductPrice]:
+) -> dict[LineKey, EffectiveProductPrice]:
     product_ids = [item.product_id for item in items]
     if not product_ids:
         return {}
@@ -396,20 +468,29 @@ def resolve_cart_line_prices(
     flash_map = get_flash_sale_context_map(db, product_ids)
     # The cart has to price a campaign product the same way the campaign page showed it.
     campaign_map = get_campaign_price_map(db, product_ids)
-    negotiated_map = get_negotiated_price_map(db, items, user_id)
     now = datetime.now(UTC)
+    public = {
+        product.id: resolve_effective_product_price(
+            product,
+            flash_context=flash_map.get(product.id),
+            campaign_context=campaign_map.get(product.id),
+            now=now,
+        )
+        for product in products.values()
+    }
+    negotiated_map = get_negotiated_price_map(db, items, user_id, public)
 
-    resolved: dict[str, EffectiveProductPrice] = {}
-    for product_id in product_ids:
-        product = products.get(product_id)
+    resolved: dict[LineKey, EffectiveProductPrice] = {}
+    for item in items:
+        product = products.get(item.product_id)
         if not product:
             continue
-        resolved[product_id] = resolve_effective_product_price(
-            product,
-            flash_context=flash_map.get(product_id),
-            campaign_context=campaign_map.get(product_id),
-            negotiated_context=negotiated_map.get(product_id),
-            now=now,
+        key = line_key(item)
+        agreed = negotiated_map.get(key)
+        resolved[key] = (
+            resolve_effective_product_price(product, negotiated_context=agreed, now=now)
+            if agreed
+            else public[product.id]
         )
     return resolved
 
@@ -419,11 +500,11 @@ def compute_server_subtotal(
     items: list[OrderItemCreate],
     *,
     user_id=None,
-) -> tuple[float, dict[str, EffectiveProductPrice]]:
+) -> tuple[float, dict[LineKey, EffectiveProductPrice]]:
     resolved = resolve_cart_line_prices(db, items, user_id=user_id)
     subtotal = 0.0
     for item in items:
-        pricing = resolved.get(item.product_id)
+        pricing = resolved.get(line_key(item))
         if not pricing:
             raise ValueError(
                 # Named, not identified: the internal id means nothing to a

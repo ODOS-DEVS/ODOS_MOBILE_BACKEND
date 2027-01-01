@@ -59,6 +59,10 @@ def refund_reference() -> str:
     return f"RFD-{''.join(secrets.choice('0123456789') for _ in range(8))}"
 
 
+#: Refunds paid, or on their way.
+COMMITTED_REFUND_STATUSES = ("pending", "approved", "processing", "successful")
+
+
 def _line_total(item: OrderItem) -> float:
     return float(item.line_total or (item.unit_price or 0) * (item.quantity or 0))
 
@@ -87,7 +91,17 @@ def quote_refund(
     door, and that still costs.
     """
     all_items = list(order.items)
-    scope = _scope_items(order, vendor_user_id)
+    # Cancelling the rest of an order leaves out the shops already refunded.
+    refunded_shops = set(
+        db.scalars(
+            select(OrderRefund.vendor_user_id).where(
+                OrderRefund.order_id == order.id,
+                OrderRefund.vendor_user_id.is_not(None),
+                OrderRefund.status.in_(COMMITTED_REFUND_STATUSES),
+            )
+        ).all()
+    ) if vendor_user_id is None else set()
+    scope = [item for item in _scope_items(order, vendor_user_id) if item.vendor_user_id not in refunded_shops]
     if not scope:
         return RefundQuote(0.0, 0.0, 0.0, 0.0, 0.0, False)
 
@@ -111,7 +125,10 @@ def quote_refund(
     delivery_amount = 0.0
     if include_delivery:
         if vendor_user_id is None:
-            delivery_amount = round_money(float(order.shipping_amount or 0))
+            already_back = sum(
+                float(p.delivery_fee or 0) for p in (order.packages or []) if p.vendor_user_id in refunded_shops
+            )
+            delivery_amount = round_money(max(0.0, float(order.shipping_amount or 0) - already_back))
         else:
             # Per-package where packages exist, because each vendor's delivery
             # was quoted on its own terms rather than split evenly.
@@ -136,8 +153,12 @@ def quote_refund(
     fee_rate = float(getattr(settings, "refund_gateway_fee_rate", 0.0) or 0.0)
     gateway_fee_withheld = round_money(gross_refund * fee_rate)
 
-    already = refunded_total(db, order)
-    payable = max(0.0, float(order.total_amount or 0) - already)
+    # Money on its way out counts as spent too, or cancelling one shop's part
+    # and then the rest pays the first part twice while it waits to be sent.
+    payable = max(0.0, float(order.total_amount or 0) - committed_total(db, order))
+    if vendor_user_id is not None:
+        # One shop's part never returns more than that part cost.
+        payable = min(payable, max(0.0, gross_refund - committed_total(db, order, vendor_user_id)))
     amount = round_money(min(gross_refund - gateway_fee_withheld, payable))
 
     return RefundQuote(
@@ -163,6 +184,17 @@ def refunded_total(db: Session, order: Order) -> float:
         )
     ).all()
     return round_money(sum(float(row.amount or 0) for row in rows))
+
+
+def committed_total(db: Session, order: Order, vendor_user_id=None) -> float:
+    """Refunds paid or being paid on this order, or on one shop's part of it."""
+    stmt = select(OrderRefund.amount).where(
+        OrderRefund.order_id == order.id,
+        OrderRefund.status.in_(COMMITTED_REFUND_STATUSES),
+    )
+    if vendor_user_id is not None:
+        stmt = stmt.where(OrderRefund.vendor_user_id == vendor_user_id)
+    return round_money(sum(float(amount or 0) for amount in db.scalars(stmt).all()))
 
 
 def open_refund_for(db: Session, order: Order, vendor_user_id=None) -> OrderRefund | None:

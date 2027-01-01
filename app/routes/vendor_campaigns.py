@@ -4,8 +4,10 @@ Vendors can create and manage store-specific campaigns.
 All operations are scoped to the vendor's own store.
 """
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.controllers.vendor_campaigns_controller import (
@@ -18,6 +20,7 @@ from app.controllers.vendor_campaigns_controller import (
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.models import User
+from app.services.image_host_policy import validate_image_url
 
 router = APIRouter(prefix="/vendor/campaigns", tags=["vendor-campaigns"])
 
@@ -25,10 +28,12 @@ router = APIRouter(prefix="/vendor/campaigns", tags=["vendor-campaigns"])
 class CreateCampaignRequest(BaseModel):
     """Request to create a store campaign."""
 
-    title: str
-    subtitle: str | None = None
-    description: str | None = None
-    banner_image_url: str | None = None
+    title: str = Field(min_length=1, max_length=120)
+    subtitle: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=2000)
+    banner_image_url: Annotated[str | None, AfterValidator(validate_image_url)] = Field(
+        default=None, max_length=500
+    )
     starts_at: str | None = None  # ISO format datetime
     ends_at: str | None = None
     product_ids: list[str] | None = None

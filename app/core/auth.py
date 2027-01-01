@@ -4,11 +4,12 @@ from typing import Annotated
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import decode_access_token
-from app.models import User
+from app.core.security import decode_access_token, session_key
+from app.models import EndedSession, User
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
@@ -38,6 +39,22 @@ def assert_session_token_payload(payload: dict) -> None:
     token_type = payload.get("typ")
     if purpose or (token_type and token_type != "access"):
         raise _credentials_error()
+
+
+def session_was_ended(db: Session, payload: dict) -> bool:
+    """Signed out on the device that held this token. Looked up every time, so
+    it stops working with the sign-out and not some minutes later."""
+    key = session_key(payload)
+    return db.scalar(select(EndedSession.session_key).where(EndedSession.session_key == key)) == key
+
+
+def current_session_key(token: Annotated[str, Depends(oauth2_scheme)]) -> str | None:
+    """The sign-in this request came from. Use beside get_current_user, which
+    is what refuses a bad token."""
+    try:
+        return session_key(decode_access_token(token))
+    except jwt.InvalidTokenError:
+        return None
 
 
 def get_current_user(
@@ -76,6 +93,13 @@ def get_current_user(
     if int(getattr(user, "token_version", 0) or 0) != token_version:
         raise credentials_error
 
+    if session_was_ended(db, payload):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="You've signed out. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     return user
 
 
@@ -104,7 +128,7 @@ def get_optional_current_user(
     if int(getattr(user, "token_version", 0) or 0) != token_version:
         return None
 
-    return user
+    return None if session_was_ended(db, payload) else user
 
 
 def require_user(user: User) -> None:
@@ -135,19 +159,4 @@ def require_admin(user: User) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access is required for this action.",
-        )
-
-
-def require_vendor(user: User) -> None:
-    """Verify user is vendor; raise HTTPException if not."""
-    from app.models.user import UserRole, VendorStatus
-
-    is_vendor = (
-        user.role == UserRole.VENDOR
-        or (hasattr(user, "vendor_status") and user.vendor_status == VendorStatus.APPROVED)
-    )
-    if not is_vendor:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Vendor access required",
         )

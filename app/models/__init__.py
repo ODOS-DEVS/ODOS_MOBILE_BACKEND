@@ -53,6 +53,8 @@ from app.models.delivery import (
     DeliveryStatus,
 )
 from app.models.delivery_settings import DeliverySettings
+from app.models.delivery_trip import DayBooking, DeliveryTrip, RiderAlert
+from app.models.delivery_zone import DeliveryZone, VendorRiderInvite
 from app.models.guide import GuideVideo
 from app.models.homepage import (
     LAYOUT_ARCHIVED,
@@ -101,6 +103,7 @@ from app.models.resource import (
     ResourceSuggestion,
     ResourceView,
 )
+from app.models.safety import ContentReport, UserBlock
 from app.models.service import (
     Booking,
     BookingAddon,
@@ -118,6 +121,8 @@ from app.models.service import (
     ServiceQuotation,
     ServiceReview,
 )
+from app.models.session import EndedSession
+from app.models.shopper_alerts import PriceAlert, SavedSearch
 from app.models.system_event_log import SystemEventLog
 from app.models.user import (
     AuthProvider,
@@ -142,6 +147,11 @@ from app.models.wallet import (
 )
 
 __all__ = [
+    "ContentReport",
+    "UserBlock",
+    "EndedSession",
+    "PriceAlert",
+    "SavedSearch",
     "HomepageLayout",
     "LAYOUT_ARCHIVED",
     "LAYOUT_DRAFT",
@@ -202,6 +212,11 @@ __all__ = [
     "CustomerWalletTopUp",
     "CustomerWalletTransaction",
     "DeliverySettings",
+    "DayBooking",
+    "DeliveryTrip",
+    "RiderAlert",
+    "DeliveryZone",
+    "VendorRiderInvite",
     "InventoryMovement",
     "SupportChatStatus",
     "Market",
@@ -276,6 +291,11 @@ __all__ = [
 from app.services.delivery_order_sync import install as _install_delivery_order_sync  # noqa: E402
 
 _install_delivery_order_sync()
+
+# Delivery events over /api/ws, published after commit (delivery stage 2).
+from app.services.delivery_realtime import install as _install_delivery_realtime  # noqa: E402
+
+_install_delivery_realtime()
 
 # Every committed store change clears that store's caches (UX-029, D19).
 from app.core.cache import install_store_cache_invalidation  # noqa: E402

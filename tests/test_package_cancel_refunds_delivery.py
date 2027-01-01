@@ -100,3 +100,15 @@ def test_after_dispatch_the_delivery_fee_is_kept(db, make_user):
     refund = settle_cancelled_package(db, order, p2, initiated_by=shopper, previous_stage="out_for_delivery")
     assert float(refund.delivery_amount) == 0.0
     assert float(refund.amount) == pytest.approx(54.0)
+
+
+def test_cancelling_the_last_package_stops_saying_it_is_packed(db, make_user):
+    from app.controllers.order_cancellation_controller import cancel_vendor_package
+
+    order, (p1, p2), shopper = _paid_two_vendor_order(db, make_user, allocated=False)
+    order.tracking_eta = "Packed and ready to go"
+    for package in (p1, p2):
+        vendor = db.get(type(shopper), package.vendor_user_id)
+        cancel_vendor_package(db, vendor, str(order.id), package.vendor_user_id, reason_code=VENDOR_REASON)
+    assert order.status == "cancelled"
+    assert order.tracking_eta is None

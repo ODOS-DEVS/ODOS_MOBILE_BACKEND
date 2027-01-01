@@ -9,6 +9,7 @@ from app.services.delivery_service import (
     quote_delivery,
     resolve_active_delivery_method,
 )
+from app.services.distance_pricing import distance_terms, quote_by_distance
 from app.services.order_package_service import (
     group_checkout_items,
     group_products_for_cart,
@@ -63,6 +64,9 @@ def get_delivery_quote(payload: DeliveryQuoteRequest, db) -> DeliveryQuoteRead:
                 )
             ]
 
+        if payload.pricing == "distance" and (terms := distance_terms(db)) is not None:
+            return _distance_quote(db, payload, groups, terms, config)
+
         options = build_package_delivery_options(
             groups=groups,
             region=payload.region,
@@ -111,4 +115,32 @@ def get_delivery_quote(payload: DeliveryQuoteRequest, db) -> DeliveryQuoteRead:
         free_shipping_threshold=float(config.free_shipping_threshold),
         same_day_cutoff_passed=same_day_cutoff_passed,
         packages=package_reads,
+    )
+
+
+def _distance_quote(db, payload: DeliveryQuoteRequest, groups, terms, config) -> DeliveryQuoteRead:
+    pin = None if payload.latitude is None or payload.longitude is None else (payload.latitude, payload.longitude)
+    quote = quote_by_distance(
+        db, groups, method=payload.selected_method, pin=pin,
+        product_ids=[item.product_id for item in payload.items], terms=terms, config=config,
+    )
+    return DeliveryQuoteRead(
+        options=[DeliveryOptionRead(**vars(option)) for option in quote.options],
+        selected_method=quote.method,
+        shipping_amount=quote.total,
+        free_shipping_threshold=float(terms.odos_free_over or 0),
+        same_day_cutoff_passed=False,
+        packages=[
+            DeliveryPackageQuoteRead(
+                store_id=package.store_id, store_name=package.store_name,
+                items_subtotal=package.items_subtotal, delivery_fee=package.delivery_fee,
+                fee_waived=package.fee_waived, free_threshold=package.free_threshold,
+                amount_to_free_delivery=package.amount_to_free_delivery, trip=trip,
+                distance_km=None if km is None else round(km, 1),
+            )
+            for package, trip, km in zip(quote.packages, quote.trip_groups, quote.distances, strict=True)
+        ],
+        pricing="distance",
+        needs_pin=quote.needs_pin,
+        deliver_on=quote.deliver_on,
     )

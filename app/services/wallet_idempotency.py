@@ -30,6 +30,10 @@ def sale_settlement(order_id, vendor_user_id) -> str:
     return f"sale_settlement:{order_id}:{vendor_user_id}"
 
 
+def lost_package(delivery_id) -> str:
+    return f"lost_package:{delivery_id}"
+
+
 def refund_reversal(return_request_id, vendor_user_id) -> str:
     return f"refund_reversal:{return_request_id}:{vendor_user_id}"
 

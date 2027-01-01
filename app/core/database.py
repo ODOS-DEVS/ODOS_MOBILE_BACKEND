@@ -1,5 +1,10 @@
+import asyncio
 import ipaddress
+from contextlib import contextmanager
+from weakref import WeakKeyDictionary
 
+from fastapi import HTTPException, status
+from fastapi.concurrency import contextmanager_in_threadpool
 from sqlalchemy import create_engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -95,8 +100,23 @@ class Base(DeclarativeBase):
     pass
 
 
-def get_db():
-    """Yield a session for one request, rolling back if the request fails.
+#: Connections kept back for work that opens its own session, such as the
+#: audit log and the background jobs.
+_KEPT_BACK = 2
+_seats: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _seats_here() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if loop not in _seats:
+        connections = settings.db_pool_size + settings.db_max_overflow
+        _seats[loop] = asyncio.Semaphore(max(1, connections - _KEPT_BACK))
+    return _seats[loop]
+
+
+@contextmanager
+def _session():
+    """A session for one request, rolling back if the request fails.
 
     The rollback is explicit rather than relying on the connection pool's
     reset-on-return, which would also discard the transaction. Stating it here
@@ -111,3 +131,28 @@ def get_db():
         raise
     finally:
         db.close()
+
+
+async def get_db():
+    """Yield a session once there is a connection for this request.
+
+    The wait happens here and not in the pool, because the pool waits inside a
+    worker thread. In a busy moment every thread was waiting for a connection
+    while the requests holding them waited for a thread to finish on, and the
+    whole API stood still until the pool timed out.
+    """
+    seats = _seats_here()
+    try:
+        async with asyncio.timeout(settings.db_pool_timeout):
+            await seats.acquire()
+    except TimeoutError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ODOS is very busy right now. Try again in a moment.",
+            headers={"Retry-After": "5"},
+        ) from None
+    try:
+        async with contextmanager_in_threadpool(_session()) as db:
+            yield db
+    finally:
+        seats.release()

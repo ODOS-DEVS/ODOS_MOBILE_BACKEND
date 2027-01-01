@@ -35,7 +35,6 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         # The shop's own lifecycle
         "vendor_approved",
         "vendor_rejected",
-        "vendor_departing",
         "store_reference",
         # Orders, from the side that has to pack them
         "vendor_order_received",
@@ -43,7 +42,6 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "vendor_order_acknowledged",
         "vendor_return_requested",
         "customer_payment_received",
-        "customer_chat_message",
         "delivery_problem_reported",
         # Stock
         "vendor_product_approved",
@@ -71,8 +69,36 @@ VENDOR_KINDS: frozenset[str] = frozenset(
         "booking_request",
         "booking_earning",
         "booking_released",
+        "booking_review",
     }
 )
+
+#: Carries the code that proves the customer has their package.
+DELIVERY_CODE = "delivery_code"
+
+#: These quote what somebody wrote in a private chat, or a code only the
+#: customer should hold. They belong to the person they were sent to; an admin
+#: reads a conversation through support or a report, where the permission is
+#: checked, never through a feed of everyone's alerts.
+PRIVATE_KINDS: frozenset[str] = frozenset(
+    {"customer_chat_message", "vendor_chat_message", "support_chat_message", DELIVERY_CODE}
+)
+
+
+#: Step-by-step delivery news. Each one speaks to the person it was sent to
+#: ("Your rider has arrived. Give them your code").
+_DELIVERY_NEWS = ("delivery_", "courier_", "rider_")
+
+
+def is_delivery_news_for_someone_else(kind: str, *, recipient_is_staff: bool) -> bool:
+    """Delivery news written to a shopper, shop or rider, so not a staff alert.
+
+    Staff get their own alert when a delivery needs them.
+    """
+    if recipient_is_staff:
+        return False
+    name = (kind or "").strip().lower()
+    return name == "vendor_order_update" or name.startswith(_DELIVERY_NEWS)
 
 
 def audience_for(kind: str) -> str:

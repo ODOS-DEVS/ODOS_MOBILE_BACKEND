@@ -53,6 +53,7 @@ RECONCILABLE_PROVIDERS = frozenset({"kutanapay", "paystack"})
 def _process_stuck_order_payments(db, now: datetime) -> None:
     # Imported here, not at module scope: payment_controller imports this
     # module's sibling services and a top-level import closes the cycle.
+    from app.controllers.booking_payment_controller import verify_booking_payment
     from app.controllers.payment_controller import (
         _reconcile_payment_transaction,
         _verify_kutanapay_payment,
@@ -74,13 +75,15 @@ def _process_stuck_order_payments(db, now: datetime) -> None:
     )
 
     for transaction in transactions:
-        if not transaction.order:
+        if not transaction.order and not transaction.booking_id:
             continue
         provider = (transaction.provider or "").strip().lower()
         if provider not in RECONCILABLE_PROVIDERS:
             continue
         try:
-            if provider == "kutanapay":
+            if transaction.booking_id:
+                verify_booking_payment(db, transaction)
+            elif provider == "kutanapay":
                 # Already does its own amount check, commit and status mapping,
                 # and is the same path the webhook and the app's verify take —
                 # so a payment is judged identically however it is noticed.
@@ -92,7 +95,7 @@ def _process_stuck_order_payments(db, now: datetime) -> None:
         except Exception:
             db.rollback()
             logger.exception(
-                "Failed reconciling stuck %s order payment %s",
+                "Failed reconciling stuck %s payment %s",
                 provider,
                 transaction.reference,
             )

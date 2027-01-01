@@ -6,6 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.rate_limit import limit_wrong_voucher_code, refuse_after_wrong_voucher_codes
 from app.models import Product, Store, User, Voucher, VoucherAssignment, VoucherRedemption
 from app.schemas.order import OrderItemCreate
 from app.schemas.voucher import (
@@ -33,6 +34,7 @@ from app.services.promotion_engine import (
 from app.services.promotion_service import (
     VoucherQuote,
     build_voucher_reward_text,  # noqa: F401  (re-exported)
+    closed_shops,
     validate_voucher_configuration,  # noqa: F401  (re-exported)
     voucher_status,
 )
@@ -134,6 +136,8 @@ def _serialize_wallet_voucher(
         store_name=store_name,
         reward_text=voucher.reward_text,
         min_subtotal=round(voucher.min_subtotal, 2),
+        max_discount=voucher.max_discount if voucher.discount_type == "percent" else None,
+        chosen_products_only=bool(voucher.product_ids or voucher.excluded_product_ids),
         expires_at=voucher.ends_at,
         status=status_value,  # type: ignore[arg-type]
         source=source,
@@ -158,6 +162,8 @@ def _serialize_store_voucher(
         store_name=store_name,
         reward_text=voucher.reward_text,
         min_subtotal=round(voucher.min_subtotal, 2),
+        max_discount=voucher.max_discount if voucher.discount_type == "percent" else None,
+        chosen_products_only=bool(voucher.product_ids or voucher.excluded_product_ids),
         expires_at=voucher.ends_at,
         claimed=claimed,
         campaign_tag=getattr(voucher, "campaign_tag", None),
@@ -242,7 +248,8 @@ def list_user_vouchers(db: Session, user: User) -> list[VoucherWalletRead]:
     for voucher in [*assigned_vouchers, *auto_vouchers]:
         voucher_map[voucher.id] = voucher
 
-    vouchers = list(voucher_map.values())
+    closed = closed_shops(db, [voucher.store_id for voucher in voucher_map.values()])
+    vouchers = [voucher for voucher in voucher_map.values() if voucher.store_id not in closed]
     if not vouchers:
         return []
 
@@ -272,6 +279,9 @@ def list_user_vouchers(db: Session, user: User) -> list[VoucherWalletRead]:
 
     payloads: list[VoucherWalletRead] = []
     for voucher in vouchers:
+        if voucher.starts_at and voucher.starts_at > now:
+            # Not usable yet, and the wallet can only call it "expired".
+            continue
         status_value = _wallet_status(
             voucher,
             now=now,
@@ -363,7 +373,7 @@ def list_store_vouchers(
     user: User | None = None,
 ) -> list[StoreVoucherRead]:
     store = db.scalar(select(Store).where(Store.id == store_id))
-    if not store:
+    if not store or closed_shops(db, [store.id]):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found.")
 
     vouchers = list(
@@ -414,18 +424,18 @@ def claim_voucher(db: Session, user: User, voucher_id: str) -> VoucherWalletRead
     overall_count, user_count = _counts_for_voucher(db, voucher.id, user.id)
     now = datetime.now(UTC)
 
-    if voucher_status(voucher, now=now, overall_count=overall_count) != "active":
+    if voucher_status(voucher, now=now, overall_count=overall_count) != "active" or closed_shops(db, [voucher.store_id]):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="That promotion is not currently available.",
         )
-    if voucher.availability == "assigned":
+    assignment = _assignment_for_user(db, voucher.id, user.id)
+    if voucher.availability == "assigned" and not assignment:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This promotion is sent directly to selected shoppers and cannot be claimed publicly.",
         )
 
-    assignment = _assignment_for_user(db, voucher.id, user.id)
     if not assignment:
         assignment = VoucherAssignment(
             voucher_id=voucher.id,
@@ -450,6 +460,27 @@ def claim_voucher(db: Session, user: User, voucher_id: str) -> VoucherWalletRead
         status_value=status_value,
         store_name=store_name,
         source=assignment.source,
+    )
+
+
+def redeem_voucher_code(db: Session, user: User, code: str) -> VoucherWalletRead:
+    """Save the voucher a shopper typed the code of, a shop's own included.
+
+    One answer for every code that can't be saved, so guessing tells nobody
+    which codes exist or are waiting for review.
+    """
+    from app.services.promotion_service import normalize_voucher_code
+
+    voucher = db.scalar(select(Voucher).where(Voucher.code == normalize_voucher_code(code)))
+    if voucher is not None:
+        overall_count, _ = _counts_for_voucher(db, voucher.id, user.id)
+        sent_to_them = _assignment_for_user(db, voucher.id, user.id) is not None
+        active = voucher_status(voucher, now=datetime.now(UTC), overall_count=overall_count) == "active"
+        if active and not closed_shops(db, [voucher.store_id]) and (voucher.availability != "assigned" or sent_to_them):
+            return claim_voucher(db, user, str(voucher.id))
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="That code isn't available. Check the spelling, or ask whoever gave it to you.",
     )
 
 
@@ -479,7 +510,19 @@ def assign_voucher_to_user(
     return assignment
 
 
+def count_unknown_code(db: Session, user: User, code: str | None) -> None:
+    from app.services.promotion_service import normalize_voucher_code
+
+    if not code:
+        return
+    # Before looking: a real code still answered to a guesser would tell it from the refused ones.
+    refuse_after_wrong_voucher_codes(user)
+    if db.scalar(select(Voucher.id).where(Voucher.code == normalize_voucher_code(code))) is None:
+        limit_wrong_voucher_code(user)
+
+
 def preview_voucher(db: Session, user: User, payload: VoucherPreviewRequest) -> VoucherPreviewRead:
+    count_unknown_code(db, user, payload.voucher_code)
     quote = build_voucher_quote(
         db,
         user,
@@ -550,6 +593,7 @@ def calculate_promotions(
 ) -> PromotionCalculateRead:
     from app.helpers.promo_audit import log_promo_applied, log_promo_rejections
 
+    count_unknown_code(db, user, payload.voucher_code)
     result = calculate_best_discount(
         db,
         user,
@@ -576,7 +620,7 @@ def calculate_promotions(
         eligible_subtotal_amount=result.eligible_subtotal_amount,
         applied_promotions=[
             AppliedPromotionRead(
-                voucher_id=uuid.UUID(promo.voucher_id),
+                voucher_id=uuid.UUID(promo.voucher_id) if promo.voucher_id else None,
                 code=promo.code,
                 title=promo.title,
                 promotion_type=promo.promotion_type,

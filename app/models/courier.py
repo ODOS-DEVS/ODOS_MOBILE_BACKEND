@@ -11,11 +11,12 @@ for courier pay would be the mistake -- not a design choice.
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
     Enum,
     Float,
@@ -27,7 +28,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -39,6 +40,12 @@ from app.core.database import Base
 if TYPE_CHECKING:
     from app.models.order import Order
     from app.models.user import User
+
+
+#: Courier.status values (operational standing, separate from the
+#: application/approval status that lives on users.courier_status).
+COURIER_ACTIVE = "active"
+COURIER_SUSPENDED = "suspended"
 
 
 class CourierStatus(str, enum.Enum):
@@ -107,6 +114,24 @@ class CourierApplication(Base):
     id_document_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     region: Mapped[str] = mapped_column(String(120), nullable=False)
     city: Mapped[str] = mapped_column(String(120), nullable=False)
+    licence_number: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    licence_document_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    licence_expires_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    vehicle_photo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Private storage keys (media_service.save_private_document_upload), never
+    # URLs: an admin reads them through an authorised stream.
+    id_front_document_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    id_back_document_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    licence_document_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    vehicle_document_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    selfie_document_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    #: The vendor invitation this application answered, when the applicant's
+    #: verified phone matched one. That is what puts them in the vendor's fleet.
+    invite_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("vendor_rider_invites.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     rejection_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reviewed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -184,9 +209,40 @@ class Courier(Base):
     location_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: As the phone reported them with the current position: degrees from
+    #: north, metres a second, metres.
+    current_heading: Mapped[float | None] = mapped_column(Float, nullable=True)
+    current_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    location_accuracy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Average delivery rating; app/services/courier_rating_service.py.
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     total_deliveries: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
+    )
+    # 'active' | 'suspended'. A suspended rider cannot go online, see the pool,
+    # claim, or be assigned -- enforced server-side in courier_controller and
+    # the admin assign path, never left to the app. A vendor removing one of
+    # its riders suspends them too ("Removed by vendor") rather than quietly
+    # turning them into an ODOS rider.
+    status: Mapped[str] = mapped_column(
+        String(12), nullable=False, default=COURIER_ACTIVE, server_default=COURIER_ACTIVE
+    )
+    suspended_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: Requests in a row that rang out unanswered. At three they go offline.
+    missed_offers: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: Send the day's earnings to MoMo without being asked.
+    auto_cashout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    #: "I'm heading home": work that way comes first until then.
+    heading_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    suspended_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -199,6 +255,9 @@ class Courier(Base):
     )
 
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
+    suspended_by_user: Mapped["User | None"] = relationship(
+        foreign_keys=[suspended_by_user_id]
+    )
     wallet: Mapped["CourierWallet | None"] = relationship(
         back_populates="courier", uselist=False
     )
@@ -258,10 +317,22 @@ class DeliveryOffer(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: Couriers this has been put to so far, as text ids; null means everyone
+    #: `vendor_id` allows. See app/services/rider_matching.py.
+    invited_courier_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: 'auto', or 'shop' when the shop asked for one particular rider.
+    requested_by: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="auto", server_default="auto"
+    )
     assigned_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    #: Invited couriers who let this ring out, each counted once.
+    missed_courier_ids: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     # Watched by the same admin-ops SLA sweep pattern that already exists for
     # delivery stage timeouts -- unclaimed past this is flagged for admin,
@@ -387,6 +458,14 @@ class CourierWalletTransaction(Base):
         nullable=True,
         index=True,
     )
+    #: The delivery a settlement paid for. One order can be carried by more
+    #: than one delivery over its life, so this -- not order_id -- is the key.
+    delivery_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("deliveries.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     kind: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
@@ -413,7 +492,17 @@ class CourierWalletTransaction(Base):
             "order_id",
             "kind",
             unique=True,
-            postgresql_where=text("order_id IS NOT NULL"),
+            postgresql_where=text("order_id IS NOT NULL AND delivery_id IS NULL"),
+        ),
+        # The guard settlement actually relies on: one credit of a kind per
+        # courier per delivery (delivery_settlement_service).
+        Index(
+            "uq_courier_wallet_tx_courier_delivery_kind",
+            "courier_id",
+            "delivery_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("delivery_id IS NOT NULL"),
         ),
         UniqueConstraint(
             "courier_id",
@@ -469,6 +558,10 @@ class CourierWithdrawalRequest(Base):
         DateTime(timezone=True), nullable=True
     )
     transfer_failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: Set when an admin marks a (manual) payout paid.
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The MoMo transaction id / reference the admin recorded when paying.
+    payout_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     reviewed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

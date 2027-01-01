@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from app.models.catalog import Store
 from app.models.service import (
     BLOCKING_BOOKING_STATUSES,
     Booking,
@@ -43,6 +44,10 @@ SLOT_STEP_MINUTES = 30
 
 class AvailabilityError(ValueError):
     """The requested time cannot be offered."""
+
+
+class TimeTakenError(AvailabilityError):
+    """Somebody else holds it. Another time will do, unlike the other refusals."""
 
 
 @dataclass(frozen=True)
@@ -104,23 +109,37 @@ def _windows_for_day(
         )
     ).all()
 
-    return [
-        (
-            datetime.combine(day, rule.start_time, tzinfo=tz),
-            datetime.combine(day, rule.end_time, tzinfo=tz),
-        )
+    # Hours that touch or overlap are one opening, or the same time is offered twice.
+    windows: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(
+        (datetime.combine(day, rule.start_time, tzinfo=tz), datetime.combine(day, rule.end_time, tzinfo=tz))
         for rule in rules
-    ]
+    ):
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+    return windows
+
+
+def works_alone(db: Session, store_id: str) -> bool:
+    return bool(db.scalar(select(Store.works_alone).where(Store.id == store_id)))
 
 
 def _busy_periods(
     db: Session, service: Service, window_start: datetime, window_end: datetime
 ) -> list[tuple[datetime, datetime]]:
-    """Time already held by bookings that block the calendar."""
+    """Time already held by bookings that block the calendar: this service's,
+    or every service's when one person does them all."""
 
+    whose = (
+        Booking.store_id == service.store_id
+        if works_alone(db, service.store_id)
+        else Booking.service_id == service.id
+    )
     rows = db.execute(
         select(Booking.scheduled_start_at, Booking.scheduled_end_at).where(
-            Booking.service_id == service.id,
+            whose,
             Booking.status.in_(BLOCKING_BOOKING_STATUSES),
             Booking.scheduled_start_at.is_not(None),
             Booking.scheduled_end_at.is_not(None),
@@ -254,6 +273,6 @@ def assert_slot_bookable(
     candidate = Slot(start_local, end_local)
     for busy_start, busy_end in _busy_periods(db, service, start_local, end_local):
         if candidate.overlaps(busy_start, busy_end):
-            raise AvailabilityError("That time has just been taken.")
+            raise TimeTakenError("That time has just been taken.")
 
     return end_local

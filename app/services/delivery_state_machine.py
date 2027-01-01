@@ -80,6 +80,22 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         frozenset({S.DELIVERY_VERIFICATION.value}),
         S.DELIVERED.value,
     ),
+    # The order side finished the package another way while the parcel was
+    # with the rider: the shopper confirmed receipt (e.g. after a photo drop),
+    # ODOS support force-delivered, or the auto-release window closed. System
+    # only -- never a rider intent -- and only once the goods were collected.
+    "confirm_received": (
+        frozenset(
+            {
+                S.PICKED_UP.value,
+                S.EN_ROUTE_TO_CUSTOMER.value,
+                S.ARRIVED_AT_CUSTOMER.value,
+                S.DELIVERY_VERIFICATION.value,
+                S.CUSTOMER_UNAVAILABLE.value,
+            }
+        ),
+        S.DELIVERED.value,
+    ),
     # --- exceptions -------------------------------------------------------
     "report_customer_unavailable": (
         frozenset({S.ARRIVED_AT_CUSTOMER.value, S.DELIVERY_VERIFICATION.value}),
@@ -120,6 +136,20 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         ),
         S.PENDING_ASSIGNMENT.value,
     ),
+    # An admin taking a delivery off a rider. Same window as `release` --
+    # before the goods are in the rider's hands -- but a different intent so
+    # the audit trail says who decided it.
+    "unassign": (
+        frozenset(
+            {
+                S.ACCEPTED.value,
+                S.EN_ROUTE_TO_PICKUP.value,
+                S.ARRIVED_AT_PICKUP.value,
+                S.PICKUP_VERIFICATION.value,
+            }
+        ),
+        S.PENDING_ASSIGNMENT.value,
+    ),
     "expire_offer": (frozenset({S.OFFERED.value}), S.PENDING_ASSIGNMENT.value),
     "cancel": (
         frozenset(
@@ -134,6 +164,23 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
         ),
         S.CANCELLED.value,
     ),
+    # The package never came back from the rider: stolen, or lost on the way. An
+    # admin says so, and the shopper is refunded (delivery_loss_service).
+    "report_lost": (
+        frozenset(
+            {
+                S.PICKED_UP.value,
+                S.EN_ROUTE_TO_CUSTOMER.value,
+                S.ARRIVED_AT_CUSTOMER.value,
+                S.DELIVERY_VERIFICATION.value,
+                S.CUSTOMER_UNAVAILABLE.value,
+                S.DELIVERY_FAILED.value,
+                S.RETURN_REQUIRED.value,
+                S.RETURNING_TO_VENDOR.value,
+            }
+        ),
+        S.DISPUTED.value,
+    ),
     "dispute": (
         frozenset({S.DELIVERY_FAILED.value, S.RETURN_REQUIRED.value, S.RETURNED.value}),
         S.DISPUTED.value,
@@ -142,7 +189,10 @@ TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
 
 #: Intents a rider may trigger from their own app. Everything else in
 #: TRANSITIONS is reachable only by the system, a vendor, or an admin.
-#: `complete_pickup` and `complete_delivery` are deliberately absent.
+#: `complete_pickup` and `complete_delivery` are deliberately absent: the only
+#: way a rider reaches them is by typing the code its holder gave them
+#: (delivery_handover_service.verify_pickup / verify_dropoff), which applies
+#: them server-side after a constant-time match.
 COURIER_INTENTS: frozenset[str] = frozenset(
     {
         "start_pickup",
@@ -223,6 +273,13 @@ def apply_transition(
     previous = delivery.status
     delivery.status = next_status
 
+    if intent in {"release", "unassign"}:
+        # The next rider starts their own clock. Left in place, these made the
+        # next rider late on arrival, and a position they had before accepting
+        # look like one from this delivery.
+        delivery.accepted_at = None
+        delivery.arrived_at_pickup_at = None
+
     stamp = _STAMPS.get(next_status)
     if stamp and getattr(delivery, stamp, None) is None:
         setattr(delivery, stamp, datetime.now(UTC))
@@ -238,4 +295,9 @@ def apply_transition(
             context=context,
         )
     )
+    # Published only once the caller's transaction commits (see
+    # delivery_realtime); never fails the move itself.
+    from app.services.delivery_realtime import queue_status_changed
+
+    queue_status_changed(db, delivery, previous, next_status)
     return delivery

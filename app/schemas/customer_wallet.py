@@ -5,10 +5,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.order import OrderCreate, OrderRead
+from app.services.finance_math import MAX_AMOUNT
 
 
 class CustomerWalletTopUpCreate(BaseModel):
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_AMOUNT, allow_inf_nan=False)
     payment_type: Literal["card", "momo"] | None = None
     payment_label: str | None = Field(default=None, max_length=120)
     payment_network: str | None = Field(default=None, max_length=60)

@@ -8,8 +8,8 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session, aliased
 
 from app.models import (
     MerchandisingCampaign,
@@ -213,6 +213,43 @@ def create_vendor_campaign(
     }
 
 
+def _created_by(store: Store):
+    """Campaigns this shop made itself.
+
+    ODOS links shops to its own campaigns the same way, and being featured in one is no
+    right to read or rewrite it. Older rows don't say who made them, but a shop's own
+    are linked to it alone.
+    """
+    others = aliased(MerchandisingCampaignStore)
+    return (
+        select(MerchandisingCampaign)
+        .join(
+            MerchandisingCampaignStore,
+            MerchandisingCampaign.id == MerchandisingCampaignStore.campaign_id,
+        )
+        .where(
+            MerchandisingCampaignStore.store_id == store.id,
+            MerchandisingCampaign.made_by_odos.is_(False),
+            MerchandisingCampaign.allow_vendor_opt_in.is_(False),
+            MerchandisingCampaign.include_entire_marketplace.is_(False),
+            ~exists().where(
+                others.campaign_id == MerchandisingCampaign.id, others.store_id != store.id
+            ),
+        )
+    )
+
+
+def _own_campaign(db: Session, store: Store, campaign_id: str) -> MerchandisingCampaign:
+    try:
+        key = uuid.UUID(campaign_id)
+    except ValueError:
+        key = None
+    campaign = key and db.scalar(_created_by(store).where(MerchandisingCampaign.id == key))
+    if not campaign:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
+    return campaign
+
+
 def list_vendor_campaigns(
     db: Session,
     vendor_user: User,
@@ -223,15 +260,8 @@ def list_vendor_campaigns(
     """
     store = get_vendor_store(db, vendor_user)
 
-    # Get campaigns assigned to this vendor's store
     campaigns = db.scalars(
-        select(MerchandisingCampaign)
-        .join(
-            MerchandisingCampaignStore,
-            MerchandisingCampaign.id == MerchandisingCampaignStore.campaign_id,
-        )
-        .where(MerchandisingCampaignStore.store_id == store.id)
-        .order_by(MerchandisingCampaign.created_at.desc())
+        _created_by(store).order_by(MerchandisingCampaign.created_at.desc())
     ).all()
 
     now = datetime.now(UTC)
@@ -261,23 +291,7 @@ def get_vendor_campaign(
     """
     store = get_vendor_store(db, vendor_user)
 
-    campaign = db.scalar(
-        select(MerchandisingCampaign)
-        .join(
-            MerchandisingCampaignStore,
-            MerchandisingCampaign.id == MerchandisingCampaignStore.campaign_id,
-        )
-        .where(
-            MerchandisingCampaign.id == campaign_id,
-            MerchandisingCampaignStore.store_id == store.id,  # Security check
-        )
-    )
-
-    if not campaign:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Campaign not found or does not belong to your store.",
-        )
+    campaign = _own_campaign(db, store, campaign_id)
 
     now = datetime.now(UTC)
     return {
@@ -309,23 +323,7 @@ def update_vendor_campaign(
     """
     store = get_vendor_store(db, vendor_user)
 
-    campaign = db.scalar(
-        select(MerchandisingCampaign)
-        .join(
-            MerchandisingCampaignStore,
-            MerchandisingCampaign.id == MerchandisingCampaignStore.campaign_id,
-        )
-        .where(
-            MerchandisingCampaign.id == campaign_id,
-            MerchandisingCampaignStore.store_id == store.id,  # Security check
-        )
-    )
-
-    if not campaign:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Campaign not found.",
-        )
+    campaign = _own_campaign(db, store, campaign_id)
 
     # Only allow editing draft campaigns
     if campaign.status != "draft":

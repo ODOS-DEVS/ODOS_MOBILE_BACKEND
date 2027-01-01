@@ -228,7 +228,7 @@ def execute_assistant_tool(
                 "tracking_eta": order.tracking_eta,
                 "delivery_method": order.delivery_method,
                 "address": {
-                    "street": order.address_street,
+                    "street": order.address_line,
                     "city": order.address_city,
                     "region": order.address_region,
                 },

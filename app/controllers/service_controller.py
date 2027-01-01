@@ -15,13 +15,15 @@ module translates between HTTP and the engines that own them.
 
 from __future__ import annotations
 
+import calendar
 import re
 import secrets
 import uuid
+from collections import Counter
 from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -45,11 +47,15 @@ from app.models.service import (
     ServiceQuotationAttachment,
     ServiceReview,
 )
+from app.schemas.service import AvailabilityRuleRead
+from app.services.image_host_policy import own_picture
 from app.services.media_service import (
     remove_media_file,
     save_chat_attachment_upload,
     save_image_uploads,
 )
+from app.services.money_text import cedis
+from app.services.safety_service import block_state, blocked_by, require_can_message
 from app.services.service_availability import AvailabilityError, available_slots
 from app.services.service_booking_service import (
     BookingError,
@@ -62,7 +68,7 @@ from app.services.service_booking_service import (
     is_idempotency_collision,
     record_status_change,
 )
-from app.services.service_booking_state import BookingTransitionError
+from app.services.service_booking_state import TERMINAL_STATUSES, BookingTransitionError
 from app.services.service_disputes import (
     DisputeError,
     attach_evidence,
@@ -79,13 +85,19 @@ from app.services.service_escrow import (
 )
 from app.services.service_notifications import (
     notify_booking_accepted,
+    notify_booking_accepted_free,
     notify_booking_cancelled,
     notify_booking_declined,
     notify_booking_requested,
     notify_dispute_raised,
     notify_dispute_response,
+    notify_dispute_withdrawn,
+    notify_free_booking,
     notify_funds_released,
+    notify_quotation_declined,
+    notify_service_review,
     notify_work_completed,
+    notify_work_started,
 )
 from app.services.service_pricing import AddonSelection, PricingError, quote_booking
 from app.services.service_quotation_service import (
@@ -367,7 +379,8 @@ def get_service_slots(
         quote = quote_booking(
             service,
             package_id=package_id,
-            addons=[AddonSelection(addon_id=a, quantity=1) for a in (addon_ids or [])],
+            # An extra taken twice is sent twice: its time counts twice too.
+            addons=[AddonSelection(addon_id=a, quantity=n) for a, n in Counter(addon_ids or []).items()],
             hours=hours,
         )
     except PricingError as exc:
@@ -404,6 +417,28 @@ def quote_service(db: Session, service_id: str, payload) -> object:
 # Customer bookings
 # --------------------------------------------------------------------------
 
+def _assert_provider_open(db: Session, service: Service, customer: User) -> None:
+    """New work can be asked for: not on vacation, and neither side has blocked the other."""
+    store = service.store
+    if store.is_on_vacation:
+        raise _bad_request("This provider is on vacation and isn't taking bookings right now.")
+    if store.vendor_user_id is None:
+        return
+    state = block_state(db, customer.id, store.vendor_user_id)
+    if not state.can_message:
+        raise _forbidden(
+            "You blocked this shop. Unblock them to ask for work."
+            if state.my_block_id
+            else "This provider isn't taking new work from you."
+        )
+
+
+def _assert_day_ahead(day: date | None) -> None:
+    # Accra keeps UTC all year.
+    if day is not None and day < datetime.now(UTC).date():
+        raise _bad_request("Pick a day from today on.")
+
+
 def create_customer_booking(
     db: Session, service_id: str, payload, current_user: User
 ) -> Booking:
@@ -419,6 +454,9 @@ def create_customer_booking(
     )
     if existing is not None:
         return existing
+
+    _assert_provider_open(db, service, current_user)
+    _assert_day_ahead(payload.preferred_date)
 
     request = BookingRequest(
         service_id=service.id,
@@ -474,6 +512,9 @@ def create_customer_booking(
     # a notification outage must never undo someone's booking.
     if booking.status == "pending_provider":
         notify_booking_requested(db, booking)
+        db.commit()
+    elif booking.status == "confirmed":
+        notify_free_booking(db, booking)
         db.commit()
 
     return booking
@@ -583,6 +624,9 @@ def transition_booking(
             actor_user_id=current_user.id,
             note=payload.note,
         )
+    except SlotTakenError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except BookingTransitionError as exc:
         raise _bad_request(str(exc)) from exc
 
@@ -623,6 +667,10 @@ def _announce_transition(db: Session, booking: Booking, *, actor_role: str) -> N
     status_value = booking.status
     if status_value == "pending_payment":
         notify_booking_accepted(db, booking)
+    elif status_value == "confirmed":
+        notify_booking_accepted_free(db, booking)
+    elif status_value == "in_progress":
+        notify_work_started(db, booking)
     elif status_value == "declined":
         notify_booking_declined(db, booking)
     elif status_value == "completed":
@@ -643,10 +691,10 @@ def _provider_store(db: Session, user: User, store_id: str | None = None) -> Sto
         stmt = stmt.where(Store.id == store_id)
     store = db.scalar(stmt)
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
     if not (store.offerings or []) or "services" not in (store.offerings or []):
         raise _forbidden(
-            "Turn on services for your store before publishing a service."
+            "Turn on services for your shop before publishing a service."
         )
     return store
 
@@ -787,7 +835,7 @@ def enable_provider_services(db: Session, current_user: User) -> dict:
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
 
     offerings = list(store.offerings or [])
     if "services" not in offerings:
@@ -817,7 +865,7 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
 
     store = db.scalar(select(Store).where(Store.vendor_user_id == current_user.id))
     if store is None:
-        raise _forbidden("You do not manage a store.")
+        raise _forbidden("You don't have a shop yet.")
 
     if "services" not in (store.offerings or []):
         raise _bad_request("Switch services on for your shop before applying.")
@@ -855,7 +903,7 @@ def submit_provider_application(db: Session, payload, current_user: User) -> dic
     store.provider_service_areas = payload.service_areas
     store.provider_location_modes = payload.location_modes
     store.provider_credentials = payload.credentials
-    store.provider_portfolio_urls = payload.portfolio_urls
+    store.provider_portfolio_urls = [url for url in payload.portfolio_urls if own_picture(url)]
 
     store.provider_applied_at = datetime.now(UTC)
     store.provider_rejection_reason = None
@@ -1344,16 +1392,36 @@ def list_provider_bookings(
     db: Session, current_user: User, *, status_filter: str | None = None, limit: int = 50
 ) -> list[Booking]:
     store = _provider_store(db, current_user)
+    closed = Booking.status.in_(TERMINAL_STATUSES)
     stmt = (
         select(Booking)
         .where(Booking.store_id == store.id)
         .options(selectinload(Booking.addons), selectinload(Booking.service))
-        .order_by(Booking.scheduled_start_at.asc().nulls_last(), Booking.created_at.desc())
+        # What is still open comes first, soonest first, so a long history never pushes
+        # a new request off the end of the list.
+        .order_by(
+            closed.asc(),
+            case((closed.is_(False), Booking.scheduled_start_at)).asc().nulls_last(),
+            Booking.scheduled_start_at.desc().nulls_last(),
+            Booking.created_at.desc(),
+        )
         .limit(min(limit, 200))
     )
     if status_filter:
         stmt = stmt.where(Booking.status == status_filter)
     return list(db.scalars(stmt))
+
+
+def get_working_style(db: Session, current_user: User) -> Store:
+    return _provider_store(db, current_user)
+
+
+def set_working_style(db: Session, works_alone: bool, current_user: User) -> Store:
+    """One person, or a team. Bookings already made stay as they are."""
+    store = _provider_store(db, current_user)
+    store.works_alone = works_alone
+    db.commit()
+    return store
 
 
 def list_availability_rules(
@@ -1381,7 +1449,7 @@ def list_availability_rules(
 
 def replace_availability_rules(
     db: Session, service_id: str, rules, current_user: User
-) -> list[ServiceAvailabilityRule]:
+) -> list[AvailabilityRuleRead]:
     """Replace the weekly pattern wholesale.
 
     A whole-week replace rather than per-row edits: the client always holds
@@ -1389,7 +1457,13 @@ def replace_availability_rules(
     a provider is open on a day they closed.
     """
 
-    service = _owned_service(db, service_id, current_user)
+    by_day = sorted(rules, key=lambda rule: (rule.weekday, rule.start_time))
+    for before, after in zip(by_day, by_day[1:], strict=False):
+        if before.weekday == after.weekday and after.start_time < before.end_time:
+            raise _bad_request(f"Two of your {calendar.day_name[after.weekday]} times overlap.")
+
+    # Locked, or two saves at once both write a whole week.
+    service = _owned_service(db, service_id, current_user, lock=True)
 
     db.query(ServiceAvailabilityRule).filter(
         ServiceAvailabilityRule.service_id == service.id
@@ -1406,8 +1480,11 @@ def replace_availability_rules(
         db.add(row)
         created.append(row)
 
+    # Read before the commit: another save may replace these rows straight after it.
+    db.flush()
+    saved = [AvailabilityRuleRead.model_validate(row) for row in created]
     db.commit()
-    return created
+    return saved
 
 
 def add_availability_exception(
@@ -1416,6 +1493,8 @@ def add_availability_exception(
     store = _provider_store(db, current_user)
     if payload.service_id:
         _owned_service(db, payload.service_id, current_user)
+    # One answer for a day. The unique key doesn't cover a day set for every service.
+    db.execute(select(Store.id).where(Store.id == store.id).with_for_update())
 
     existing = db.scalar(
         select(ServiceAvailabilityException).where(
@@ -1439,16 +1518,63 @@ def add_availability_exception(
     return row
 
 
+def list_availability_exceptions(
+    db: Session, service_id: str, current_user: User
+) -> list[ServiceAvailabilityException]:
+    """The days from today on that differ from this service's normal week,
+    those set for the whole store included."""
+    service = _owned_service(db, service_id, current_user)
+    return list(
+        db.scalars(
+            select(ServiceAvailabilityException)
+            .where(
+                ServiceAvailabilityException.store_id == service.store_id,
+                or_(
+                    ServiceAvailabilityException.service_id == service.id,
+                    ServiceAvailabilityException.service_id.is_(None),
+                ),
+                # Accra keeps UTC all year.
+                ServiceAvailabilityException.exception_date >= datetime.now(UTC).date(),
+            )
+            .order_by(ServiceAvailabilityException.exception_date)
+        ).all()
+    )
+
+
+def remove_availability_exception(db: Session, exception_id: uuid.UUID, current_user: User) -> None:
+    store = _provider_store(db, current_user)
+    row = db.get(ServiceAvailabilityException, exception_id)
+    if row is None or row.store_id != store.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That day was not found.")
+    db.delete(row)
+    db.commit()
+
+
 # --------------------------------------------------------------------------
 # Reviews
 # --------------------------------------------------------------------------
+
+def recompute_service_review_metrics(db: Session, service_id: str) -> None:
+    # Recompute from the table rather than nudging a running average, which
+    # drifts as reviews are hidden by moderation.
+    aggregate = db.execute(
+        select(func.avg(ServiceReview.rating), func.count(ServiceReview.id)).where(
+            ServiceReview.service_id == service_id,
+            ServiceReview.status == "published",
+        )
+    ).one()
+    service = db.get(Service, service_id)
+    if service is not None:
+        service.rating = float(aggregate[0]) if aggregate[0] is not None else None
+        service.review_count = int(aggregate[1] or 0)
+
 
 def create_service_review(
     db: Session, booking_id: uuid.UUID, payload, current_user: User
 ) -> ServiceReview:
     """Only the customer, only once, only after the work is done."""
 
-    booking = db.get(Booking, booking_id)
+    booking = db.get(Booking, booking_id, with_for_update=True)
     if booking is None or booking.customer_user_id != current_user.id:
         raise _not_found("Booking not found.")
     if booking.status != "completed":
@@ -1468,19 +1594,10 @@ def create_service_review(
     db.add(review)
     db.flush()
 
-    # Recompute from the table rather than nudging a running average, which
-    # drifts as reviews are hidden by moderation.
-    aggregate = db.execute(
-        select(func.avg(ServiceReview.rating), func.count(ServiceReview.id)).where(
-            ServiceReview.service_id == booking.service_id,
-            ServiceReview.status == "published",
-        )
-    ).one()
-    service = db.get(Service, booking.service_id)
-    if service is not None:
-        service.rating = float(aggregate[0]) if aggregate[0] is not None else None
-        service.review_count = int(aggregate[1] or 0)
+    recompute_service_review_metrics(db, booking.service_id)
 
+    db.commit()
+    notify_service_review(db, booking, rating=review.rating)
     db.commit()
     db.refresh(review)
     return review
@@ -1803,6 +1920,8 @@ def withdraw_booking_dispute(
         )
 
     db.commit()
+    notify_dispute_withdrawn(db, booking, reference=dispute.reference)
+    db.commit()
     db.refresh(dispute)
     return dispute
 
@@ -1812,9 +1931,12 @@ def withdraw_booking_dispute(
 # --------------------------------------------------------------------------
 
 def _load_quotation_for(
-    db: Session, quotation_id: uuid.UUID, user: User
+    db: Session, quotation_id: uuid.UUID, user: User, *, lock: bool = False
 ) -> tuple[ServiceQuotation, str]:
-    quotation = db.get(ServiceQuotation, quotation_id)
+    """`lock=True` for anything that changes the thread, so two answers at once take turns."""
+    quotation = db.get(
+        ServiceQuotation, quotation_id, with_for_update=lock or None, populate_existing=lock
+    )
     if quotation is None:
         raise _not_found("Quotation not found.")
 
@@ -1844,6 +1966,14 @@ MAX_QUOTATION_ATTACHMENTS = 12
 #: accepted, declined or expired, the thread is a record of what was agreed
 #: and nothing more should be added to it.
 _OPEN_QUOTATION_STATUSES = frozenset({"requested", "sent"})
+
+
+def _assert_can_write_on(db: Session, quotation: ServiceQuotation, role: str, user: User) -> None:
+    """A blocked person can't reach the other side through a quote either."""
+    store = db.get(Store, quotation.store_id)
+    other = store.vendor_user_id if role == "customer" and store else quotation.customer_user_id
+    if other is not None:
+        require_can_message(db, user.id, other)
 
 
 async def add_quotation_attachments(
@@ -1876,6 +2006,7 @@ async def add_quotation_attachments(
         raise _bad_request(
             "This quotation is closed, so files can no longer be added to it."
         )
+    _assert_can_write_on(db, quotation, actor_role, current_user)
 
     existing = len(quotation.attachments or [])
     room = MAX_QUOTATION_ATTACHMENTS - existing
@@ -1948,6 +2079,10 @@ def create_quotation_request(
     db: Session, service_id: str, payload, current_user: User
 ) -> ServiceQuotation:
     service = get_public_service(db, service_id)
+    if service.store.vendor_user_id == current_user.id:
+        raise _bad_request("This is your own service, so there is nobody to ask for a price.")
+    _assert_provider_open(db, service, current_user)
+    _assert_day_ahead(payload.preferred_date)
     try:
         quotation = request_quotation(
             db,
@@ -2014,11 +2149,12 @@ def list_provider_quotations(
 def send_provider_quotation(
     db: Session, quotation_id: uuid.UUID, payload, current_user: User
 ) -> ServiceQuotation:
-    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
+    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user, lock=True)
     # Provider only. An administrator is not a party to the deal (see
     # `counter_quotation`); letting staff set the price was a SEC-001 gap.
     if actor_role != "provider":
         raise _forbidden("Only the provider can quote on this request.")
+    require_can_message(db, current_user.id, quotation.customer_user_id)
 
     try:
         send_quotation(
@@ -2028,6 +2164,7 @@ def send_provider_quotation(
             message=payload.message,
             estimated_duration_minutes=payload.estimated_duration_minutes,
             validity_days=payload.validity_days,
+            user_id=current_user.id,
         )
     except QuotationError as exc:
         raise _bad_request(str(exc)) from exc
@@ -2053,10 +2190,11 @@ def counter_quotation(
     An administrator may read a quotation but not bid in it: they are not a
     party to the deal, and a price nobody in it proposed is not an agreement.
     """
-    quotation, role = _load_quotation_for(db, quotation_id, current_user)
+    quotation, role = _load_quotation_for(db, quotation_id, current_user, lock=True)
 
     if role not in ("customer", "provider"):
         raise _forbidden("Only the customer or the provider can make an offer.")
+    _assert_can_write_on(db, quotation, role, current_user)
 
     try:
         place_offer(
@@ -2097,7 +2235,7 @@ def accept_customer_quotation(
 ) -> Booking:
     """Accepting raises a booking at the quoted price, awaiting payment."""
 
-    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
+    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user, lock=True)
     if actor_role not in ("customer", "provider"):
         raise _forbidden("Only the customer or the provider can accept.")
 
@@ -2106,8 +2244,15 @@ def accept_customer_quotation(
     # their own: that would turn "I'll do it for GH₵1,150" into a sale the
     # other party never agreed to.
     if not can_accept(quotation, actor_role=actor_role):
+        if quotation.status == "sent" and quotation.expires_at and quotation.expires_at <= datetime.now(UTC):
+            raise _bad_request("This quotation has expired. Ask for a new one.")
         raise _bad_request(
             "There is nothing of theirs to accept. Wait for their reply, or change your offer."
+        )
+    if payload.amount is not None and quotation.quoted_amount != payload.amount:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"The price has changed to {cedis(quotation.quoted_amount)}. Check it, then accept again.",
         )
 
     from sqlalchemy.exc import IntegrityError as _IntegrityError
@@ -2123,6 +2268,9 @@ def accept_customer_quotation(
             customer_note=payload.customer_note,
         )
         db.commit()
+    except SlotTakenError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except QuotationError as exc:
         db.rollback()
         raise _bad_request(str(exc)) from exc
@@ -2143,7 +2291,7 @@ def accept_customer_quotation(
 def decline_customer_quotation(
     db: Session, quotation_id: uuid.UUID, current_user: User
 ) -> ServiceQuotation:
-    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user)
+    quotation, actor_role = _load_quotation_for(db, quotation_id, current_user, lock=True)
     if actor_role not in ("customer", "provider"):
         raise _forbidden("You cannot close this quotation.")
 
@@ -2152,6 +2300,8 @@ def decline_customer_quotation(
     except QuotationError as exc:
         raise _bad_request(str(exc)) from exc
 
+    db.commit()
+    notify_quotation_declined(db, quotation, by_role=actor_role)
     db.commit()
     db.refresh(quotation)
     return quotation
@@ -2204,7 +2354,7 @@ def create_team_member(db: Session, payload, user: User) -> ProviderTeamMember:
         role_title=payload.role_title,
         phone_number=payload.phone_number,
         email=payload.email,
-        avatar_url=payload.avatar_url,
+        avatar_url=own_picture(payload.avatar_url),
         specialties=payload.specialties or None,
         is_public=payload.is_public,
         is_active=payload.is_active,
@@ -2222,7 +2372,7 @@ def update_team_member(db: Session, member_id: str, payload, user: User) -> Prov
     member.role_title = payload.role_title
     member.phone_number = payload.phone_number
     member.email = payload.email
-    member.avatar_url = payload.avatar_url
+    member.avatar_url = own_picture(payload.avatar_url)
     member.specialties = payload.specialties or None
     member.is_public = payload.is_public
     member.is_active = payload.is_active
@@ -2314,6 +2464,7 @@ def list_service_reviews(
     *,
     limit: int = 10,
     offset: int = 0,
+    viewer: User | None = None,
 ) -> dict:
     """Published reviews for one listing, newest first.
 
@@ -2340,6 +2491,8 @@ def list_service_reviews(
         ServiceReview.service_id == service.id,
         ServiceReview.status == "published",
     )
+    if viewer is not None:
+        base = base.where(ServiceReview.customer_user_id.not_in(blocked_by(viewer.id)))
     total = int(
         db.scalar(select(func.count()).select_from(base.order_by(None).subquery())) or 0
     )

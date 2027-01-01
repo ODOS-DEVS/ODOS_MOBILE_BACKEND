@@ -109,8 +109,8 @@ def get_home_feed(db: Session, user: User | None) -> dict:
                 UserBehaviorEvent.event_type == "product_view",
                 UserBehaviorEvent.created_at >= datetime.now(UTC) - timedelta(days=30),
             )
-            .distinct()
-            .order_by(UserBehaviorEvent.created_at.desc())
+            .group_by(UserBehaviorEvent.product_id)
+            .order_by(func.max(UserBehaviorEvent.created_at).desc())
             .limit(6)
         ).scalars().all()
 

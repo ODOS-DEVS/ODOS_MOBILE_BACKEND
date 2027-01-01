@@ -10,7 +10,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import HTTPException, Request, status
 from fastapi.responses import HTMLResponse
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.customer_wallet_controller import reconcile_wallet_topup_by_reference
@@ -68,6 +69,9 @@ from app.services.kutanapay_service import (
     verify_webhook_signature as verify_kutanapay_signature,
 )
 from app.services.money_text import cedis
+from app.services.negotiation_service import give_back_agreements, retake_agreements_for_paid_order
+from app.services.order_expiry_service import lapse_unpaid_order
+from app.services.order_state_service import ORDER_PENDING_PAYMENT, SETTLED_PAYMENT_STATUSES
 from app.services.paystack_service import (
     initialize_transaction,
     verify_transaction,
@@ -205,20 +209,40 @@ def _format_gateway_response(gateway_response: str | None) -> str | None:
     return f"{cleaned}."
 
 
+#: What a provider's bare status word means to the person who was paying. KutanaPay
+#: answers with nothing but the word, and "failed." is not an explanation.
+_STATUS_WORD_MESSAGES = {
+    **dict.fromkeys(
+        ("failed", "rejected", "declined", "reversed"),
+        "Your payment didn't go through, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("cancelled", "canceled", "abandoned"),
+        "The payment was cancelled, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("expired", "timeout"),
+        "The payment wasn't approved in time, and you haven't been charged.",
+    ),
+    **dict.fromkeys(
+        ("pending", "processing", "created", "ongoing", "queued"),
+        "We're still waiting for this payment to be confirmed.",
+    ),
+}
+
+
 def _unsuccessful_payment_message(
     *,
     payment_status: str,
     gateway_response: str | None,
 ) -> str:
-    formatted_gateway_response = _format_gateway_response(gateway_response)
-    if payment_status == "cancelled":
-        return formatted_gateway_response or "Payment was cancelled before completion."
-    if payment_status == "pending":
-        return (
-            formatted_gateway_response
-            or "We're still waiting for Paystack to finish confirming this payment."
-        )
-    return formatted_gateway_response or "This payment did not complete successfully."
+    """The provider's own explanation when it gave one, otherwise ours."""
+    said = _format_gateway_response(gateway_response)
+    if said:
+        return _STATUS_WORD_MESSAGES.get(said.rstrip(".").strip().lower(), said)
+    if payment_status in {"cancelled", "pending"}:
+        return _STATUS_WORD_MESSAGES[payment_status]
+    return _STATUS_WORD_MESSAGES["failed"]
 
 
 #: An order in one of these states was closed before its payment landed.
@@ -233,6 +257,8 @@ def _why_order_cannot_be_fulfilled(db: Session, order: Order) -> tuple[str, str]
     * A seller suspended after the order was placed (BIZ-020 reopen). The
       shopper could still pay the open checkout; the order then went to
       processing and the locked-out vendor was alerted to ship it.
+    * An agreed price given back when this payment looked failed, and since used
+      to pay for another order.
     * An order placed before stock reservations existed, whose stock has since
       sold out (BIZ-004 legacy path). Activation raised 409 after the capture
       and the order stuck in pending with the money taken and no refund.
@@ -246,6 +272,9 @@ def _why_order_cannot_be_fulfilled(db: Session, order: Order) -> tuple[str, str]
     from app.services.order_reservation_service import take_inventory_for_legacy_paid_order
 
     vendor_ids = {item.vendor_user_id for item in order.items if item.vendor_user_id}
+    if not retake_agreements_for_paid_order(db, order):
+        return ("price_already_used", "its agreed price had already paid for another order")
+
     if vendor_ids:
         suspended = db.scalar(
             select(User.id)
@@ -359,6 +388,41 @@ def _refund_payment_for_closed_order(
     )
 
 
+def _lock_order(db: Session, order: Order) -> Order:
+    """The order with its row held and read again.
+
+    The webhook and the client's own verify call routinely arrive together —
+    the app calls verify the moment Paystack returns, which is roughly when
+    the webhook fires. Whichever comes second has to see what the first did,
+    or it settles the payment twice, or marks a paid order failed.
+
+    populate_existing is required: SQLAlchemy would otherwise hand back the
+    already-loaded instance from the identity map, so the lock would be held
+    while payment_status was still read from a stale in-memory value.
+    """
+    return (
+        db.scalar(
+            select(Order)
+            .where(Order.id == order.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        or order
+    )
+
+
+def _already_settled(
+    db: Session, order: Order, payment_transaction: PaymentTransaction
+) -> PaymentVerificationRead:
+    """Nothing the gateway says later reopens an order whose money already came in."""
+    db.commit()
+    db.refresh(order)
+    db.refresh(payment_transaction)
+    return _serialize_payment_verification(
+        order, payment_transaction, provider_status="success", message="Payment confirmed successfully."
+    )
+
+
 def _apply_successful_payment(
     db: Session,
     payment_transaction: PaymentTransaction,
@@ -371,26 +435,9 @@ def _apply_successful_payment(
             detail="We couldn't load the order tied to this payment.",
         )
 
-    # Serialize concurrent confirmations of the same payment.
-    #
-    # The webhook and the client's own verify call routinely arrive together —
-    # the app calls verify the moment Paystack returns, which is roughly when
-    # the webhook fires. Without this lock both read payment_status as not-paid,
-    # both proceed, and the second collection is stopped only by the ledger's
-    # (payment_transaction_id, kind) unique constraint. The money stays correct,
-    # but the caller gets a 500 and Paystack retries an event that was fine.
-    #
-    # populate_existing is required: SQLAlchemy would otherwise hand back the
-    # already-loaded instance from the identity map, so the lock would be held
-    # while payment_status was still read from a stale in-memory value.
-    locked_order = db.scalar(
-        select(Order)
-        .where(Order.id == order.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if locked_order is not None:
-        order = locked_order
+    order = _lock_order(db, order)
+    if order.payment_status in SETTLED_PAYMENT_STATUSES:
+        return _already_settled(db, order, payment_transaction)
 
     now = datetime.now(UTC)
     paid_at = provider_payload.get("paid_at") or provider_payload.get("created_at")
@@ -413,47 +460,38 @@ def _apply_successful_payment(
     payment_transaction.verified_at = now
     payment_transaction.last_checked_at = now
 
-    first_time_payment = order.payment_status != "paid"
-    if first_time_payment and (order.status or "").lower() in _CLOSED_BEFORE_PAYMENT:
+    if (order.status or "").lower() in _CLOSED_BEFORE_PAYMENT:
         return _refund_payment_for_closed_order(db, order, payment_transaction)
-    if first_time_payment:
-        blocker = _why_order_cannot_be_fulfilled(db, order)
-        if blocker is not None:
-            reason_code, reason = blocker
-            _close_unfulfillable_order(db, order, reason_code=reason_code, reason=reason)
-            return _refund_payment_for_closed_order(db, order, payment_transaction, reason=reason)
-    if first_time_payment:
-        payment_event = activate_order_after_payment(db, order.user, order)
-        order.payment_reference = payment_transaction.reference
-        order.payment_provider = payment_transaction.provider
-        order.payment_status = "paid"
-        order.paid_at = payment_transaction.paid_at
-        record_payment_collection(
-            db,
-            order,
-            payment_transaction,
-            processor_fee_amount=amount_from_subunit(payment_transaction.processor_fee_subunit),
-        )
-        db.commit()
-        db.refresh(order)
-        _dispatch_order_push(
-            user=order.user,
-            title="Payment confirmed",
-            body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
-            order=order,
-            notification_event=payment_event,
-        )
-        db.commit()
-        db.refresh(order)
-        _broadcast_order_realtime(db, order)
-        _dispatch_vendor_new_order_alerts(db, order)
-        db.commit()
-    else:
-        # Already confirmed by whichever caller got here first. Committing the
-        # provider-metadata refresh above is enough; re-running collection would
-        # be caught by a constraint, which is not how a duplicate should surface.
-        db.commit()
-        db.refresh(order)
+    blocker = _why_order_cannot_be_fulfilled(db, order)
+    if blocker is not None:
+        reason_code, reason = blocker
+        _close_unfulfillable_order(db, order, reason_code=reason_code, reason=reason)
+        return _refund_payment_for_closed_order(db, order, payment_transaction, reason=reason)
+    payment_event = activate_order_after_payment(db, order.user, order)
+    order.payment_reference = payment_transaction.reference
+    order.payment_provider = payment_transaction.provider
+    order.payment_status = "paid"
+    order.paid_at = payment_transaction.paid_at
+    record_payment_collection(
+        db,
+        order,
+        payment_transaction,
+        processor_fee_amount=amount_from_subunit(payment_transaction.processor_fee_subunit),
+    )
+    db.commit()
+    db.refresh(order)
+    _dispatch_order_push(
+        user=order.user,
+        title="Payment confirmed",
+        body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
+        order=order,
+        notification_event=payment_event,
+    )
+    db.commit()
+    db.refresh(order)
+    _broadcast_order_realtime(db, order)
+    _dispatch_vendor_new_order_alerts(db, order)
+    db.commit()
 
     return _serialize_payment_verification(
         order,
@@ -480,6 +518,9 @@ def _reconcile_payment_transaction(
     currency = str(provider_payload.get("currency") or payment_transaction.currency).upper()
     now = datetime.now(UTC)
 
+    order = _lock_order(db, order)
+    if order.payment_status in SETTLED_PAYMENT_STATUSES:
+        return _already_settled(db, order, payment_transaction)
     payment_transaction.raw_response = provider_payload
     payment_transaction.last_checked_at = now
 
@@ -553,12 +594,19 @@ def _release_agreements(db: Session, order) -> None:
     smaller harm than a 500 on top of a declined card.
     """
     try:
-        from app.services.negotiation_service import release_agreements_for_unpaid_order
-
-        release_agreements_for_unpaid_order(db, order)
+        give_back_agreements(db, order)
     except Exception:
         logger.warning(
             "Could not release negotiated agreements for order %s", order.id, exc_info=True
+        )
+
+
+def _refuse_free_order(order: Order) -> None:
+    """No gateway takes a payment of nothing, so the wallet places these."""
+    if amount_to_subunit(order.total_amount) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="There is nothing to pay on this order. Choose your ODOS wallet to place it.",
         )
 
 
@@ -701,6 +749,7 @@ def create_checkout_session(
         payment_provider="paystack",
         payment_reference=reference,
     )
+    _refuse_free_order(order)
     app_callback_url = _append_query_params(
         client_return_url(payload.callback_url, "odosmobileexpo://payments/return"),
         orderId=str(order.id),
@@ -993,50 +1042,37 @@ def handle_paystack_webhook(
     ).hexdigest()
     event_digest = hashlib.sha256(raw_body).hexdigest()
 
-    # A semantic match only counts once the earlier delivery was actually
-    # processed. A previous attempt that failed mid-flight must be allowed to
-    # run again, which is the whole point of the provider retrying.
-    existing_event = db.scalar(
-        select(PaymentWebhookEvent).where(
-            or_(
-                PaymentWebhookEvent.event_digest == event_digest,
-                and_(
-                    PaymentWebhookEvent.event_digest == semantic_digest,
-                    PaymentWebhookEvent.processing_status == "processed",
-                ),
-            )
+    # Only a delivery that was processed counts as seen. One that failed
+    # mid-flight must be allowed to run again, which is the whole point of the
+    # provider retrying.
+    digests = (event_digest, semantic_digest)
+    if db.scalar(
+        select(PaymentWebhookEvent.id).where(
+            PaymentWebhookEvent.event_digest.in_(digests),
+            PaymentWebhookEvent.processing_status == "processed",
         )
-    )
-    if existing_event:
+    ):
         return {"received": True}
 
-    webhook_event = PaymentWebhookEvent(
-        provider="paystack",
-        event_type=event_type,
-        event_digest=event_digest,
-        reference=reference,
-        signature=signature,
-        payload=payload,
-    )
-    db.add(webhook_event)
-
-    # The semantic key is recorded as its own row so a later, differently-encoded
-    # delivery of the same event matches it. Kept as a separate row rather than a
-    # new column so the existing unique index on event_digest does the enforcing.
-    if provider_event_id is not None and semantic_digest != event_digest:
-        db.add(
-            PaymentWebhookEvent(
-                provider="paystack",
-                event_type=event_type,
-                event_digest=semantic_digest,
-                reference=reference,
-                signature=None,
-                payload={"semantic_key_for": event_digest},
-                processing_status="processed",
-                processed_at=datetime.now(UTC),
+    def record(digest: str, body: dict, *, failure: str | None = None) -> None:
+        event = db.scalar(select(PaymentWebhookEvent).where(PaymentWebhookEvent.event_digest == digest))
+        if event is None:
+            event = PaymentWebhookEvent(
+                provider="paystack", event_type=event_type, event_digest=digest, reference=reference,
+                signature=signature if digest == event_digest else None, payload=body,
             )
-        )
-    db.flush()
+            db.add(event)
+        event.processing_status = "failed" if failure else "processed"
+        event.failure_reason = failure[:255] if failure else None
+        event.processed_at = datetime.now(UTC)
+
+    def save() -> None:
+        try:
+            db.commit()
+        except IntegrityError:
+            # The same event delivered twice at once. The other delivery wrote
+            # its record first, and the work itself is safe to repeat.
+            db.rollback()
 
     try:
         if event_type == "charge.success" and reference:
@@ -1067,15 +1103,20 @@ def handle_paystack_webhook(
             )
             if changed_vendor_id:
                 publish_vendor_wallet_updates(changed_vendor_id)
-        webhook_event.processing_status = "processed"
-        webhook_event.processed_at = datetime.now(UTC)
+        # The work is saved before the note that it was done, so a clash over the
+        # note can never undo it.
         db.commit()
+        record(event_digest, payload)
+        # The semantic key is its own row so a later, differently-encoded
+        # delivery of the same event matches it.
+        if provider_event_id is not None:
+            record(semantic_digest, {"semantic_key_for": event_digest})
+        save()
         return {"received": True}
     except Exception as exc:
-        webhook_event.processing_status = "failed"
-        webhook_event.failure_reason = str(exc)
-        webhook_event.processed_at = datetime.now(UTC)
-        db.commit()
+        db.rollback()
+        record(event_digest, payload, failure=str(exc) or type(exc).__name__)
+        save()
         raise
 
 
@@ -1164,6 +1205,27 @@ def _release_stale_checkouts(db: Session, user: User) -> None:
         db.commit()
 
 
+def _close_ended_checkouts(db: Session, user: User) -> None:
+    """Lapse this shopper's orders whose checkout is over, so nothing can pay for them.
+
+    Holding their stock for the rest of the hour would refuse the shopper their
+    own last one.
+    """
+    ended = db.scalars(
+        select(Order)
+        .join(PaymentTransaction, PaymentTransaction.order_id == Order.id)
+        .where(
+            Order.user_id == user.id,
+            Order.status == ORDER_PENDING_PAYMENT,
+            PaymentTransaction.provider == "kutanapay",
+            PaymentTransaction.status.in_(("cancelled", "failed")),
+        )
+        .limit(_MAX_STALE_CHECKOUTS_TO_CANCEL)
+    ).all()
+    for order in ended:
+        lapse_unpaid_order(db, order, note="Replaced by a new checkout")
+
+
 def create_kutanapay_checkout_session(
     db: Session,
     request: Request,
@@ -1177,6 +1239,7 @@ def create_kutanapay_checkout_session(
         )
     _ensure_gateway_available()
     _release_stale_checkouts(db, current_user)
+    _close_ended_checkouts(db, current_user)
 
     reference = generate_kutanapay_reference()
     order = prepare_order_for_checkout(
@@ -1188,6 +1251,7 @@ def create_kutanapay_checkout_session(
         payment_provider="simulated" if settings.payments_are_simulated else "kutanapay",
         payment_reference=reference,
     )
+    _refuse_free_order(order)
 
     # The client tells us where it wants the customer back — the website sends
     # its own origin, the app sends its deep link — and the reference rides
@@ -1328,6 +1392,9 @@ def _verify_kutanapay_payment(
     payload = kutanapay_get_checkout(checkout_id)
     gateway_status = kutanapay_normalize_status(payload.get("status"))
     now = datetime.now(UTC)
+    order = _lock_order(db, order)
+    if order.payment_status in SETTLED_PAYMENT_STATUSES:
+        return _already_settled(db, order, transaction)
     transaction.raw_response = payload
     transaction.last_checked_at = now
 
@@ -1339,6 +1406,8 @@ def _verify_kutanapay_payment(
             gateway_response=_format_gateway_response(payload.get("status")),
             now=now,
         )
+        if order.payment_status in {"failed", "cancelled"}:
+            _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(
@@ -1360,9 +1429,8 @@ def _verify_kutanapay_payment(
         transaction.status = "failed"
         transaction.gateway_response = "Transaction amount mismatch."
         transaction.verified_at = now
-        if order.payment_status != "paid":
-            order.payment_status = "failed"
-            _release_agreements(db, order)
+        order.payment_status = "failed"
+        _release_agreements(db, order)
         db.commit()
         db.refresh(order)
         return _serialize_payment_verification(

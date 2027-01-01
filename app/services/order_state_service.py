@@ -43,6 +43,8 @@ PAYMENT_PENDING = "pending"
 PAYMENT_PAID = "paid"
 PAYMENT_FAILED = "failed"
 PAYMENT_EXPIRED = "expired"
+#: ODOS took this order's money once, whatever has gone back since.
+SETTLED_PAYMENT_STATUSES = frozenset({PAYMENT_PAID, "partially_refunded", "refunded"})
 
 #: Cancellation status, independent of whether the order died.
 CANCEL_NONE = "none"
@@ -59,6 +61,14 @@ REFUND_PROCESSING = "processing"
 REFUND_SUCCESSFUL = "successful"
 REFUND_FAILED = "failed"
 REFUND_PARTIAL = "partially_refunded"
+
+#: Money ODOS holds and keeps: paid for, and not called off. Every revenue figure
+#: uses this. An order's `status` is never "paid", so filtering on that word
+#: silently leaves out every paid order until it is delivered.
+EARNED_REVENUE = (
+    Order.payment_status.in_((PAYMENT_PAID, REFUND_PARTIAL)),
+    Order.status != ORDER_CANCELLED,
+)
 
 #: Vendor fulfilment stages, mirroring the mobile client's own ladder.
 FULFILMENT_LADDER = ("pending", "confirmed", "processing", "ready", "out_for_delivery")
@@ -141,6 +151,8 @@ def can_request_cancellation(
     *,
     actor_role: str = "customer",
     payment_attempt_open: bool = False,
+    back_at_shop: bool = False,
+    part_sent: bool = False,
 ) -> Decision:
     """Whether this order can be cancelled, and whether anyone must agree.
 
@@ -155,6 +167,11 @@ def can_request_cancellation(
       have begun work.
     * Dispatched or delivered — not a cancellation any more. A parcel in a van
       cannot be un-sent, and calling it cancelled would be a lie.
+    * Sent out, but back at the shop undelivered (`back_at_shop`) — cancel
+      outright. The goods are on the shelf again and nobody has them.
+    * One of several shops has sent its part (`part_sent`) — not the whole
+      order. The order's own stage is its slowest shop's, so it says nothing
+      about the parcel already on the road or at the door.
     """
     if _norm(order.cancellation_status) == CANCEL_REQUESTED:
         return Decision(False, "A cancellation request for this order is already being reviewed.")
@@ -166,6 +183,13 @@ def can_request_cancellation(
             f"This order is {_norm(order.status).replace('_', ' ')} and cannot be cancelled.",
         )
 
+    if part_sent:
+        return Decision(
+            False,
+            "Part of this order has already been sent, so it can't be cancelled as a whole. Ask "
+            "the shop that hasn't sent its part to cancel it, or contact support.",
+        )
+
     stage = vendor_stage(order)
     if stage in AFTER_DISPATCH or _norm(order.status) in {ORDER_DELIVERED, ORDER_COMPLETED}:
         if _norm(order.status) in {ORDER_DELIVERED, ORDER_COMPLETED}:
@@ -174,6 +198,8 @@ def can_request_cancellation(
                 "This order has been delivered. Start a return instead and we'll refund you "
                 "once it's back.",
             )
+        if back_at_shop:
+            return ALLOWED
         return Decision(
             False,
             "This order is already on its way. Contact support to try to intercept it, or "
@@ -206,9 +232,17 @@ def can_request_cancellation(
     )
 
 
-def can_decide_cancellation(order: Order) -> Decision:
+def can_decide_cancellation(order: Order, *, approve: bool = False, sent: bool = False) -> Decision:
+    """`sent` is whether anything in question has left its shop and not come
+    back. Approving then would refund goods the shopper has or is about to get."""
     if _norm(order.cancellation_status) != CANCEL_REQUESTED:
         return Decision(False, "There is no cancellation request awaiting a decision.")
+    if approve and sent:
+        return Decision(
+            False,
+            "This has already been sent, so the request can only be declined. The customer can "
+            "return it once it arrives.",
+        )
     return ALLOWED
 
 

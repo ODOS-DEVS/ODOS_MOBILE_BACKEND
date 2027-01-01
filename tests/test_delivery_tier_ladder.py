@@ -54,6 +54,17 @@ def test_clearing_a_fee_falls_back_to_default_and_is_checked():
         check({"express_fee": None}, store(economy=40.0), CONFIG)
 
 
+def test_by_distance_only_the_shops_own_prices_are_compared():
+    """An empty Express box is no reason to refuse a day price above its flat default."""
+    check({"economy_fee": 40, "express_fee": None, "same_day_fee": None}, store(), CONFIG, by_distance=True)
+    check({"economy_fee": 40}, store(same_day=45.0), CONFIG, by_distance=True)
+    with pytest.raises(HTTPException) as e:
+        check({"economy_fee": 40, "same_day_fee": 30}, store(), CONFIG, by_distance=True)
+    assert "Same-day" in e.value.detail and "Economy" in e.value.detail
+    with pytest.raises(HTTPException):
+        check({"economy_fee": 40}, store(express=30.0), CONFIG, by_distance=True)
+
+
 def test_admin_defaults_must_climb_too():
     """Every shop inherits these, so an inverted default is the worse version."""
     base = {

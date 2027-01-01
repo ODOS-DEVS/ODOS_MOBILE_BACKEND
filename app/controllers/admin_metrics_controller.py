@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.admin_permissions import require_admin
 from app.models import Order, OrderItem, Store, User, VendorStatus
+from app.services.order_state_service import EARNED_REVENUE
 
 #: Order states that represent money actually earned — see
 #: advanced_analytics_service.SALES_ORDER_STATUSES, kept identical so the
@@ -161,7 +162,7 @@ def get_kpi_metrics(
     today_revenue = db.scalar(
         select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(
             Order.created_at >= today_start,
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
     ) or 0.0
 
@@ -171,7 +172,7 @@ def get_kpi_metrics(
     month_revenue = db.scalar(
         select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(
             Order.created_at >= this_month_start,
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
     ) or 0.0
 
@@ -186,7 +187,7 @@ def get_kpi_metrics(
         select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(
             Order.created_at >= last_month_start,
             Order.created_at <= last_month_end,
-            Order.status.in_(["paid", "delivered"]),
+            *EARNED_REVENUE,
         )
     ) or 0.0
 

@@ -13,16 +13,17 @@ class ReviewUpsert(BaseModel):
     @field_validator("product_id", "comment", mode="before")
     @classmethod
     def strip_text(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("rating", mode="before")
     @classmethod
     def normalize_rating(cls, value: float | int | str) -> float:
+        if not isinstance(value, (int, float, str)):
+            return value
         numeric = float(value)
-        rounded = round(numeric * 2) / 2
-        if numeric < 0.5 or numeric > 5 or abs(numeric - rounded) > 1e-6:
+        if not 0.5 <= numeric <= 5 or abs(numeric - round(numeric * 2) / 2) > 1e-6:
             raise ValueError("Rating must be between 0.5 and 5 in half-star steps.")
-        return rounded
+        return round(numeric * 2) / 2
 
 
 class ProductReviewRead(BaseModel):

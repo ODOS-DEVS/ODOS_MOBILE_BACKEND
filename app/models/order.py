@@ -1,11 +1,12 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.address_words import spoken_line
 from app.core.database import Base
 
 # Imported for type checking only. SQLAlchemy resolves these relationship
@@ -93,6 +94,10 @@ class Order(Base):
         String(24), nullable=False, default="not_applicable", server_default="not_applicable"
     )
 
+    #: The day promised at checkout, when delivery was priced by distance.
+    deliver_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: Someone else who may take it at the door: "my sister Efua".
+    receiver_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     delivery_instructions: Mapped[str | None] = mapped_column(String(280), nullable=True)
     delivery_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delivery_rated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -163,6 +168,32 @@ class Order(Base):
     address_street: Mapped[str] = mapped_column(String(255), nullable=False)
     address_city: Mapped[str] = mapped_column(String(120), nullable=False)
     address_region: Mapped[str] = mapped_column(String(120), nullable=False)
+    #: How the place is really found, copied from the address at checkout.
+    address_landmark: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    address_house_number: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    address_area: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    address_gps_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: The address's map pin as it was at checkout, if it had one.
+    address_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    address_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    @property
+    def address_line(self) -> str:
+        """All of it but the town and region, for the shop, the rider and the shopper to read."""
+        return spoken_line(
+            street=self.address_street,
+            house_number=self.address_house_number,
+            landmark=self.address_landmark,
+            area=self.address_area,
+            gps_code=self.address_gps_code,
+        )
+
+    @property
+    def has_map_pin(self) -> bool:
+        return self.address_latitude is not None and self.address_longitude is not None
+
+    #: The shopper removed this cancelled order from their list.
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     payment_type: Mapped[str] = mapped_column(String(30), nullable=False)
     payment_label: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -364,6 +395,8 @@ class OrderItem(Base):
         ForeignKey("flash_sale_events.id", ondelete="SET NULL"),
         nullable=True,
     )
+    #: The agreement this line was priced with, kept even when the agreement is given back.
+    negotiated_agreement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -694,6 +727,11 @@ class OrderPackage(Base):
     delivery_fee_waived: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    #: What the shop pays towards an ODOS delivery it chose to give away or
+    #: discount, fixed at checkout. See package_pricing_service.
+    shop_delivery_share: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0, server_default="0"
+    )
     # not_eligible | eligible | settled | held
     settlement_status: Mapped[str] = mapped_column(
         String(20),
@@ -735,6 +773,21 @@ class OrderPackage(Base):
         DateTime(timezone=True), nullable=True
     )
     tracking_eta: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+    # --- How this package travels -----------------------------------------
+    #: Packages with the same number are collected by one ODOS rider in one
+    #: trip. Null: the shop looks after its own (or hands it to ODOS).
+    trip_group: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: When the shop said it will be packed, and when it really was.
+    ready_by: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    late_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The shopper's code when no rider on the app is involved: given at the
+    #: counter when they collect, or at the door to the shop's own person.
+    handover_code_cipher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    handover_failed_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

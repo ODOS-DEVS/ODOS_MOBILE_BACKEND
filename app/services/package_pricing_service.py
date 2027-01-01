@@ -38,6 +38,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from app.models.catalog import Store
 from app.services.delivery_service import (
@@ -48,6 +49,9 @@ from app.services.delivery_service import (
     is_same_day_eligible_location,
     is_same_day_order_window_open,
 )
+
+if TYPE_CHECKING:
+    from app.services.distance_pricing import DistanceTerms
 
 #: A vendor cannot price delivery above this. Not an economic judgement -- a
 #: guard against a typo turning GH₵15 into GH₵1500 at checkout, and against a
@@ -184,6 +188,22 @@ class PackageQuote:
     #: How much more this customer would have to spend with *this shop* to
     #: stop paying for its delivery. None once there is nothing to gain.
     amount_to_free_delivery: float | None
+    #: What the shop pays towards the trip if an ODOS rider carries it.
+    shop_delivery_share: float = 0.0
+
+
+def shop_delivery_share(fee: float, subtotal: float, method: DeliveryMethodId, config: DeliveryConfig) -> float:
+    """Whoever gives the delivery away pays for it.
+
+    ODOS's own terms say what this delivery would have cost the shopper. When the
+    shop chose to charge less than that, the difference is the shop's offer and
+    comes off its payout, but only if an ODOS rider carries the package: a shop
+    using its own rider is already paying for the trip. Free delivery that comes
+    from ODOS's own threshold is ODOS's cost.
+    """
+    odos = vendor_delivery_pricing(None, config)
+    usual = 0.0 if odos.free_threshold <= 0 or subtotal >= odos.free_threshold else odos.fee_for(method)
+    return round(max(usual - fee, 0.0), 2)
 
 
 def quote_package(
@@ -215,6 +235,7 @@ def quote_package(
         fee_waived=waived,
         free_threshold=threshold,
         amount_to_free_delivery=remaining,
+        shop_delivery_share=shop_delivery_share(fee, subtotal, method, config),
     )
 
 
@@ -397,9 +418,10 @@ def _in_accra(now: datetime | None) -> datetime:
 def annotate_store_delivery(
     stores: list[Store] | Store | None,
     config: DeliveryConfig = DEFAULT_DELIVERY_CONFIG,
+    terms: DistanceTerms | None = None,
 ) -> None:
     """Attach `delivery_badge` and `delivery_fee_from` to store rows for
-    serialization.
+    serialization. With `terms`, by the distance prices checkout then uses.
 
     Computed here rather than as model properties because the fallback half of
     every price is the *platform* config, which lives in the database and is
@@ -414,6 +436,12 @@ def annotate_store_delivery(
         return
     rows = stores if isinstance(stores, list) else [stores]
     for store in rows:
+        if terms is not None:
+            store.delivery_badge = terms.badge(store)
+            store.delivery_fee_from = terms.lowest_fee(store)
+            continue
         pricing = vendor_delivery_pricing(store, config)
         store.delivery_badge = store_delivery_badge(store, config)
-        store.delivery_fee_from = round(pricing.economy_fee, 2)
+        # A shop that always delivers free charges nothing, whatever fee is stored
+        # behind it. Sending that fee put "Delivery from GH₵1" under "Free delivery".
+        store.delivery_fee_from = 0.0 if pricing.free_threshold <= 0 else round(pricing.economy_fee, 2)

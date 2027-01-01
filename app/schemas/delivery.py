@@ -1,10 +1,11 @@
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.ghana_regions import require_ghana_region
 
-DeliveryMethodId = Literal["economy", "express", "same_day"]
+DeliveryMethodId = Literal["economy", "express", "same_day", "collect"]
 
 
 class DeliveryQuoteCartItem(BaseModel):
@@ -23,13 +24,18 @@ class DeliveryQuoteRequest(BaseModel):
     #: cannot tell a GH₵300 basket from one shop apart from the same GH₵300
     #: spread across three. Omitted, the quote falls back to the old
     #: single-package behaviour, which keeps existing clients working.
-    items: list[DeliveryQuoteCartItem] | None = None
+    items: list[DeliveryQuoteCartItem] | None = Field(default=None, max_length=100)
+    #: "distance" prices by how far it travels. Apps that don't say so keep the
+    #: flat fees they were built to show.
+    pricing: Literal["flat", "distance"] = "flat"
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
 
     @field_validator("region", mode="before")
     @classmethod
     def blank_region_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         return value.strip() or None
 
     @field_validator("region")
@@ -53,6 +59,9 @@ class DeliveryPackageQuoteRead(BaseModel):
     #: How much more with *this shop* would make its delivery free. Null when
     #: there is nothing left to gain.
     amount_to_free_delivery: float | None = None
+    #: Packages with the same number arrive together, with one ODOS rider.
+    trip: int | None = None
+    distance_km: float | None = None
 
 
 class DeliveryOptionRead(BaseModel):
@@ -78,3 +87,7 @@ class DeliveryQuoteRead(BaseModel):
     #: the fee is per package precisely because each one is a real, separate
     #: journey, and hiding that would make the total look arbitrary.
     packages: list[DeliveryPackageQuoteRead] = []
+    pricing: Literal["flat", "distance"] = "flat"
+    #: The price depends on where they live, and there is no map pin yet.
+    needs_pin: bool = False
+    deliver_on: date | None = None

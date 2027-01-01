@@ -39,6 +39,7 @@ from app.core.cache import (
     build_products_cache_key,
     build_stores_cache_key,
     cache_get_json,
+    cache_seconds_left,
     cache_set_json,
     cached_item,
     cached_list,
@@ -71,6 +72,7 @@ from app.services.homepage_layout_service import (
     default_sections,
     resolve_effective_layout,
 )
+from app.services.pricing_service import seconds_until_prices_change
 from app.services.store_section_service import list_sections, products_in_section
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
@@ -153,7 +155,7 @@ def get_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     products = list_catalog_products(
@@ -171,6 +173,7 @@ def get_products(
     )
     serialized = serialize_catalog_products(db, products)
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -183,7 +186,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return ProductRead.model_validate(cached)
 
     product = get_catalog_product(db, product_id)
@@ -200,6 +203,7 @@ def get_product(product_id: str, response: Response, db: Session = Depends(get_d
             detail="That product was not found.",
         )
 
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, serialized.model_dump(mode="json"), ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -303,7 +307,7 @@ def get_store_sections(store_id: str, db: Session = Depends(get_db)):
                 description=section.description,
                 cover_image_url=section.cover_image_url,
                 sort_order=section.sort_order,
-                products=[ProductRead.model_validate(p) for p in products],
+                products=serialize_catalog_products(db, products),
             )
         )
     return payload
@@ -354,7 +358,7 @@ def get_store_section_detail(
         cover_image_url=section.cover_image_url,
         sort_order=section.sort_order,
         store=StoreRead.model_validate(store),
-        products=[ProductRead.model_validate(p) for p in products],
+        products=serialize_catalog_products(db, products),
     )
 
 
@@ -400,16 +404,13 @@ def get_merchandising_campaigns(
     cache_key = f"catalog:campaigns:live:featured={int(featured)}:limit={limit}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, TTL_PROMO_BANNERS, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, TTL_PROMO_BANNERS), hit=True)
         return [MerchandisingCampaignRead.model_validate(item) for item in cached]
 
     items = list_public_campaigns(db, featured_only=featured, limit=limit)
-    cache_set_json(
-        cache_key,
-        [item.model_dump(mode="json") for item in items],
-        TTL_PROMO_BANNERS,
-    )
-    set_cache_control(response, TTL_PROMO_BANNERS, hit=False)
+    ttl = seconds_until_prices_change(db, TTL_PROMO_BANNERS)
+    cache_set_json(cache_key, [item.model_dump(mode="json") for item in items], ttl)
+    set_cache_control(response, ttl, hit=False)
     return items
 
 
@@ -424,12 +425,13 @@ def get_merchandising_campaign_detail(
     cache_key = f"catalog:campaigns:{slug}:limit={limit}:offset={offset}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, TTL_PROMO_BANNERS, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, TTL_PROMO_BANNERS), hit=True)
         return MerchandisingCampaignDetailRead.model_validate(cached)
 
     detail = get_public_campaign_detail(db, slug, limit=limit, offset=offset)
-    cache_set_json(cache_key, detail.model_dump(mode="json"), TTL_PROMO_BANNERS)
-    set_cache_control(response, TTL_PROMO_BANNERS, hit=False)
+    ttl = seconds_until_prices_change(db, TTL_PROMO_BANNERS)
+    cache_set_json(cache_key, detail.model_dump(mode="json"), ttl)
+    set_cache_control(response, ttl, hit=False)
     return detail
 
 
@@ -456,7 +458,7 @@ def get_deal_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     serialized = list_deal_products(
@@ -467,6 +469,7 @@ def get_deal_products(
         offset=offset,
     )
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized
@@ -496,6 +499,7 @@ def get_active_flash_sale_events(response: Response, db: Session = Depends(get_d
         schema=FlashSaleEventRead,
         loader=lambda: list_active_flash_sale_events(db),
         response=response,
+        shorten=lambda ttl: seconds_until_prices_change(db, ttl),
     )
 
 
@@ -507,6 +511,7 @@ def get_upcoming_flash_sale_events(response: Response, db: Session = Depends(get
         schema=FlashSaleEventRead,
         loader=lambda: list_upcoming_flash_sale_events(db),
         response=response,
+        shorten=lambda ttl: seconds_until_prices_change(db, ttl),
     )
 
 
@@ -547,11 +552,12 @@ def get_flash_sale_event_products(
 
     cached = cache_get_json(cache_key)
     if cached is not None:
-        set_cache_control(response, ttl, hit=True)
+        set_cache_control(response, cache_seconds_left(cache_key, ttl), hit=True)
         return [ProductRead.model_validate(item) for item in cached]
 
     serialized = list_flash_sale_event_products(db, slug)
     payload = [item.model_dump(mode="json") for item in serialized]
+    ttl = seconds_until_prices_change(db, ttl)
     cache_set_json(cache_key, payload, ttl)
     set_cache_control(response, ttl, hit=False)
     return serialized

@@ -1,11 +1,14 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import VendorStatus
+from app.models.inventory import MAX_STOCK
 from app.schemas.money import OptionalPriceIn, OptionalPriceOut, PriceIn, PriceOut
 from app.schemas.order import OrderStatusEventRead
+from app.schemas.times import UtcDatetime
 
 
 class VendorApplicationCategoryRead(BaseModel):
@@ -113,8 +116,8 @@ class VendorApplicationReviewPayload(BaseModel):
     @field_validator("rejection_reason", mode="before")
     @classmethod
     def strip_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -180,7 +183,7 @@ class VendorReviewReplyUpdate(BaseModel):
     @field_validator("reply", mode="before")
     @classmethod
     def strip_reply(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class VendorCustomerRead(BaseModel):
@@ -268,6 +271,9 @@ class VendorDeliverySettingsRead(BaseModel):
     default_express_fee: float
     default_same_day_fee: float
     default_free_delivery_threshold: float
+    #: While on, an empty day, fast or free-delivery field follows the distance,
+    #: and the flat defaults above only reach older versions of the app.
+    distance_pricing: bool = False
 
     #: What the customer sees on this shop's card right now.
     badge: str | None = None
@@ -276,6 +282,17 @@ class VendorDeliverySettingsRead(BaseModel):
     max_free_delivery_threshold: float
     #: True once the shop has set any of its own numbers.
     is_custom: bool = False
+
+    # --- Who delivers (stage 1) ---------------------------------------------
+    #: own | odos | hybrid
+    delivery_mode: str = "own"
+    hybrid_fallback_minutes: int = 10
+    #: Whether ODOS riders can serve this shop at all (courier product on, and
+    #: a zone covers the shop's pin or a default zone exists). When False the
+    #: odos/hybrid options are refused with 422.
+    odos_delivery_available: bool = False
+    #: The shop's own riders on the ODOS app who may currently work.
+    active_rider_count: int = 0
 
 
 class VendorDeliverySettingsUpdate(BaseModel):
@@ -292,6 +309,75 @@ class VendorDeliverySettingsUpdate(BaseModel):
     free_delivery_threshold: float | None = Field(default=None, ge=0)
     express_enabled: bool | None = None
     same_day_enabled: bool | None = None
+    delivery_mode: Literal["own", "odos", "hybrid"] | None = None
+    hybrid_fallback_minutes: int | None = Field(default=None, ge=2, le=120)
+
+
+class VendorRider(BaseModel):
+    courier_id: uuid.UUID
+    full_name: str | None
+    phone_number: str | None
+    vehicle_type: str
+    plate_number: str | None
+    #: active | suspended
+    status: str
+    is_online: bool
+    total_deliveries: int
+    rating: float | None
+    last_active_at: datetime | None
+
+
+class RiderOption(BaseModel):
+    courier_id: uuid.UUID
+    name: str
+    vehicle_type: str
+    #: To reach the shop. Null when the rider's position isn't known.
+    minutes_away: int | None
+    rating: float | None
+    total_deliveries: int
+    #: online | busy | offline
+    state: str
+
+
+class RiderOptionsRead(BaseModel):
+    #: The order is packed and no rider has it.
+    can_choose: bool
+    own: list[RiderOption]
+    odos: list[RiderOption]
+
+
+class ChooseRiderRequest(BaseModel):
+    courier_id: uuid.UUID
+
+
+class ChangeRiderRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=160)
+
+
+class RiderChoiceRead(BaseModel):
+    delivery_id: uuid.UUID
+    status: str
+    #: assigned: the shop's own rider has it. asked: ODOS riders are being asked.
+    result: str
+
+
+class VendorRiderInviteRead(BaseModel):
+    id: uuid.UUID
+    full_name: str
+    phone_number: str
+    #: pending | accepted | revoked
+    status: str
+    created_at: datetime
+
+
+class VendorRidersRead(BaseModel):
+    riders: list[VendorRider]
+    invites: list[VendorRiderInviteRead]
+
+
+class VendorRiderInviteCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
+    phone_number: str = Field(min_length=9, max_length=30)
 
 
 class VendorVoucherRead(BaseModel):
@@ -337,34 +423,34 @@ class VendorVoucherUpsert(BaseModel):
     usage_limit: int | None = Field(default=None, ge=1)
     per_user_limit: int | None = Field(default=None, ge=1)
     is_active: bool = True
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     product_ids: list[str] | None = None
     excluded_product_ids: list[str] | None = None
 
     @field_validator("code", mode="before")
     @classmethod
     def normalize_code(cls, value: str) -> str:
-        return value.strip().upper()
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("title", "description", "issuer_name", mode="before")
     @classmethod
     def strip_voucher_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
     @field_validator("availability", "discount_type", mode="before")
     @classmethod
     def normalize_voucher_modes(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("product_ids", "excluded_product_ids", mode="before")
     @classmethod
     def normalize_product_lists(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+        if not isinstance(value, list):
+            return value
         cleaned = [str(item).strip() for item in value if str(item).strip()]
         return cleaned or None
 
@@ -392,6 +478,8 @@ class VendorFlashSaleNominationRead(BaseModel):
     id: uuid.UUID
     event_id: uuid.UUID | None = None
     event_title: str | None = None
+    #: The sale is over, so an entry still waiting will not be reviewed.
+    event_ended: bool = False
     product_id: str
     product_title: str | None = None
     product_image_url: str | None = None
@@ -415,13 +503,13 @@ class VendorVoucherGiftPayload(BaseModel):
     @field_validator("recipient_email", mode="before")
     @classmethod
     def normalize_email(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("note", mode="before")
     @classmethod
     def strip_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -460,6 +548,13 @@ class VendorWithdrawalRequestRead(BaseModel):
     updated_at: datetime
 
 
+class VendorWalletReleaseRead(BaseModel):
+    order_id: uuid.UUID
+    order_number: str
+    amount: float
+    release_at: datetime
+
+
 class VendorWalletRead(BaseModel):
     id: uuid.UUID
     vendor_user_id: uuid.UUID
@@ -482,6 +577,8 @@ class VendorWalletRead(BaseModel):
     payout_provider: str | None = None
     recent_transactions: list[VendorWalletTransactionRead]
     withdrawal_requests: list[VendorWithdrawalRequestRead]
+    #: Held orders and the day each is due.
+    upcoming_releases: list[VendorWalletReleaseRead] = []
 
 
 class VendorPayoutInstitutionRead(BaseModel):
@@ -506,8 +603,8 @@ class VendorWalletPayoutDetailsUpdate(BaseModel):
     )
     @classmethod
     def strip_payout_fields(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -524,8 +621,8 @@ class VendorWithdrawalCreate(BaseModel):
     @field_validator("note", mode="before")
     @classmethod
     def strip_withdrawal_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -547,6 +644,7 @@ class VendorProductCreate(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool = True
+    package_size: Literal["small", "medium", "large"] = "small"
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     is_negotiable: bool = False
@@ -566,8 +664,8 @@ class VendorProductCreate(BaseModel):
     )
     @classmethod
     def strip_product_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -609,6 +707,7 @@ class VendorProductUpdate(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool | None = None
+    package_size: Literal["small", "medium", "large"] | None = None
     #: Price negotiation. The floor is returned only here, on the vendor's own
     #: authenticated view of their product — never in any public schema.
     #:
@@ -641,8 +740,8 @@ class VendorProductUpdate(BaseModel):
     )
     @classmethod
     def strip_product_update_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+        if not isinstance(value, str):
+            return value
         cleaned = value.strip()
         return cleaned or None
 
@@ -669,6 +768,12 @@ class VendorProductUpdate(BaseModel):
 
 class VendorOrderStatusUpdate(BaseModel):
     status: str = Field(min_length=1, max_length=30)
+    #: "It will be packed in 30 minutes": a rider is sent for that time.
+    ready_in_minutes: int | None = Field(default=None, ge=5, le=2880)
+
+
+class VendorHandoverCode(BaseModel):
+    code: str = Field(pattern=r"^\s*\d{4}\s*$")
 
 
 class VendorProductStatusUpdate(BaseModel):
@@ -677,16 +782,18 @@ class VendorProductStatusUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
-        return value.strip().lower()
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class VendorProductStockUpdate(BaseModel):
-    stock: int = Field(ge=0)
+    stock: int = Field(ge=0, le=MAX_STOCK)
+    #: The count the seller was looking at. Left out, the new count is taken as it is.
+    stock_was: int | None = Field(default=None, ge=0)
 
 
 class VendorProductBulkUpdate(BaseModel):
     product_ids: list[str] = Field(min_length=1, max_length=50)
-    stock: int | None = Field(default=None, ge=0)
+    stock: int | None = Field(default=None, ge=0, le=MAX_STOCK)
     status: str | None = Field(default=None, max_length=30)
 
     @model_validator(mode="after")
@@ -750,6 +857,7 @@ class VendorProductRead(BaseModel):
     size_options: list[str] | None = None
     specifications: list[str] | None = None
     is_returnable: bool
+    package_size: str = "small"
     #: Price negotiation. The floor appears here because this schema is only
     #: ever returned to the vendor who owns the product.
     is_negotiable: bool = False
@@ -772,6 +880,36 @@ class VendorOrderItemRead(BaseModel):
     selected_size: str | None = None
 
 
+class VendorOrderDeliveryRead(BaseModel):
+    """Who is carrying this shop's package, when ODOS delivery is involved.
+
+    The rider is named as "First L." and their phone is shared only while they
+    hold the delivery (accepted, not yet finished) -- enough for the shop to
+    hand over the parcel, without keeping a rider's number on file forever.
+    """
+
+    id: uuid.UUID
+    status: str
+    #: odos | vendor
+    fleet: str
+    rider_name: str | None = None
+    rider_phone: str | None = None
+    vehicle_type: str | None = None
+    accepted_at: datetime | None = None
+    picked_up_at: datetime | None = None
+    delivered_at: datetime | None = None
+    #: The code the shop gives the rider at handover. Only while a rider is
+    #: collecting (accepted .. pickup_verification); never sent to the rider.
+    pickup_code: str | None = None
+    #: Wrong pickup-code tries the rider has left (5 locks the code); null
+    #: outside the pickup window.
+    code_attempts_left: int | None = None
+    #: The search for a rider ended without one: the shop may ask again.
+    can_ask_again: bool = False
+    #: Plain-words step for the seller order page.
+    step_label: str | None = None
+
+
 class VendorOrderRead(BaseModel):
     id: uuid.UUID
     order_number: str
@@ -789,12 +927,15 @@ class VendorOrderRead(BaseModel):
     #: What this vendor is paid for delivering their own package — on top of
     #: the goods, and never commissioned.
     delivery_fee: float = 0.0
+    #: What this shop pays towards the trip if an ODOS rider carries it.
+    shop_delivery_share: float = 0.0
     customer_name: str | None
     customer_phone: str | None = None
     delivery_method: str | None = None
     address_street: str | None = None
     address_city: str | None = None
     address_region: str | None = None
+    address_line: str | None = None
     payment_label: str | None = None
     product_count: int
     total_amount: float
@@ -825,6 +966,20 @@ class VendorOrderRead(BaseModel):
     #: The shopper's own words, where they gave any.
     cancellation_reason: str | None = None
     refund_status: str = "not_applicable"
+    #: The ODOS delivery for this shop's package, if one exists.
+    delivery: VendorOrderDeliveryRead | None = None
+    #: The day it was promised for; null for orders with flat delivery fees.
+    deliver_on: date | None = None
+    ready_by: datetime | None = None
+    ready_at: datetime | None = None
+    #: One ODOS rider collects this order from every shop on it, so this shop
+    #: packs its part and sends nothing itself.
+    odos_collects: bool = False
+    #: The shop types the shopper's code to finish the order: at the counter for
+    #: `delivery_method` "collect", at the door for the shop's own person.
+    needs_customer_code: bool = False
+    #: Whom the shopper named to take it in, when it isn't them.
+    receiver_name: str | None = None
     items: list[VendorOrderItemRead]
     timeline: list[OrderStatusEventRead] = []
 
@@ -846,6 +1001,8 @@ class VendorReturnRequestRead(BaseModel):
     evidence_image_urls: list[str] | None = None
     admin_note: str | None = None
     refund_amount: float | None = None
+    #: The refund is above what a shop may pay back itself.
+    odos_settles: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -857,7 +1014,7 @@ class VendorReturnRequestUpdate(BaseModel):
     @field_validator("status", "vendor_note", mode="before")
     @classmethod
     def normalize_fields(cls, value: str | None) -> str | None:
-        if value is None:
+        if not isinstance(value, str):
             return value
         cleaned = value.strip()
         return cleaned or None

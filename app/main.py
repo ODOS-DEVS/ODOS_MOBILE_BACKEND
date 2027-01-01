@@ -12,12 +12,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
 from app.core.error_reporting import init_error_reporting
+from app.core.log_redaction import hide_tokens_in_logs
 from app.core.redis_client import close_redis, get_redis
+from app.middleware.body_limit import BodyLimitMiddleware
 from app.middleware.event_logging import EventLoggingMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.unhandled_errors import UnhandledExceptionMiddleware
 from app.routes import (
     account,
     admin,
+    admin_delivery,
     admin_homepage,
     admin_invitations_public,
     admin_rbac,
@@ -30,6 +34,7 @@ from app.routes import (
     catalog,
     chat,
     courier,
+    courier_day,
     customer_segmentation,
     customer_wallet,
     delivery,
@@ -50,12 +55,13 @@ from app.routes import (
     recommendations,
     resources,
     reviews,
+    safety,
     saved_stores,
     services,
+    shopper_alerts,
     vendor,
     vendor_analytics,
     vendor_campaigns,
-    vendor_inventory,
     vouchers,
     wishlist,
 )
@@ -69,6 +75,7 @@ from app.services.refund_escalation_service import process_refund_escalations
 from app.services.return_auto_approval_service import process_return_auto_approvals
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
+from app.services.shopper_alerts_service import run_shopper_alerts
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
 
 # Before anything that might log. Defaults to WARNING, which reproduces the previous
@@ -82,6 +89,7 @@ logging.basicConfig(
 )
 
 init_error_reporting("api")
+hide_tokens_in_logs()
 
 app = FastAPI(title="ODOS Mobile Backend")
 
@@ -102,7 +110,15 @@ DELIVERY_AUTO_RELEASE_INTERVAL_SECONDS = 1800
 RETURN_AUTO_APPROVAL_INTERVAL_SECONDS = 3600
 REFUND_ESCALATION_INTERVAL_SECONDS = 3600
 FINANCIAL_INTEGRITY_INTERVAL_SECONDS = 3600
+# Price drops and saved-search digests. Hourly: price drops caused by a sale window
+# opening are caught within the hour; edits are caught immediately by the hook.
+SHOPPER_ALERTS_INTERVAL_SECONDS = 3600
 logger = logging.getLogger(__name__)
+
+
+def _plain(message: str) -> str:
+    """Our own sentence, without the "Value error, " pydantic puts before it."""
+    return message.strip().removeprefix("Value error, ")
 
 
 def _field_errors(detail: object) -> list[dict[str, object]] | None:
@@ -121,7 +137,7 @@ def _field_errors(detail: object) -> list[dict[str, object]] | None:
             errors.append(
                 {
                     "loc": [str(part) for part in item.get("loc") or []],
-                    "msg": item["msg"],
+                    "msg": _plain(item["msg"]),
                     "type": str(item.get("type") or "value_error"),
                 }
             )
@@ -136,7 +152,7 @@ def _detail_to_message(detail: object) -> str:
         if isinstance(first, dict):
             msg = first.get("msg")
             if isinstance(msg, str) and msg.strip():
-                return msg.strip()
+                return _plain(msg)
         return "Please check the submitted values."
     if isinstance(detail, dict):
         message = detail.get("message")
@@ -198,6 +214,18 @@ async def data_error_handler(_: Request, exc: DataError):
     return JSONResponse(status_code=400, content={"detail": detail})
 
 
+@app.exception_handler(UnicodeEncodeError)
+@app.exception_handler(OverflowError)
+async def impossible_value_handler(request: Request, exc: UnicodeEncodeError | OverflowError):
+    """Half an emoji, a date past the year 9999 or a number like 1e400: nothing
+    here can hold them, and only the caller can put them right."""
+    logger.warning("Rejected impossible value on %s: %s", request.url.path, type(exc).__name__, exc_info=exc)
+    return JSONResponse(
+        status_code=400,
+        content={"detail": "We couldn't accept one of those values. Check the form and try again."},
+    )
+
+
 async def _vendor_order_reminder_loop() -> None:
     while True:
         try:
@@ -216,6 +244,47 @@ async def _delivery_sla_monitor_loop() -> None:
         except Exception:
             logger.exception("Delivery SLA monitor loop failed")
         await asyncio.sleep(DELIVERY_SLA_MONITOR_INTERVAL_SECONDS)
+
+
+async def _delivery_offer_expiry_loop() -> None:
+    """Widen hybrid offers past their fallback and retire offers past SLA.
+
+    Offers last a minute, so this looks every few seconds.
+
+    Celery beat ran this, but the in-process scheduler never did, so
+    a deployment without Celery left unclaimed offers sitting forever."""
+    from app.services.delivery_dispatch_service import process_stale_offer_expiry
+
+    while True:
+        try:
+            await asyncio.to_thread(process_stale_offer_expiry)
+        except Exception:
+            logger.exception("Delivery offer expiry loop failed")
+        await asyncio.sleep(10)
+
+
+async def _delivery_watch_loop() -> None:
+    from app.services.delivery_watch_service import process_delivery_watch
+
+    while True:
+        try:
+            await asyncio.to_thread(process_delivery_watch)
+        except Exception:
+            logger.exception("Delivery watch loop failed")
+        await asyncio.sleep(120)
+
+
+async def _day_run_loop() -> None:
+    """Draws up riders' day runs, passes on unanswered ones, and keeps orders
+    from several shops moving."""
+    from app.services.day_run_service import process_day_runs
+
+    while True:
+        try:
+            await asyncio.to_thread(process_day_runs)
+        except Exception:
+            logger.exception("Day run loop failed")
+        await asyncio.sleep(60)
 
 
 async def _promo_reminder_loop() -> None:
@@ -316,6 +385,15 @@ async def _services_maintenance_loop() -> None:
         await asyncio.sleep(SERVICES_MAINTENANCE_INTERVAL_SECONDS)
 
 
+async def _shopper_alerts_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_shopper_alerts)
+        except Exception:
+            logger.exception("Shopper alerts loop failed")
+        await asyncio.sleep(SHOPPER_ALERTS_INTERVAL_SECONDS)
+
+
 def _bootstrap_admin_rbac() -> None:
     """Sync the permission catalogue and seed default roles.
 
@@ -368,6 +446,9 @@ async def on_startup() -> None:
 
     asyncio.create_task(_vendor_order_reminder_loop())
     asyncio.create_task(_delivery_sla_monitor_loop())
+    asyncio.create_task(_delivery_offer_expiry_loop())
+    asyncio.create_task(_delivery_watch_loop())
+    asyncio.create_task(_day_run_loop())
     asyncio.create_task(_promo_reminder_loop())
     asyncio.create_task(_negotiation_reminder_loop())
     asyncio.create_task(_order_lifecycle_loop())
@@ -378,6 +459,7 @@ async def on_startup() -> None:
     asyncio.create_task(_financial_integrity_loop())
     asyncio.create_task(_booking_escrow_loop())
     asyncio.create_task(_services_maintenance_loop())
+    asyncio.create_task(_shopper_alerts_loop())
 
 
 @app.on_event("shutdown")
@@ -385,8 +467,10 @@ async def on_shutdown() -> None:
     close_redis()
 
 # add_middleware prepends, so the last registered layer is the outermost one.
-# UnhandledExceptionMiddleware is registered first and therefore sits *inside*
+# UnhandledExceptionMiddleware is registered before CORS and therefore sits *inside*
 # CORSMiddleware, which is what lets a 500 carry CORS headers back to a browser.
+# Innermost, so that running out of room reaches the route as an ordinary 413.
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(UnhandledExceptionMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -396,6 +480,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(EventLoggingMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 uploads_directory = Path(settings.media_root)
 uploads_directory.mkdir(parents=True, exist_ok=True)
@@ -432,17 +517,20 @@ app.include_router(provider_projects.router, prefix="/api")
 app.include_router(admin_services.router, prefix="/api")
 app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")
+app.include_router(admin_delivery.router, prefix="/api")
 # Unauthenticated, token-gated: the account does not exist yet.
 app.include_router(admin_invitations_public.router, prefix="/api")
 app.include_router(customer_wallet.router, prefix="/api")
 app.include_router(realtime.router, prefix="/api")
 app.include_router(reviews.router, prefix="/api")
+app.include_router(safety.router, prefix="/api")
+app.include_router(safety.admin_router, prefix="/api")
 app.include_router(vouchers.router, prefix="/api")
 app.include_router(vendor.router, prefix="/api")
 app.include_router(courier.router, prefix="/api")
+app.include_router(courier_day.router, prefix="/api")
 app.include_router(vendor_analytics.router, prefix="/api")
 app.include_router(vendor_campaigns.router, prefix="/api")
-app.include_router(vendor_inventory.router, prefix="/api")
 app.include_router(email_marketing.router, prefix="/api")
 app.include_router(customer_segmentation.router, prefix="/api")
 app.include_router(advanced_analytics.router, prefix="/api")
@@ -451,5 +539,7 @@ app.include_router(promo_analytics.router, prefix="/api")
 app.include_router(negotiations.router, prefix="/api")
 app.include_router(saved_stores.router, prefix="/api")
 app.include_router(wishlist.router, prefix="/api")
+app.include_router(shopper_alerts.search_router, prefix="/api")
+app.include_router(shopper_alerts.me_router, prefix="/api")
 
 app.mount("/uploads", StaticFiles(directory=uploads_directory), name="uploads")

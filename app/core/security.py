@@ -1,3 +1,5 @@
+import hashlib
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
@@ -26,8 +28,25 @@ def create_access_token(subject: str, *, token_version: int = 0) -> str:
         extra_claims={
             "typ": "access",
             "tv": int(token_version),
+            "jti": uuid.uuid4().hex,
         },
     )
+
+
+def session_key(payload: dict) -> str:
+    """Which sign-in a token belongs to, for ending it.
+
+    Taken from what the token says, not from its text: the last character of a
+    signature can be changed without breaking it, so a fingerprint of the text
+    would let a signed-out token back in. Tokens from before `jti` are known by
+    who they are for and when they were made.
+    """
+    issued = payload.get("jti")
+    if issued:
+        return str(issued)[:64]
+    return hashlib.sha256(
+        f"{payload.get('sub')}:{payload.get('iat')}:{payload.get('exp')}".encode()
+    ).hexdigest()
 
 
 def create_signed_token(
@@ -78,9 +97,10 @@ def create_password_reset_token(subject: str, email: str, token_version: int) ->
     )
 
 
-def decode_access_token(token: str) -> dict:
+def decode_access_token(token: str, *, allow_expired: bool = False) -> dict:
     return jwt.decode(
         token,
         settings.secret_key,
         algorithms=[settings.jwt_algorithm],
+        options={"verify_exp": not allow_expired},
     )

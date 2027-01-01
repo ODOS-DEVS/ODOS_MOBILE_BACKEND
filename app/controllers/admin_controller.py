@@ -14,6 +14,7 @@ from app.controllers.vendor_controller import (
 from app.core.auth import require_admin
 from app.core.security import hash_password
 from app.models import (
+    FlashSaleNomination,
     NotificationEvent,
     NotificationRead,
     Order,
@@ -25,7 +26,7 @@ from app.models import (
     VendorApplication,
     VendorStatus,
 )
-from app.models.chat import ChatThread, ChatThreadType, SupportChatStatus
+from app.models.service import Service
 from app.models.wallet import VendorWithdrawalRequest
 from app.schemas.admin import (
     AdminBootstrapStatusRead,
@@ -35,6 +36,9 @@ from app.schemas.admin import (
 from app.schemas.user import AuthToken, UserCreate
 from app.services.inventory_service import LOW_STOCK_THRESHOLD
 from app.services.media_service import remove_media_file, save_image_upload
+from app.services.notification_audience import PRIVATE_KINDS
+from app.services.order_state_service import EARNED_REVENUE
+from app.services.support_desk import count_waiting
 
 SUPPORTED_ACCOUNT_STATUSES = {"active", "blocked", "inactive"}
 SUPPORTED_VENDOR_STATUSES = {"active", "suspended"}
@@ -296,19 +300,26 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         total_orders=db.scalar(select(func.count(Order.id))) or 0,
         pending_orders=db.scalar(
             select(func.count(Order.id)).where(
-                Order.vendor_status.in_(["pending", "confirmed", "processing", "ready"])
+                Order.vendor_status.in_(["pending", "confirmed", "processing", "ready"]),
+                # Nobody can fulfil an order that was never paid for.
+                Order.payment_status == "paid",
             )
         )
         or 0,
         total_revenue=round(
-            float(db.scalar(select(func.coalesce(func.sum(Order.total_amount), 0.0))) or 0.0),
+            float(
+                db.scalar(
+                    select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(*EARNED_REVENUE)
+                )
+                or 0.0
+            ),
             2,
         ),
         revenue_today=round(
             float(
                 db.scalar(
                     select(func.coalesce(func.sum(Order.total_amount), 0.0)).where(
-                        Order.created_at >= today_start
+                        Order.created_at >= today_start, *EARNED_REVENUE
                     )
                 )
                 or 0.0
@@ -337,17 +348,25 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
             )
         )
         or 0,
-        support_waiting_on_admin=db.scalar(
-            select(func.count(ChatThread.id)).where(
-                ChatThread.thread_type == ChatThreadType.SUPPORT,
-                ChatThread.support_status == SupportChatStatus.WAITING_ON_ADMIN,
-            )
-        )
-        or 0,
+        support_waiting_on_admin=count_waiting(db),
         pending_withdrawals=db.scalar(
             select(func.count(VendorWithdrawalRequest.id)).where(
                 VendorWithdrawalRequest.status.in_(["pending", "approved"])
             )
+        )
+        or 0,
+        pending_flash_sale_nominations=db.scalar(
+            select(func.count(FlashSaleNomination.id)).where(
+                FlashSaleNomination.status == "pending"
+            )
+        )
+        or 0,
+        pending_service_listings=db.scalar(
+            select(func.count(Service.id)).where(Service.status == "pending_review")
+        )
+        or 0,
+        pending_service_providers=db.scalar(
+            select(func.count(Store.id)).where(*awaiting_provider_decision())
         )
         or 0,
     )
@@ -363,6 +382,8 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
     recent_notifications = list(
         db.scalars(
             select(NotificationEvent)
+            .options(selectinload(NotificationEvent.user))
+            .where(NotificationEvent.kind.notin_(PRIVATE_KINDS))
             .order_by(NotificationEvent.created_at.desc())
             .limit(5)
         ).all()
@@ -675,6 +696,7 @@ from app.controllers.admin.promotions import (  # noqa: E402,F401  (re-exported)
     update_admin_flash_sale_event,
     update_admin_promo_banner,
 )
+from app.controllers.admin.services import awaiting_provider_decision  # noqa: E402
 from app.controllers.admin.vouchers import (  # noqa: E402,F401  (re-exported)
     _apply_voucher_upsert,
     _get_admin_voucher,

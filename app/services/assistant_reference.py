@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Market, Product, Store
 from app.schemas.assistant import AssistantReferenceContext
+from app.services.inventory_service import customer_visible_product_filters
 
 
 def normalize_reference_context(
@@ -72,7 +73,7 @@ def _resolve_store(db: Session, normalized: dict[str, str]) -> dict[str, str]:
     if store.address:
         resolved["address"] = store.address
     if store.description:
-        resolved["description"] = store.description
+        resolved["description"] = store.description[:600]
     if store.rating is not None:
         resolved["rating"] = f"{store.rating:.1f}"
     if market and market.title:
@@ -92,7 +93,7 @@ def _resolve_store(db: Session, normalized: dict[str, str]) -> dict[str, str]:
 
 
 def _resolve_product(db: Session, normalized: dict[str, str]) -> dict[str, str]:
-    product = db.scalar(select(Product).where(Product.id == normalized["product_id"]))
+    product = db.scalar(select(Product).where(Product.id == normalized["product_id"], customer_visible_product_filters()))
     if product is None:
         return normalized
 

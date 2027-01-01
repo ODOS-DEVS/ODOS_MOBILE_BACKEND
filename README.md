@@ -4,12 +4,14 @@ The API behind ODOS — a multi-vendor marketplace. One shopper's cart can hold
 products from several vendors; each vendor fulfils and delivers their own part
 of the order. Most of the interesting logic in here follows from that.
 
-Serves the mobile app, the vendor tools inside it, and the admin dashboard.
+Serves the shopping app, the website, the rider app and the admin dashboard.
 
 | | |
 |---|---|
 | Mobile app | [ODOS_MOBILE_CLIENT](https://github.com/ODOS-DEVS/ODOS_MOBILE_CLIENT) |
 | Admin dashboard | [ODOS_ADMIN](https://github.com/ODOS-DEVS/ODOS_ADMIN) |
+| Website | [web_odos](https://github.com/ODOS-DEVS/web_odos) |
+| Rider app | [ODOS_DELIVERY_APP](https://github.com/ODOS-DEVS/ODOS_DELIVERY_APP) |
 
 ## What it's built on
 
@@ -17,6 +19,11 @@ FastAPI, SQLAlchemy 2, Alembic, PostgreSQL. Redis for rate limiting and
 catalogue caching, Celery for background and scheduled work, WebSockets for
 live admin and catalogue updates. Paystack for payments, Cloudinary for media,
 Brevo for email, Arkesel for SMS. Deployed with Coolify on a self-hosted VPS.
+
+## Accounts for testers
+
+`python scripts/test_accounts.py on` makes a test shop with two GH₵ 1 products and free delivery, three shoppers,
+a seller and two riders, with a password you choose. `off` switches them all off again.
 
 ## The API reference is generated, not written
 

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.models import NotificationEvent, User, UserRole
 
 
 # --- INT-001: shoppers see their own order status updates --------------------------

@@ -59,7 +59,11 @@ from app.schemas.payment import (
 )
 from app.services.delivery_lifecycle_service import admin_override_deliver, dispatch_order
 from app.services.delivery_service import delivery_method_label, get_delivery_config
-from app.services.notification_audience import ORDER_STATUS_UPDATE_KIND
+from app.services.notification_audience import (
+    ORDER_STATUS_UPDATE_KIND,
+    PRIVATE_KINDS,
+    is_delivery_news_for_someone_else,
+)
 from app.services.order_state_service import can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import (
@@ -158,7 +162,7 @@ def _serialize_order_detail(db: Session, order: Order) -> AdminOrderDetailRead:
         shipping_amount=round(order.shipping_amount, 2),
         discount_amount=round(order.discount_amount, 2),
         delivery_method=method,
-        delivery_method_label=delivery_method_label(method, delivery_config),
+        delivery_method_label=delivery_method_label(method, delivery_config, order.deliver_on),
         progress=order.progress,
         tracking_eta=order.tracking_eta,
         cancellation_reason=order.cancellation_reason,
@@ -174,6 +178,7 @@ def _serialize_order_detail(db: Session, order: Order) -> AdminOrderDetailRead:
         address_street=order.address_street,
         address_city=order.address_city,
         address_region=order.address_region,
+        address_line=order.address_line,
         payment_type=order.payment_type,
         payment_label=order.payment_label,
         payment_provider=order.payment_provider,
@@ -203,6 +208,10 @@ def _serialize_notification(notification: NotificationEvent, *, is_read: bool) -
         title=notification.title,
         message=notification.body,
         read=is_read,
+        for_someone_else=is_delivery_news_for_someone_else(
+            notification.kind, recipient_is_staff=notification.user.role == "admin"
+        ),
+        route_type=notification.route_type,
         created_at=notification.created_at,
     )
 
@@ -758,7 +767,12 @@ def list_admin_notifications(
     offset: int = 0,
 ) -> AdminPageRead[AdminNotificationRead]:
     require_admin(current_user)
-    statement = select(NotificationEvent).order_by(NotificationEvent.created_at.desc())
+    statement = (
+        select(NotificationEvent)
+        .options(selectinload(NotificationEvent.user))
+        .where(NotificationEvent.kind.notin_(PRIVATE_KINDS))
+        .order_by(NotificationEvent.created_at.desc())
+    )
     notifications, has_more = paginate_scalars(db, statement, limit=limit, offset=offset)
     read_keys = set(
         db.scalars(

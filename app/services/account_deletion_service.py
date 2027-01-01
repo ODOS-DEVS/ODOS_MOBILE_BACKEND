@@ -20,24 +20,50 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
+from app.controllers.courier_controller import forget_position
 from app.models import (
+    ACTIVE_STATUSES,
+    Booking,
     CartItem,
+    ContentReport,
+    Courier,
+    CourierApplication,
+    CourierStatus,
+    CourierWallet,
+    CourierWithdrawalRequest,
     CustomerWallet,
+    Delivery,
+    DeliveryStatus,
     Order,
+    OrderItem,
     OrderPackage,
+    ProviderTeamMember,
+    ReturnRequest,
     SavedAddress,
     SavedPaymentMethod,
+    Store,
     User,
     UserAuthAccount,
     UserBehaviorEvent,
+    UserBlock,
     UserVerifiedPhone,
+    VendorApplication,
+    VendorRiderInvite,
     VendorWallet,
     VendorWithdrawalRequest,
     WishlistItem,
 )
+from app.models.courier import COURIER_SUSPENDED
+from app.schemas.courier import DOCUMENT_KINDS
+from app.services.media_service import remove_private_document
+from app.services.profile_photo_service import remove_profile_photo
+from app.services.realtime_service import realtime_manager
+from app.services.return_request_service import TERMINAL_RETURN_STATUSES
+from app.services.service_booking_state import TERMINAL_STATUSES as SETTLED_BOOKING_STATUSES
+from app.services.store_lifecycle_service import delete_store, is_deleted
 
 # An order still moving is an obligation between two people. Neither side gets
 # to walk away from it by closing an account.
@@ -63,7 +89,9 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
     )
     if open_orders:
         blockers.append(
-            f"You have {open_orders} order(s) still in progress. "
+            "You have an order still in progress. It needs to arrive or be cancelled first."
+            if open_orders == 1
+            else f"You have {open_orders} orders still in progress. "
             "They need to arrive or be cancelled first."
         )
 
@@ -72,7 +100,7 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
     )
     if customer_balance and customer_balance > 0:
         blockers.append(
-            f"Your wallet still holds {customer_balance:.2f}. "
+            f"Your wallet still holds GH₵{customer_balance:,.2f}. "
             "Spend it or contact support for a refund first."
         )
 
@@ -87,7 +115,9 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
     )
     if open_packages:
         blockers.append(
-            f"You have {open_packages} customer order(s) left to fulfil. "
+            "You have a customer order left to fulfil. Complete or cancel it first."
+            if open_packages == 1
+            else f"You have {open_packages} customer orders left to fulfil. "
             "Complete or cancel them first."
         )
 
@@ -100,7 +130,7 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
         )
         if owed > 0:
             blockers.append(
-                f"Your vendor wallet still holds {owed:.2f}. "
+                f"Your seller wallet still holds GH₵{owed:,.2f}. "
                 "Withdraw it before deleting your account."
             )
 
@@ -112,11 +142,145 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
     )
     if open_withdrawals:
         blockers.append(
-            f"You have {open_withdrawals} withdrawal(s) being processed. "
+            "You have a withdrawal being processed. Wait for it to complete."
+            if open_withdrawals == 1
+            else f"You have {open_withdrawals} withdrawals being processed. "
             "Wait for them to complete."
         )
 
+    blockers += _return_and_booking_blockers(db, user)
+    return blockers + _rider_blockers(db, user)
+
+
+def _return_and_booking_blockers(db: Session, user: User) -> list[str]:
+    """Either side of a return or a booked job is still waiting on the other."""
+    open_returns = select(ReturnRequest.id).where(ReturnRequest.status.notin_(TERMINAL_RETURN_STATUSES)).limit(1)
+    open_bookings = select(Booking.id).where(Booking.status.notin_(SETTLED_BOOKING_STATUSES)).limit(1)
+    questions = (
+        (
+            open_returns.where(ReturnRequest.user_id == user.id),
+            "You have a return that isn't settled yet. Wait for it to finish first.",
+        ),
+        (
+            open_returns.join(OrderItem, ReturnRequest.order_item_id == OrderItem.id).where(
+                OrderItem.vendor_user_id == user.id
+            ),
+            "A customer's return is waiting on your shop. Settle it first.",
+        ),
+        (
+            open_bookings.where(Booking.customer_user_id == user.id),
+            "You have a service booking still open. Finish or cancel it first.",
+        ),
+        (
+            open_bookings.where(Booking.provider_user_id == user.id),
+            "A customer has a booking with you. Finish or cancel it first.",
+        ),
+    )
+    return [told for question, told in questions if db.scalar(question)]
+
+
+def _rider_blockers(db: Session, user: User) -> list[str]:
+    """A rider holding someone's package, or owed money, can't walk away either."""
+    courier = db.scalar(select(Courier).where(Courier.user_id == user.id))
+    if courier is None:
+        return []
+    blockers = []
+    # Failed ones too: until the shop confirms it, the package is still with them.
+    holding = db.scalar(
+        select(Delivery.id)
+        .where(
+            Delivery.courier_id == courier.id,
+            Delivery.status.in_({*ACTIVE_STATUSES, DeliveryStatus.DELIVERY_FAILED.value}),
+        )
+        .limit(1)
+    )
+    if holding:
+        blockers.append("You still have a delivery. Finish it, or hand it back, first.")
+    wallet = db.scalar(select(CourierWallet).where(CourierWallet.courier_id == courier.id))
+    if wallet and (wallet.available_balance or 0) > 0:
+        blockers.append(
+            f"Your rider wallet still holds GH₵{wallet.available_balance:,.2f}. "
+            "Withdraw it, or contact ODOS support if it is less than you can withdraw."
+        )
+    if db.scalar(
+        select(CourierWithdrawalRequest.id)
+        .where(
+            CourierWithdrawalRequest.courier_id == courier.id,
+            CourierWithdrawalRequest.status.in_(OPEN_WITHDRAWAL_STATUSES),
+        )
+        .limit(1)
+    ):
+        blockers.append("A withdrawal from your rider wallet is still being paid. Wait for it to arrive.")
     return blockers
+
+
+def _erase_rider(db: Session, user: User) -> list[str]:
+    """Everything a rider account says about the person. The deliveries and the
+    wallet's ledger stay, attached to nobody. Returns the private documents to
+    destroy once the rest is committed."""
+    documents: list[str] = []
+    application = db.scalar(select(CourierApplication).where(CourierApplication.user_id == user.id))
+    if application is not None:
+        documents = [
+            key for kind in DOCUMENT_KINDS if (key := getattr(application, f"{kind}_document_key", None))
+        ]
+        db.execute(delete(VendorRiderInvite).where(VendorRiderInvite.phone_number == application.phone_number))
+        db.delete(application)
+    courier = db.scalar(select(Courier).where(Courier.user_id == user.id))
+    if courier is not None:
+        courier.is_online = False
+        courier.status = COURIER_SUSPENDED
+        courier.suspended_reason = "Account deleted"
+        courier.plate_number = None
+        forget_position(courier)
+        wallet = db.scalar(select(CourierWallet).where(CourierWallet.courier_id == courier.id))
+        if wallet is not None:
+            wallet.payout_account_name = wallet.payout_account_number = None
+            wallet.payout_provider = wallet.payout_provider_code = None
+            wallet.paystack_recipient_code = None
+        db.execute(
+            update(CourierWithdrawalRequest)
+            .where(CourierWithdrawalRequest.courier_id == courier.id)
+            .values(payout_account_name="Deleted user", payout_account_number="deleted")
+        )
+    user.courier_status = CourierStatus.NONE
+    return documents
+
+
+def _erase_seller(db: Session, user: User) -> list[str]:
+    """Closes any shop still open, and takes the person out of the seller records.
+    Returns the private documents to destroy once the rest is committed."""
+    documents: list[str] = []
+    for store in db.scalars(select(Store).where(Store.vendor_user_id == user.id)):
+        if not is_deleted(store):
+            delete_store(db, store, actor=user)
+        if store.business_certificate_key:
+            documents.append(store.business_certificate_key)
+        store.business_certificate_key = None
+        store.phone = store.email = store.whatsapp_url = None
+        store.address = store.latitude = store.longitude = None
+        db.execute(
+            update(ProviderTeamMember)
+            .where(ProviderTeamMember.store_id == store.id)
+            .values(phone_number=None, email=None)
+        )
+
+    wallet = db.scalar(select(VendorWallet).where(VendorWallet.vendor_user_id == user.id))
+    if wallet is not None:
+        wallet.payout_account_name = wallet.payout_account_number = None
+        wallet.payout_provider = wallet.payout_provider_code = None
+        wallet.paystack_recipient_code = None
+
+    for application in db.scalars(select(VendorApplication).where(VendorApplication.user_id == user.id)):
+        if application.business_certificate_key:
+            documents.append(application.business_certificate_key)
+        application.business_certificate_key = None
+        application.ghana_card_number = application.business_registration_number = None
+        application.phone_number = "deleted"
+        application.whatsapp_number = None
+        application.store_location = application.store_latitude = application.store_longitude = None
+    # An approved shop and its application can name the same file.
+    return list(dict.fromkeys(documents))
 
 
 def delete_account(db: Session, user: User) -> None:
@@ -138,7 +302,7 @@ def delete_account(db: Session, user: User) -> None:
     user.email = f"deleted-{marker}@odos.invalid"
     user.phone_number = None
     user.full_name = "Deleted user"
-    user.avatar_url = None
+    photo, user.avatar_url = user.avatar_url, None
     user.date_of_birth = None
     user.gender = None
     user.city = None
@@ -147,7 +311,7 @@ def delete_account(db: Session, user: User) -> None:
     # Nothing should be able to sign in as this account again: no password, no
     # linked provider, and every issued token invalidated.
     user.hashed_password = None
-    user.expo_push_token = None
+    user.expo_push_token = user.push_session_key = None
     user.is_active = False
     user.is_verified = False
     user.phone_verified = False
@@ -168,7 +332,21 @@ def delete_account(db: Session, user: User) -> None:
         (UserBehaviorEvent, UserBehaviorEvent.user_id),
         (UserVerifiedPhone, UserVerifiedPhone.user_id),
         (UserAuthAccount, UserAuthAccount.user_id),
+        # Only the blocks they made. Blocks other people made against them stay,
+        # or their old reviews would come back to somebody who chose not to see them.
+        (UserBlock, UserBlock.blocker_user_id),
     ):
         db.execute(delete(model).where(column == user.id))
 
+    # Reports survive on both sides: leaving must not wipe what was reported.
+    # What this person wrote to ODOS about it goes.
+    db.execute(
+        update(ContentReport).where(ContentReport.reporter_user_id == user.id).values(note=None)
+    )
+
+    documents = _erase_rider(db, user) + _erase_seller(db, user)
     db.commit()
+    realtime_manager.close_user_sync(str(user.id))
+    remove_profile_photo(db, photo)
+    for key in documents:
+        remove_private_document(key)

@@ -69,3 +69,15 @@ def test_a_full_edit_still_carries_everything():
     assert set(payload.model_dump(exclude_unset=True)) == {
         "name", "description", "category", "price", "stock"
     }
+
+
+def test_the_forms_carry_every_field_a_seller_can_set():
+    """A field in the schema but not in the form is dropped without a word."""
+    import inspect
+
+    from app.routes.vendor import add_vendor_product, patch_vendor_product
+    from app.schemas.vendor import VendorProductCreate
+
+    for schema, route in ((VendorProductCreate, add_vendor_product), (VendorProductUpdate, patch_vendor_product)):
+        taken = set(inspect.signature(route).parameters) | {"status"}
+        assert set(schema.model_fields) - {"image_urls"} <= taken, set(schema.model_fields) - taken

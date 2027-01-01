@@ -59,9 +59,10 @@ def test_a_negotiated_quantity_is_capped_across_lines(monkeypatch):
     monkeypatch.setattr(negotiation, "live_agreement_for", lambda *_a, **_k: agreement)
     line = lambda qty: SimpleNamespace(product_id="p1", quantity=qty, title="Rug",  # noqa: E731
                                        selected_color=None, selected_size=None)
-    assert get_negotiated_price_map(None, [line(2)], "u")          # within the agreement
+    db = SimpleNamespace(scalars=lambda _query: ["p1"])            # the products with a deal
+    assert get_negotiated_price_map(db, [line(2)], "u")            # within the agreement
     with pytest.raises(ValueError, match="covers 2"):
-        get_negotiated_price_map(None, [line(2), line(2)], "u")
+        get_negotiated_price_map(db, [line(2), line(2)], "u")
 
 
 # --- BIZ-011 -----------------------------------------------------------------------

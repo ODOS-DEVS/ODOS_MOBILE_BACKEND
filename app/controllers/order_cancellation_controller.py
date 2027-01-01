@@ -25,8 +25,14 @@ from app.models import Order, Product, User
 from app.models.order_refund import OrderRefund
 from app.schemas.order import AdminOrderRefundRead, OrderRefundRead
 from app.services import order_state_service as st
+from app.services.delivery_settlement_service import (
+    CUSTOMER_SIDE_REASONS,
+    returned_deliveries,
+    returned_delivery,
+)
 from app.services.inventory_service import record_stock_change
 from app.services.money_text import cedis
+from app.services.negotiation_service import give_back_agreements
 from app.services.order_timeline_service import record_order_status_event
 from app.services.refund_service import (
     open_refund_for,
@@ -48,7 +54,9 @@ CUSTOMER_REASONS = {
     "duplicate_order",
     "other",
 }
-VENDOR_REASONS = {"out_of_stock", "product_unavailable", "listing_error", "cannot_fulfil", "other"}
+VENDOR_REASONS = {
+    "out_of_stock", "product_unavailable", "listing_error", "cannot_fulfil", "buyer_requested", "other",
+}
 ADMIN_REASONS = {"payment_concern", "policy_violation", "vendor_issue", "customer_request", "system_error", "other"}
 
 
@@ -64,7 +72,7 @@ def _load(db: Session, order_id: str) -> Order:
     return order
 
 
-def _notify(db: Session, user_id, *, order: Order, kind: str, title: str, body: str, accent="neutral"):
+def _notify(db: Session, user_id, *, order: Order, kind: str, title: str, body: str, accent="neutral", to_shop=False):
     recipient = db.get(User, user_id) if user_id else None
     if not recipient:
         return
@@ -78,7 +86,7 @@ def _notify(db: Session, user_id, *, order: Order, kind: str, title: str, body: 
             icon="close-circle-outline",
             accent=accent,
             action_label="View order",
-            route_type="order",
+            route_type="vendor_order" if to_shop else "order",
             route_target_id=str(order.id),
         )
     except Exception:
@@ -104,6 +112,30 @@ def _has_open_payment_attempt(db: Session, order: Order) -> bool:
         )
         is not None
     )
+
+
+def _sent_packages(db: Session, order: Order) -> list:
+    """Packages that left their shop and aren't back on its shelf, delivered ones included."""
+    return [
+        package
+        for package in (getattr(order, "packages", None) or [])
+        if (package.vendor_status or "").strip().lower() in st.AFTER_DISPATCH
+        and returned_delivery(db, order, package) is None
+    ]
+
+
+def _live_packages(order: Order) -> list:
+    return [p for p in (getattr(order, "packages", None) or []) if (p.vendor_status or "") != "cancelled"]
+
+
+def fee_was_earned(delivery) -> bool:
+    """The rider made the trip and the customer wasn't there to take it, so the
+    delivery fee is kept (D12)."""
+    return delivery.failure_reason in CUSTOMER_SIDE_REASONS
+
+
+def can_resell(delivery) -> bool:
+    return delivery.failure_reason != "package_damaged"
 
 
 def _order_vendor_ids(db: Session, order: Order) -> list[uuid.UUID]:
@@ -155,6 +187,8 @@ def request_cancellation(
         order,
         actor_role=actor_role,
         payment_attempt_open=_has_open_payment_attempt(db, order),
+        back_at_shop=bool(returned_deliveries(db, order)),
+        part_sent=len(_live_packages(order)) > 1 and bool(_sent_packages(db, order)),
     )
     if not decision.allowed:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=decision.reason)
@@ -181,6 +215,7 @@ def request_cancellation(
             _notify(
                 db,
                 vendor_id,
+                to_shop=True,
                 order=order,
                 kind="order_cancellation_requested",
                 title="Cancellation requested",
@@ -213,12 +248,27 @@ def decide_cancellation(
     """A vendor or admin answering a held request."""
     order = _load(db, order_id)
 
-    decision = st.can_decide_cancellation(order)
-    if not decision.allowed:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=decision.reason)
-
     if actor_role == "vendor" and user.id not in _order_vendor_ids(db, order):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That order was not found.")
+
+    # A shop answers for its own package, never for another shop's.
+    live = _live_packages(order)
+    own = next((p for p in live if p.vendor_user_id == user.id), None) if actor_role == "vendor" else None
+    sent = _sent_packages(db, order)
+    decision = st.can_decide_cancellation(
+        order, approve=approve, sent=own in sent if own is not None else bool(sent)
+    )
+    if not decision.allowed:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=decision.reason)
+    if approve and actor_role == "vendor" and len(live) > 1:
+        if own is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="You've already cancelled your part of this order."
+            )
+        cancel_vendor_package(
+            db, user, order_id, user.id, reason_code="buyer_requested", note=note, actor_role="vendor"
+        )
+        return _load(db, order_id)
 
     order.cancellation_decided_at = datetime.now(UTC)
     order.cancellation_decided_by = user.id
@@ -261,6 +311,8 @@ def _finalise_cancellation(
     ever been paid.
     """
     now = datetime.now(UTC)
+    # Read before anything moves: these are the trips that came back undelivered.
+    returned = returned_deliveries(db, order)
     order.status = st.ORDER_CANCELLED
     order.cancellation_status = st.CANCEL_COMPLETED
     order.cancelled_at = now
@@ -269,17 +321,20 @@ def _finalise_cancellation(
     order.cancellation_decided_at = order.cancellation_decided_at or now
     order.cancellation_decided_by = order.cancellation_decided_by or decided_by.id
 
-    _restore_inventory(db, order)
+    _restore_inventory(db, order, back_at_shop=bool(returned) and all(map(can_resell, returned)))
     # After the release, not before: release skips packages already marked
     # cancelled (their stock came back when they were cancelled on their own).
     _cancel_live_packages(order, now=now)
 
     refund: OrderRefund | None = None
     if st.refund_is_owed(order):
-        refund = _open_refund(db, order, initiated_by=decided_by)
+        refund = _open_refund(
+            db, order, initiated_by=decided_by, include_delivery=not returned or not all(map(fee_was_earned, returned))
+        )
         order.refund_status = st.REFUND_PENDING
     else:
         order.refund_status = st.REFUND_NOT_APPLICABLE
+        give_back_agreements(db, order)
 
     record_order_status_event(
         db,
@@ -316,7 +371,7 @@ def _finalise_cancellation(
     # holding the payment. Saying so is the difference between a notice and a scare.
     vendor_body = f"Order #{order.order_number} was cancelled. Do not prepare or dispatch it."
     if refund is not None:
-        vendor_body += " ODOS is refunding the customer — nothing is owed by you."
+        vendor_body += " ODOS is refunding the customer, and nothing is owed by you."
     # Unpaid orders never reached a vendor, so they hear nothing about them
     # (BIZ-002: vendors were told "Paid order cancelled" about orders they
     # could not see).
@@ -325,6 +380,7 @@ def _finalise_cancellation(
         _notify(
             db,
             vendor_id,
+            to_shop=True,
             order=order,
             kind="order_cancelled",
             title="Paid order cancelled",
@@ -365,18 +421,20 @@ def _cancel_live_packages(order: Order, *, now: datetime) -> None:
     order.cancelled_at = order.cancelled_at or now
 
 
-def _restore_inventory(db: Session, order: Order) -> None:
+def _restore_inventory(db: Session, order: Order, *, back_at_shop: bool = False) -> None:
     """Give back exactly the stock this order holds, once (D1).
 
     It used to add every line's quantity back whatever had been taken, so
     cancelling an *unpaid* order -- which had taken nothing -- created stock
     (BIZ-001). `release_order_inventory` knows what the order holds and
     refuses to give it back twice; goods already dispatched come back through
-    a return instead.
+    a return instead, unless the rider brought them back (`back_at_shop`).
     """
     from app.services.order_reservation_service import release_order_inventory
 
-    release_order_inventory(db, order, note=f"Order #{order.order_number} cancelled")
+    release_order_inventory(
+        db, order, note=f"Order #{order.order_number} cancelled", back_at_shop=back_at_shop
+    )
 
 
 def _open_refund(
@@ -745,6 +803,7 @@ def settle_cancelled_package(
     *,
     initiated_by: User,
     previous_stage: str,
+    lost: bool = False,
 ) -> OrderRefund | None:
     """The money and stock consequences of one package being cancelled.
 
@@ -759,6 +818,9 @@ def settle_cancelled_package(
     Both callers overwrite `vendor_status` first, so reading it here would
     always see "cancelled" and the dispatch check below would never fire.
 
+    `lost`: the package never came back from an ODOS rider, so nothing is
+    restocked, and the delivery fee is refunded because nothing was delivered.
+
     Does not commit: the caller owns the transaction.
     """
     vendor_user_id = package.vendor_user_id if package is not None else None
@@ -770,7 +832,10 @@ def settle_cancelled_package(
     # And only if the order holds stock at all: an unpaid legacy order took
     # none, so there is nothing to give back (BIZ-001). Lines restocked here are
     # skipped by a later whole-order release (see release_order_inventory).
-    if (previous_stage or "").strip().lower() not in st.AFTER_DISPATCH and order_holds_inventory(order):
+    dispatched = (previous_stage or "").strip().lower() in st.AFTER_DISPATCH
+    returned = returned_delivery(db, order, package) if dispatched and package is not None else None
+    on_the_shelf = not dispatched or (returned is not None and can_resell(returned))
+    if on_the_shelf and order_holds_inventory(order):
         for item in order.items:
             if vendor_user_id is not None and item.vendor_user_id != vendor_user_id:
                 continue
@@ -792,15 +857,24 @@ def settle_cancelled_package(
     if st.refund_is_owed(order):
         # D12: before dispatch the shopper gets the package's delivery fee back
         # too; once it has left with a courier that trip was made and is kept.
-        dispatched = (previous_stage or "").strip().lower() in st.AFTER_DISPATCH
+        # Unless it came back for a reason that wasn't the shopper's.
         refund = _open_refund(
             db,
             order,
             initiated_by=initiated_by,
             vendor_user_id=vendor_user_id,
-            include_delivery=not dispatched,
+            include_delivery=(
+                not dispatched or lost or (returned is not None and not fee_was_earned(returned))
+            ),
         )
         order.refund_status = st.REFUND_PENDING
+
+    if package is not None:
+        # A rider on the way to collect this bag shouldn't get there for nothing.
+        # When the whole order closes, delivery_order_sync does the same.
+        from app.services.delivery_order_sync import call_off_package
+
+        call_off_package(db, order, package)
 
     # The parent order only closes when nothing is left to fulfil.
     live_packages = [
@@ -810,6 +884,20 @@ def settle_cancelled_package(
         order.status = st.ORDER_CANCELLED
         order.cancellation_status = st.CANCEL_COMPLETED
         order.cancelled_at = datetime.now(UTC)
+        order.tracking_eta = None
+    elif package is not None:
+        # When every other shop has already delivered, this was the last thing
+        # outstanding: the order is finished, and can be returned and reviewed.
+        from app.services.loyalty_service import award_order_loyalty_points
+        from app.services.order_package_service import recompute_order_rollup
+
+        recompute_order_rollup(order)
+        if order.status == st.ORDER_DELIVERED:
+            order.tracking_eta = None
+            try:
+                award_order_loyalty_points(db, order)
+            except Exception:
+                logger.exception("Failed to award loyalty points for order %s", order.id)
 
     return refund
 
@@ -861,8 +949,13 @@ def cancel_vendor_package(
         (p for p in (order.packages or []) if p.vendor_user_id == vendor_user_id), None
     )
     previous_stage = (package.vendor_status or "") if package is not None else st.vendor_stage(order)
+    if previous_stage == "cancelled":
+        # Its money and stock have been given back. Once.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="That part of the order is already cancelled."
+        )
     if package is not None:
-        if previous_stage in st.AFTER_DISPATCH:
+        if previous_stage in st.AFTER_DISPATCH and returned_delivery(db, order, package) is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="That package has already been dispatched and cannot be cancelled here.",
@@ -899,7 +992,9 @@ def cancel_vendor_package(
         ),
         body=(
             (
-                f"The seller on order #{order.order_number} cannot fulfil it."
+                f"The seller accepted your request on order #{order.order_number}."
+                if reason_code == "buyer_requested"
+                else f"The seller on order #{order.order_number} cannot fulfil it."
                 if order.status == st.ORDER_CANCELLED
                 else f"One seller on order #{order.order_number} cannot fulfil their items."
             )

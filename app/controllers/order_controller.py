@@ -47,6 +47,7 @@ from app.services.delivery_service import (
     resolve_delivery_amount,
     tracking_eta_after_payment,
 )
+from app.services.distance_pricing import DistanceTerms, distance_terms, plan_trips, quote_by_distance
 from app.services.email_service import (
     send_admin_delivery_problem_email,
     send_admin_return_request_email,
@@ -64,7 +65,7 @@ from app.services.package_pricing_service import (
     packages_shipping_total,
     quote_packages,
 )
-from app.services.pricing_service import compute_server_subtotal
+from app.services.pricing_service import compute_server_subtotal, line_key
 from app.services.promotion_engine import calculate_best_discount
 from app.services.push_service import (
     build_push_data,
@@ -304,15 +305,18 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
     #
     # Read from the same set the catalogue filters on, so "sellable" means one
     # thing across the system rather than two that drift.
-    sellable_store_ids = set(
-        db.scalars(
-            select(Store.id).where(
+    #
+    # A shop on vacation is still shown, but takes no new orders.
+    sellable = {
+        store.id: store.is_on_vacation
+        for store in db.execute(
+            select(Store.id, Store.is_on_vacation).where(
                 Store.id.in_({p.store_id for p in products.values() if p.store_id}),
                 Store.status.in_(SELLABLE_STORE_STATUSES),
                 Store.deleted_at.is_(None),
             )
         ).all()
-    )
+    }
 
     for item in items:
         product = products.get(item.product_id)
@@ -329,10 +333,18 @@ def _validate_checkout_items(db: Session, items: list[OrderItemCreate]) -> None:
         # Deliberately the same wording as an unavailable product. Whose shop
         # was suspended, and why, is not a shopper's business -- and it is the
         # same outcome for them either way.
-        if product.store_id not in sellable_store_ids:
+        if product.store_id not in sellable:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{product.title or item.title} is no longer available.",
+            )
+        if sellable[product.store_id]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"The shop selling {product.title or item.title} is on vacation and isn't "
+                    "taking orders right now. Remove it to check out."
+                ),
             )
         if product.stock < item.quantity:
             remaining = max(product.stock, 0)
@@ -357,8 +369,13 @@ def _load_product_snapshot_map(
             "store_id": store_id,
             "image_url": image_url,
             "image_key": image_key,
+            "image_urls": image_urls,
+            "title": title,
+            "category": category,
         }
-        for product_id, is_returnable, vendor_user_id, store_id, image_url, image_key in db.execute(
+        for (
+            product_id, is_returnable, vendor_user_id, store_id, image_url, image_key, image_urls, title, category,
+        ) in db.execute(
             select(
                 Product.id,
                 Product.is_returnable,
@@ -366,6 +383,9 @@ def _load_product_snapshot_map(
                 Product.store_id,
                 Product.image_url,
                 Product.image_key,
+                Product.image_urls,
+                Product.title,
+                Product.category,
             ).where(Product.id.in_([item.product_id for item in payload.items]))
         ).all()
     }
@@ -447,6 +467,16 @@ def _applied_vouchers(db: Session, promo_result) -> list[tuple[object, object]]:
     return found
 
 
+def plan_for_flat_order(db: Session, groups, payload: OrderCreate) -> list[int | None]:
+    """An app with flat fees still gets its shops collected in one trip."""
+    if payload.address_latitude is None or payload.address_longitude is None:
+        return [None] * len(groups)
+    return plan_trips(
+        db, [group.store for group in groups], (payload.address_latitude, payload.address_longitude),
+        (distance_terms(db) or DistanceTerms()).reach_km,
+    )
+
+
 def prepare_order_for_checkout(
     db: Session,
     user: User,
@@ -471,7 +501,7 @@ def prepare_order_for_checkout(
         ) from exc
 
     for item in payload.items:
-        pricing = resolved_prices.get(item.product_id)
+        pricing = resolved_prices.get(line_key(item))
         if pricing and abs(pricing.sale_price - item.unit_price) > 0.01:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -484,12 +514,31 @@ def prepare_order_for_checkout(
     # number. It now gets the server's own, derived from the cart's packages.
     delivery_config = get_delivery_config(db)
     package_groups = group_checkout_items(db, payload.items, product_snapshot_map)
-    delivery_options = build_package_delivery_options(
-        groups=package_groups,
-        region=payload.address_region,
-        city=payload.address_city,
-        config=delivery_config,
-    )
+    distance = None
+    terms = distance_terms(db) if payload.delivery_pricing == "distance" else None
+    if terms is not None:
+        pin = (
+            None
+            if payload.address_latitude is None or payload.address_longitude is None
+            else (payload.address_latitude, payload.address_longitude)
+        )
+        distance = quote_by_distance(
+            db, package_groups, method=payload.delivery_method, pin=pin,
+            product_ids=[item.product_id for item in payload.items], terms=terms, config=delivery_config,
+        )
+        if distance.needs_pin and payload.delivery_method != "collect":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mark your place on the map first. The delivery price depends on the distance.",
+            )
+        delivery_options = distance.options
+    else:
+        delivery_options = build_package_delivery_options(
+            groups=package_groups,
+            region=payload.address_region,
+            city=payload.address_city,
+            config=delivery_config,
+        )
     requested_option = next(
         (option for option in delivery_options if option.id == payload.delivery_method), None
     )
@@ -507,7 +556,15 @@ def prepare_order_for_checkout(
         delivery_options, payload.delivery_method or "economy"
     )
     validated_shipping = resolve_delivery_amount(delivery_options, delivery_method)
-    package_quotes = quote_packages(package_groups, delivery_method, delivery_config)
+    package_quotes = (
+        distance.packages if distance else quote_packages(package_groups, delivery_method, delivery_config)
+    )
+    if delivery_method == "collect":
+        trip_groups = None
+    elif distance:
+        trip_groups = distance.trip_groups
+    else:
+        trip_groups = plan_for_flat_order(db, package_groups, payload)
 
     # Belt and braces: the options total and the per-package sum are computed
     # from the same quotes, so a divergence means a bug in one of them rather
@@ -535,15 +592,31 @@ def prepare_order_for_checkout(
         voucher_code=payload.voucher_code,
         include_auto_apply=True,
     )
+    if abs(promo_result.discount_amount - payload.discount_amount) > 0.01:
+        # The website and older apps show only the code the shopper typed, not the
+        # promotions that apply by themselves. The discount they saw is the one they get.
+        shown = calculate_best_discount(
+            db,
+            user,
+            payload.items,
+            validated_shipping,
+            voucher_code=payload.voucher_code,
+            include_auto_apply=False,
+        )
+        if abs(shown.discount_amount - payload.discount_amount) <= 0.01:
+            promo_result = shown
+    # Neither note may commit: a wallet checkout holds the shopper's balance locked
+    # from before this point until the order is saved, and a commit lets go of it.
     if payload.voucher_code and promo_result.rejected_promotions:
         log_promo_rejections(
             db,
             user=user,
             rejections=promo_result.rejected_promotions,
             voucher_code=payload.voucher_code,
+            commit=False,
         )
     if promo_result.applied_promotions:
-        log_promo_applied(db, user=user, order=None, result=promo_result)
+        log_promo_applied(db, user=user, order=None, result=promo_result, commit=False)
 
     computed_discount = round(promo_result.discount_amount, 2)
     primary_voucher = promo_result.primary_voucher
@@ -573,7 +646,14 @@ def prepare_order_for_checkout(
         address_street=payload.address_street,
         address_city=payload.address_city,
         address_region=payload.address_region,
+        address_landmark=payload.address_landmark,
+        address_house_number=payload.address_house_number,
+        address_area=payload.address_area,
+        address_gps_code=payload.address_gps_code,
+        address_latitude=payload.address_latitude,
+        address_longitude=payload.address_longitude,
         delivery_instructions=payload.delivery_instructions,
+        deliver_on=distance.deliver_on if distance else None,
         payment_type=payload.payment_type,
         payment_label=payload.payment_label,
         payment_status="pending",
@@ -592,19 +672,26 @@ def prepare_order_for_checkout(
             else None
         ),
     )
+    from app.services.delivery_zone_service import dropoff_pin_for_order
+
+    order.address_latitude, order.address_longitude = dropoff_pin_for_order(db, order)
 
     for item in payload.items:
-        line_total = round(item.unit_price * item.quantity, 2)
-        computed_subtotal += line_total
         product_snapshot = product_snapshot_map.get(item.product_id, {})
-        image_url = item.image_url or product_snapshot.get("image_url")
-        image_key = item.image_key or product_snapshot.get("image_key")
-        item_pricing = resolved_prices.get(item.product_id)
+        item_pricing = resolved_prices.get(line_key(item))
+        # What was sold and for how much is ours to say. The request only picks.
+        unit_price = item_pricing.sale_price if item_pricing else item.unit_price
+        line_total = round(unit_price * item.quantity, 2)
+        computed_subtotal += line_total
+        own_images = {product_snapshot.get("image_url"), *(product_snapshot.get("image_urls") or [])}
+        image_url = item.image_url if item.image_url in own_images else None
+        image_url = image_url or product_snapshot.get("image_url")
+        image_key = product_snapshot.get("image_key") or item.image_key
         order.items.append(
             OrderItem(
                 product_id=item.product_id,
-                title=item.title,
-                category=item.category,
+                title=product_snapshot.get("title") or item.title,
+                category=product_snapshot.get("category") or item.category,
                 is_flash_sale=bool(item_pricing and item_pricing.is_flash_sale),
                 flash_sale_event_id=(
                     item_pricing.flash_event_id
@@ -614,8 +701,9 @@ def prepare_order_for_checkout(
                 image_url=image_url,
                 image_key=image_key,
                 quantity=item.quantity,
-                unit_price=item.unit_price,
+                unit_price=unit_price,
                 line_total=line_total,
+                negotiated_agreement_id=getattr(item_pricing, "negotiated_agreement_id", None),
                 is_returnable=product_snapshot_map.get(item.product_id, {}).get(
                     "is_returnable",
                     True,
@@ -684,6 +772,7 @@ def prepare_order_for_checkout(
             vendor_user_id: allocation["discount_share"]
             for vendor_user_id, allocation in allocations.items()
         },
+        trip_groups=trip_groups,
     )
     db.flush()
 
@@ -714,21 +803,11 @@ def prepare_order_for_checkout(
 def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
     """Spend each agreement that priced a line of this order.
 
-    The update is conditional on the agreement still being `accepted`, and the
-    row count decides the outcome. Two checkouts racing for the same agreement
-    both reach this point, but only one update matches — the loser is told the
-    agreement is already spent rather than both orders quietly getting the
-    discount. The partial unique index on `order_id` is the second line of
-    defence if the condition itself were ever weakened.
+    Two checkouts racing for the same agreement both reach this point, but only
+    one update matches — the loser is told the agreement is already spent rather
+    than both orders quietly getting the discount.
     """
-    from sqlalchemy import update
-
-    from app.models.negotiation import (
-        AgreementStatus,
-        NegotiationAgreement,
-        NegotiationStatus,
-        PriceNegotiation,
-    )
+    from app.services.negotiation_service import take_agreement
 
     spent: set = set()
     for pricing in resolved_prices.values():
@@ -736,22 +815,7 @@ def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
         if not agreement_id or agreement_id in spent:
             continue
         spent.add(agreement_id)
-
-        result = db.execute(
-            update(NegotiationAgreement)
-            .where(
-                NegotiationAgreement.id == agreement_id,
-                NegotiationAgreement.status == AgreementStatus.ACCEPTED.value,
-                NegotiationAgreement.order_id.is_(None),
-            )
-            .values(
-                status=AgreementStatus.USED.value,
-                order_id=order.id,
-                order_number=order.order_number,
-                used_at=datetime.now(UTC),
-            )
-        )
-        if result.rowcount != 1:
+        if not take_agreement(db, order, agreement_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
@@ -759,12 +823,6 @@ def _consume_negotiated_agreements(db, order, resolved_prices) -> None:
                     "Refresh your cart and try again."
                 ),
             )
-
-        agreement = db.get(NegotiationAgreement, agreement_id)
-        if agreement:
-            negotiation = db.get(PriceNegotiation, agreement.negotiation_id)
-            if negotiation:
-                negotiation.status = NegotiationStatus.COMPLETED.value
 
 
 def _maybe_send_order_payment_confirmation_sms(
@@ -866,6 +924,8 @@ def _redeem_order_vouchers(db: Session, user: User, order: Order) -> None:
                 discount_amount=amount,
             )
         )
+        # The next look for an existing redemption has to find this one.
+        db.flush()
 
 
 def activate_order_after_payment(
@@ -880,6 +940,7 @@ def activate_order_after_payment(
     order.tracking_eta = tracking_eta_after_payment(
         order.delivery_method,
         get_delivery_config(db),
+        order.deliver_on,
     )
     order.payment_status = "paid"
     order.paid_at = datetime.now(UTC)
@@ -917,7 +978,7 @@ def activate_order_after_payment(
         db,
         user,
         kind="order_placed",
-        title="Order placed successfully",
+        title="Order placed",
         body=f"Order #{order.order_number} is paid. We’ll let you know when the seller accepts it.",
         icon="bag-handle-outline",
         accent="neutral",
@@ -969,6 +1030,15 @@ def _why_the_price_differs(db: Session, user: User, item, pricing) -> str:
     latest = mine[0]
     if latest.status == AgreementStatus.USED.value:
         return f"The agreed price for {title} has already been used on another order."
+    agreed_for = (latest.selected_color or None, latest.selected_size or None)
+    if (
+        latest.status == AgreementStatus.ACCEPTED.value
+        and latest.expires_at > datetime.now(UTC)
+        and agreed_for != line_key(item)[1:]
+    ):
+        words = ", ".join(part for part in agreed_for if part)
+        return (f"The agreed price for {title} is only for {words or 'the option you agreed on'}. "
+                "Remove this one from your cart and add it again at the current price.")
     if latest.status in (AgreementStatus.EXPIRED.value, AgreementStatus.ACCEPTED.value):
         return f"The agreed price for {title} has expired. Remove it from your cart and add it again."
     return f"The agreed price for {title} is no longer available."
@@ -1024,7 +1094,7 @@ def list_orders(db: Session, user: User) -> list[Order]:
                 selectinload(Order.timeline),
                 selectinload(Order.packages),
             )
-            .where(Order.user_id == user.id)
+            .where(Order.user_id == user.id, Order.hidden_at.is_(None))
             .order_by(Order.placed_at.desc(), Order.created_at.desc())
         ).all()
     )
@@ -1053,6 +1123,13 @@ def get_order(db: Session, user: User, order_id: str) -> Order:
     return order
 
 
+def _part_has_arrived(order: Order, item: OrderItem) -> bool:
+    return order.status not in ("cancelled", "expired", "payment_failed") and any(
+        package.vendor_user_id == item.vendor_user_id and package.delivery_status == "delivered"
+        for package in order.packages
+    )
+
+
 def create_return_request(
     db: Session,
     user: User,
@@ -1061,18 +1138,29 @@ def create_return_request(
 ) -> ReturnRequestRead:
     order = get_order(db, user, order_id)
 
-    if order.status != "delivered":
+    order_item = next(
+        (item for item in order.items if item.id == payload.order_item_id), None
+    )
+    if not order_item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That order item was not found.",
+        )
+
+    # Each shop's part can go back as soon as it is here, whatever the others are doing.
+    if order.status != "delivered" and not _part_has_arrived(order, order_item):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Returns can only be requested after an order has been delivered.",
+            detail="You can return this once it has been delivered.",
         )
 
     # Without a deadline a request can arrive a year later, by which point the
-    # goods, the vendor's settlement and any evidence are long gone. Measured
-    # from delivery, falling back to when the order was placed if a legacy row
-    # has no delivery timestamp.
+    # goods, the vendor's settlement and any evidence are long gone. It runs from
+    # the order's last delivery, as the hold on the shop's earnings does (D14), so
+    # it hasn't started while another shop's part is still to come. A legacy row
+    # with no delivery timestamp counts from when the order was placed.
     window_days = int(settings.return_window_days)
-    if window_days > 0:
+    if window_days > 0 and order.status == "delivered":
         delivered_at = order.delivered_at or order.placed_at or order.created_at
         if delivered_at is not None:
             reference = (
@@ -1089,15 +1177,6 @@ def create_return_request(
                     ),
                 )
 
-    order_item = next(
-        (item for item in order.items if item.id == payload.order_item_id), None
-    )
-    if not order_item:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="That order item was not found.",
-        )
-
     if not order_item.is_returnable:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1109,6 +1188,9 @@ def create_return_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Return quantity cannot be greater than the delivered quantity.",
         )
+
+    # One request at a time for this line, so a double tap can't ask for it twice.
+    db.execute(select(OrderItem.id).where(OrderItem.id == order_item.id).with_for_update())
 
     # A rejected request never consumed any of the item's returnable quantity,
     # but a completed refund/exchange did — without this, a customer could
@@ -1126,7 +1208,7 @@ def create_return_request(
             detail=(
                 "You've already returned or exchanged the maximum quantity for this item."
                 if remaining_returnable_quantity <= 0
-                else f"You can request at most {remaining_returnable_quantity} more unit(s) of this item."
+                else f"You can return at most {remaining_returnable_quantity} more of this item."
             ),
         )
 
@@ -1457,6 +1539,9 @@ def submit_order_delivery_rating(
 
     order.delivery_rating = rating
     order.delivery_rated_at = datetime.now(UTC)
+    from app.services.courier_rating_service import refresh_ratings_for_order
+
+    refresh_ratings_for_order(db, order)
     db.commit()
     db.refresh(order)
     return order
@@ -1470,6 +1555,10 @@ def request_order_reschedule(
     package_id=None,
 ) -> Order:
     order = get_order(db, user, order_id)
+    from app.services.delivery_lifecycle_service import _lock_order_by_id
+    from app.services.delivery_settlement_service import carried_delivery_for_package
+
+    order = _lock_order_by_id(db, order.id)
 
     # Checked against the packages rather than the order roll-up: on a
     # multi-shop order, one bag being out for delivery is reason enough to let
@@ -1490,6 +1579,14 @@ def request_order_reschedule(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Reschedule requests are only available while an order is out for delivery.",
+        )
+
+    if any(carried_delivery_for_package(db, order, target) for target in targets):
+        # The rider is holding it. Putting it back "at the shop" here would stop
+        # every clock while it is still out.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your rider already has this package. Call them from your order page to agree a time.",
         )
 
     # Throttled per package, so asking Kofi to come back later doesn't lock
@@ -1568,5 +1665,7 @@ def delete_order(db: Session, user: User, order_id: str) -> None:
             detail="Only cancelled orders can be removed.",
         )
 
-    db.delete(order)
+    # Out of the shopper's list, not out of the records: refunds, the timeline and
+    # the proof of what a rider did hang off this row.
+    order.hidden_at = order.hidden_at or datetime.now(UTC)
     db.commit()

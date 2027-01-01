@@ -11,6 +11,8 @@ from app.models import (
     FlashSaleEventProduct,
     FlashSaleReminder,
     Market,
+    Order,
+    OrderItem,
     Product,
     PromoBanner,
     Store,
@@ -23,17 +25,22 @@ from app.services.discovery_rotation_service import (
     rotation_bucket,
     rotation_seed,
 )
+from app.services.distance_pricing import distance_terms
 from app.services.finance_math import round_money
 from app.services.inventory_service import (
     PLATFORM_STORE_SLUG,
     customer_visible_product_filters,
 )
+from app.services.order_state_service import EARNED_REVENUE
 from app.services.package_pricing_service import annotate_store_delivery
 from app.services.pricing_service import (
     get_campaign_price_map,
     get_flash_sale_context_map,
     resolve_effective_product_price,
 )
+
+#: How far back sales count towards what is popular.
+POPULAR_WINDOW = timedelta(days=90)
 
 
 class FlashProductContext(TypedDict):
@@ -198,19 +205,20 @@ def list_catalog_products(
 
         statement = statement.outerjoin(Store, Product.store_id == Store.id)
         audience_filters.append(Store.audience_slugs.contains([audience]))
-        statement = statement.where(or_(*audience_filters)).distinct()
+        statement = statement.where(or_(*audience_filters))
 
     if section:
         statement = statement.where(Product.section == section)
 
-    if placement:
-        if flash_event:
-            event_product_ids = _get_flash_event_product_ids(db, flash_event)
-            if event_product_ids:
-                statement = statement.where(Product.id.in_(event_product_ids))
-            else:
-                statement = statement.where(false())
-        elif placement == "flash-sale":
+    if flash_event:
+        # Naming a sale is enough. This used to count only beside a placement, so
+        # a link to one sale opened the whole catalogue.
+        event_product_ids = _get_flash_event_product_ids(db, flash_event)
+        statement = statement.where(
+            Product.id.in_(event_product_ids) if event_product_ids else false()
+        )
+    elif placement:
+        if placement == "flash-sale":
             live_product_ids = _get_live_flash_event_product_ids(db)
             if live_product_ids:
                 statement = statement.where(Product.id.in_(live_product_ids))
@@ -221,10 +229,24 @@ def list_catalog_products(
                     | Product.placement_tags.contains([placement])
                 )
         else:
-            statement = statement.where(
-                (Product.section == placement)
-                | Product.placement_tags.contains([placement])
-            )
+            tagged = (Product.section == placement) | Product.placement_tags.contains([placement])
+            if placement == "popular":
+                # What ODOS picked by hand comes first, then what people really buy.
+                sold = (
+                    select(OrderItem.product_id, func.sum(OrderItem.quantity).label("units"))
+                    .join(Order, OrderItem.order_id == Order.id)
+                    .where(*EARNED_REVENUE, Order.paid_at >= datetime.now(UTC) - POPULAR_WINDOW)
+                    .group_by(OrderItem.product_id)
+                    .subquery()
+                )
+                tagged = func.coalesce(tagged, false())
+                statement = (
+                    statement.outerjoin(sold, sold.c.product_id == Product.id)
+                    .where(tagged | sold.c.units.is_not(None))
+                    .order_by(tagged.desc(), func.coalesce(sold.c.units, 0).desc())
+                )
+            else:
+                statement = statement.where(tagged)
 
     if category:
         category_filters = _build_category_match_filters(db, category)
@@ -341,7 +363,7 @@ def list_stores(
     stores = list(db.scalars(statement).all())
     # "Free delivery" is the strongest badge a shop can wear on a card, so it
     # has to reach the browse list, not only the store page.
-    annotate_store_delivery(stores, get_delivery_config(db))
+    annotate_store_delivery(stores, get_delivery_config(db), distance_terms(db))
     annotate_store_verification(db, stores)
 
     if rotate:
@@ -457,16 +479,18 @@ def get_store(db: Session, store_id: str) -> Store | None:
     it -- a list that drops stores with nothing to sell, so a services-only
     provider was not in it and their profile page had nothing to render. The
     page a service listing links to is exactly the page that was missing.
+
+    A shop on vacation still opens, with its message: its products stay listed,
+    and saved links and past orders lead here. Orders are refused at checkout.
     """
     store = db.scalar(
         select(Store).where(
             or_(Store.id == store_id, Store.slug == store_id),
             Store.is_active.is_(True),
             Store.status == "active",
-            Store.is_on_vacation.is_(False),
         )
     )
-    annotate_store_delivery(store, get_delivery_config(db))
+    annotate_store_delivery(store, get_delivery_config(db), distance_terms(db))
     annotate_store_verification(db, store)
     return store
 
@@ -635,6 +659,7 @@ def serialize_catalog_products(db: Session, products: list[Product]) -> list[Pro
             payload["flash_sale_event_title"] = pricing.flash_event_title
             payload["flash_sale_stock_limit"] = pricing.flash_stock_limit
             payload["flash_sale_units_remaining"] = pricing.flash_units_remaining
+            payload["flash_sale_max_per_user"] = pricing.flash_max_per_user
         serialized.append(ProductRead.model_validate(payload))
     return serialized
 
