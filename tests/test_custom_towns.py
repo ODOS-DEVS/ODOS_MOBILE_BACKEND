@@ -53,3 +53,21 @@ def test_an_old_address_can_still_be_paid_for_but_not_with_a_link():
     assert refuse_link("Accra #2 ") == "Accra #2"
     with pytest.raises(ValueError):
         refuse_link("Accra www.evil.com")
+
+
+def test_a_rider_applying_writes_any_town_but_no_link():
+    from app.schemas.courier import CourierApplicationCreate
+
+    def town(city):
+        return CourierApplicationCreate(
+            full_name="Kofi Boateng",
+            phone_number="0200000101",
+            vehicle_type="motorbike",
+            region="Volta",
+            city=city,
+        ).city
+
+    assert town("  Agbozume ") == "Agbozume"
+    for bad in ("www.evil.com", "<b>Ho</b>", "12"):
+        with pytest.raises(ValueError):
+            town(bad)

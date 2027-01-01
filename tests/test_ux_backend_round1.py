@@ -94,7 +94,6 @@ def test_approval_carries_the_trade_and_queues_the_provider_review(db, make_user
 
 def test_approval_does_not_publish_the_owners_contact_details(db, make_user, admin):
     from app.controllers.vendor_controller import approve_vendor_application, get_vendor_store
-    from app.schemas.catalog import StoreRead
 
     user, application = _application(db, make_user, offerings=["products"], category="Ladies Fashion")
     approve_vendor_application(db, admin, str(application.id))

@@ -22,6 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.place_name import clean_place_name
 from app.schemas.money import OptionalPriceOut, PriceIn, PriceOut
 
 
@@ -337,6 +338,11 @@ class CourierApplicationCreate(BaseModel):
         "selfie_document_key",
         mode="before",
     )(_blank_to_none)
+
+    @field_validator("city")
+    @classmethod
+    def _town_is_a_name(cls, value: str) -> str:
+        return clean_place_name(value)
 
     @field_validator("id_document_url", "licence_document_url", "vehicle_photo_url")
     @classmethod
