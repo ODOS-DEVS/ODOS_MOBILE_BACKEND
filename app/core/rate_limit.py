@@ -373,19 +373,15 @@ def limit_wallet_checkout(user: User) -> None:
     )
 
 
-def limit_assistant_chat(request: Request, user: User | None) -> None:
-    identifier = str(user.id) if user else client_ip(request)
-    scope = "assistant:chat:user" if user else "assistant:chat:ip"
-    enforce_rate_limits_with_memory_fallback(
-        [
-            RateLimitRule(
-                scope=scope,
-                identifier=identifier,
-                limit=40 if user else 20,
-                window_seconds=3600,
-            )
-        ]
-    )
+def limit_assistant_chat(request: Request, user: User | None, *, costs_money: bool) -> None:
+    """Tight when a paid AI service writes the answer. Our own answers only need protecting from a flood."""
+    who, identifier = ("user", str(user.id)) if user else ("ip", client_ip(request))
+    if costs_money:
+        rule = RateLimitRule(f"assistant:chat:{who}", identifier, 40 if user else 20, 3600)
+    else:
+        # A guest is counted by address, which a whole mobile network or shop wifi can share.
+        rule = RateLimitRule(f"assistant:own:{who}", identifier, 60 if user else 200, 600)
+    enforce_rate_limits_with_memory_fallback([rule])
 
 
 def limit_assistant_probe(request: Request) -> None:
