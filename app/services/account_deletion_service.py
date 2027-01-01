@@ -56,8 +56,13 @@ from app.models import (
     VendorWithdrawalRequest,
     WishlistItem,
 )
+from app.models.assistant import AssistantConversation
 from app.models.courier import COURIER_SUSPENDED
+from app.models.notification import NotificationEvent
+from app.models.resource import ResourceBookmark
+from app.models.shopper_alerts import PriceAlert, SavedSearch
 from app.models.support_email import INBOUND, SupportEmailThread
+from app.models.system_event_log import SystemEventLog
 from app.schemas.courier import DOCUMENT_KINDS
 from app.services.media_service import remove_private_document
 from app.services.profile_photo_service import remove_profile_photo
@@ -132,7 +137,7 @@ def deletion_blockers(db: Session, user: User) -> list[str]:
         if owed > 0:
             blockers.append(
                 f"Your seller wallet still holds GH₵{owed:,.2f}. "
-                "Withdraw it before deleting your account."
+                "Withdraw it, or contact ODOS support if it is less than you can withdraw."
             )
 
     open_withdrawals = db.scalar(
@@ -305,6 +310,28 @@ def _erase_support_email(db: Session, user: User, marker: str, proven_email: str
     return files
 
 
+def _erase_addresses(db: Session, user: User) -> None:
+    """Orders stay for the shop's books, without who bought or where they live.
+    The town stays: it says where a shop sells, not who someone is."""
+    theirs = select(Order.id).where(Order.user_id == user.id)
+    db.execute(
+        update(Order).where(Order.user_id == user.id).values(
+            address_full_name="Deleted user", address_phone="", address_street="",
+            address_landmark=None, address_house_number=None, address_area=None, address_gps_code=None,
+            address_latitude=None, address_longitude=None,
+        )
+    )
+    db.execute(
+        update(Delivery).where(Delivery.order_id.in_(theirs))
+        .values(dropoff_address=None, dropoff_latitude=None, dropoff_longitude=None)
+    )
+    db.execute(update(Booking).where(Booking.customer_user_id == user.id).values(location_address=None))
+    # What happened stays in the record, without where they were or on what device.
+    db.execute(
+        update(SystemEventLog).where(SystemEventLog.actor_id == str(user.id)).values(ip_address=None, user_agent=None)
+    )
+
+
 def delete_account(db: Session, user: User) -> None:
     """Anonymise the account and lock it out. Assumes blockers were checked.
 
@@ -334,7 +361,7 @@ def delete_account(db: Session, user: User) -> None:
     # Nothing should be able to sign in as this account again: no password, no
     # linked provider, and every issued token invalidated.
     user.hashed_password = None
-    user.expo_push_token = user.push_session_key = None
+    user.forget_phones()
     user.is_active = False
     user.is_verified = False
     user.phone_verified = False
@@ -358,6 +385,11 @@ def delete_account(db: Session, user: User) -> None:
         # Only the blocks they made. Blocks other people made against them stay,
         # or their old reviews would come back to somebody who chose not to see them.
         (UserBlock, UserBlock.blocker_user_id),
+        (AssistantConversation, AssistantConversation.user_id),
+        (SavedSearch, SavedSearch.user_id),
+        (PriceAlert, PriceAlert.user_id),
+        (NotificationEvent, NotificationEvent.user_id),
+        (ResourceBookmark, ResourceBookmark.user_id),
     ):
         db.execute(delete(model).where(column == user.id))
 
@@ -367,6 +399,7 @@ def delete_account(db: Session, user: User) -> None:
         update(ContentReport).where(ContentReport.reporter_user_id == user.id).values(note=None)
     )
 
+    _erase_addresses(db, user)
     documents = _erase_rider(db, user) + _erase_seller(db, user) + _erase_support_email(db, user, marker, proven_email)
     db.commit()
     realtime_manager.close_user_sync(str(user.id))

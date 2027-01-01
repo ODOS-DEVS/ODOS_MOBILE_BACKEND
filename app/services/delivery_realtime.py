@@ -24,7 +24,7 @@ import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session, object_session
 
 from app.core.event_types import (
@@ -90,8 +90,12 @@ def queue_assigned(db: Session, delivery, *, by: str) -> None:
 def queue_push(db: Session, user, *, title: str, body: str, data: dict) -> None:
     """Sent once this transaction commits, so a slow Expo never holds its locks
     and nobody hears about something that was rolled back."""
+    for_rider = str(data.get("routeType") or "").startswith("courier_")
+    token = user.rider_phone if for_rider else user.expo_push_token
+    if not token:
+        return
     _outbox(db).append(
-        ("push", {"user_id": user.id, "token": user.expo_push_token, "title": title, "body": body, "data": data})
+        ("push", {"user_id": user.id, "token": token, "title": title, "body": body, "data": data})
     )
 
 
@@ -224,7 +228,10 @@ def eligible_riders(db: Session, vendor_scope: str | None, invited: list[str] | 
     from app.models.courier import COURIER_ACTIVE
 
     stmt = (
-        select(Courier.id, Courier.user_id, User.expo_push_token, User.allow_notifications)
+        select(
+            Courier.id, Courier.user_id, User.allow_notifications,
+            func.coalesce(User.rider_push_token, User.expo_push_token).label("phone"),
+        )
         .join(User, User.id == Courier.user_id)
         .where(Courier.is_online.is_(True), Courier.status == COURIER_ACTIVE, User.is_active.is_(True))
     )
@@ -295,11 +302,11 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
                 if pay is not None:
                     body = f"{body} · GH₵{float(pay):.2f}"
                 for rider in ringing:
-                    if rider.expo_push_token and rider.allow_notifications:
+                    if rider.phone and rider.allow_notifications:
                         pushes.append(
                             {
                                 "user_id": rider.user_id,
-                                "token": rider.expo_push_token,
+                                "token": rider.phone,
                                 "title": "New delivery nearby",
                                 "body": body,
                                 "data": {
@@ -345,11 +352,11 @@ def resolve(db: Session, items: list) -> tuple[list[tuple[list[str], str, dict]]
 
                 _, delivery_id, user_id, title, body = item
                 rider = db.get(User, user_id)
-                if rider is not None and rider.expo_push_token and rider.allow_notifications:
+                if rider is not None and rider.rider_phone and rider.allow_notifications:
                     pushes.append(
                         {
                             "user_id": rider.id,
-                            "token": rider.expo_push_token,
+                            "token": rider.rider_phone,
                             "title": title,
                             "body": body,
                             "data": {

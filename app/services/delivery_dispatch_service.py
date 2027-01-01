@@ -44,6 +44,7 @@ from app.models.courier import COURIER_ACTIVE
 from app.services import trip_service as trips
 from app.services.delivery_state_machine import apply_transition, can_apply
 from app.services.delivery_zone_service import dropoff_pin_for_order, freeze_rider_pay
+from app.services.order_state_service import HOLDS_MONEY
 from app.services.rider_matching import candidates, next_round
 
 logger = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ def create_delivery_for_package(
             detail="This order can no longer be delivered.",
         )
     refuse_while_cancellation_is_open(order)
-    if order.payment_status != "paid":
+    if order.payment_status not in HOLDS_MONEY:
         # An unpaid order's delivery survived its expiry (BIZ-039).
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -445,7 +446,9 @@ def waits_for_run(db: Session, delivery: Delivery, *, now: datetime | None = Non
     return zone is not None and zone.day_runs_enabled and not lists_closed(db, delivery.deliver_on, now=now)
 
 
-def offer_ready_order(db: Session, order: Order, *, actor: User) -> DeliveryOffer | None:
+def offer_ready_order(
+    db: Session, order: Order, *, actor: User, package: OrderPackage | None = None
+) -> DeliveryOffer | None:
     """Called when a vendor moves their package to `ready`.
 
     A package that travels with other shops' goes to one ODOS rider for all of
@@ -455,11 +458,12 @@ def offer_ready_order(db: Session, order: Order, *, actor: User) -> DeliveryOffe
     by mode in open_offer.
 
     Idempotent: a live delivery that is already offered or held is left alone,
-    so marking ready twice never produces a second open offer.
+    so marking ready twice never produces a second open offer. `package` is for
+    ODOS staff, who act on a shop's behalf.
     """
-    package = package_of(db, order, actor)
+    package = package or package_of(db, order, actor)
     if (
-        order.payment_status != "paid"
+        order.payment_status not in HOLDS_MONEY
         or order.status in {"cancelled", "refunded", "expired", "payment_failed"}
         or order.delivery_method == "collect"
     ):

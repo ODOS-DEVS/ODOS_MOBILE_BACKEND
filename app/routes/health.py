@@ -2,8 +2,9 @@ import hashlib
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_optional_current_user
@@ -54,6 +55,17 @@ def health_check():
             else "unconfigured"
         ),
     }
+
+
+@router.get("/health/ready")
+def ready_check(db: Session = Depends(get_db)):
+    """For an outside monitor: 503 when people can't use ODOS, though the process is up."""
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        logger.exception("The database did not answer a readiness check")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "The database is not answering.") from None
+    return {"status": "ready"}
 
 
 @router.get("/health/services")

@@ -468,7 +468,7 @@ def update_admin_user_status(
     if not user.is_active:
         user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
         # Nothing more reaches their phone, and no delivery is offered to them.
-        user.expo_push_token = user.push_session_key = None
+        user.forget_phones()
         db.execute(update(Courier).where(Courier.user_id == user.id).values(is_online=False))
     db.commit()
     db.refresh(user)

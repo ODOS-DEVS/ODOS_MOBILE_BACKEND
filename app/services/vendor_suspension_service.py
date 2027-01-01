@@ -66,7 +66,7 @@ def open_orders_for_vendor(db: Session, vendor_id) -> list[OpenVendorOrder]:
         .where(
             OrderPackage.vendor_user_id == vendor_id,
             OrderPackage.vendor_status.notin_(_CLOSED_PACKAGE_STAGES),
-            Order.payment_status == "paid",
+            Order.payment_status.in_(st.HOLDS_MONEY),
             Order.status.notin_(_CLOSED_ORDER_STATUSES),
         )
         .order_by(Order.created_at)
@@ -112,7 +112,7 @@ def close_unpaid_orders_for_vendor(db: Session, vendor: User) -> list[str]:
                 .where(
                     OrderItem.vendor_user_id == vendor.id,
                     Order.status == st.ORDER_PENDING_PAYMENT,
-                    Order.payment_status != "paid",
+                    Order.payment_status.not_in(st.HOLDS_MONEY),
                 )
                 .distinct()
             ).all()
@@ -122,7 +122,7 @@ def close_unpaid_orders_for_vendor(db: Session, vendor: User) -> list[str]:
                 select(Order).where(Order.id == order_id).with_for_update()
                 .execution_options(populate_existing=True)
             )
-            if order is None or order.status != st.ORDER_PENDING_PAYMENT or order.payment_status == "paid":
+            if order is None or order.status != st.ORDER_PENDING_PAYMENT or order.payment_status in st.HOLDS_MONEY:
                 continue
             order.status = "cancelled"
             order.cancelled_at = datetime.now(UTC)

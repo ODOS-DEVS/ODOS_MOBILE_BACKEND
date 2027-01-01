@@ -7,6 +7,7 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.notification_controller import create_notification_event
 from app.models import (
@@ -950,6 +951,24 @@ async def post_chat_message(
             attachment
         )
 
+    return await run_in_threadpool(
+        _save_chat_message, db, user, thread, cleaned_body,
+        attachment_url=attachment_url, attachment_type=attachment_type, attachment_name=attachment_name,
+        attachment_duration_seconds=attachment_duration_seconds,
+    )
+
+
+def _save_chat_message(
+    db: Session,
+    user: User,
+    thread: ChatThread,
+    cleaned_body: str,
+    *,
+    attachment_url: str | None,
+    attachment_type: str | None,
+    attachment_name: str | None,
+    attachment_duration_seconds: int | None,
+) -> ChatMessageRead:
     is_support = thread.thread_type == ChatThreadType.SUPPORT
     from_odos = is_support and user.id != thread.customer_user_id
     if from_odos:

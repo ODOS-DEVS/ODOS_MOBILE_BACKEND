@@ -26,6 +26,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.models import User
 from app.models.catalog import Store
@@ -1333,36 +1334,42 @@ async def add_service_images(
     job should not lose the other nine. Replacing is what the delete route is
     for.
     """
-    service = _owned_service(db, service_id, user, lock=True)
+    def room_left(service: Service) -> int:
+        room = MAX_SERVICE_IMAGES - len(service.images or [])
+        if room <= 0:
+            raise _bad_request(
+                f"A listing can show {MAX_SERVICE_IMAGES} photos. Remove one to add another."
+            )
+        return room
 
-    existing = len(service.images or [])
-    room = MAX_SERVICE_IMAGES - existing
-    if room <= 0:
-        raise _bad_request(
-            f"A listing can show {MAX_SERVICE_IMAGES} photos. Remove one to add another."
-        )
+    def check() -> int:
+        room = room_left(_owned_service(db, service_id, user))
+        db.commit()
+        return room
 
+    def save(urls: list[str]) -> list[ServiceImage]:
+        service = _owned_service(db, service_id, user, lock=True)
+        urls = urls[: room_left(service)]
+        start = max((image.sort_order for image in service.images or []), default=-1) + 1
+        # New photos are reviewed content, like a product's imagery (BIZ-016).
+        _return_to_review(service)
+        created = [
+            ServiceImage(service_id=service.id, image_url=url, sort_order=start + offset)
+            for offset, url in enumerate(urls)
+        ]
+        db.add_all(created)
+        db.commit()
+        for image in created:
+            db.refresh(image)
+        return created
+
+    # Nothing is locked while the files travel, and the lock is never waited for
+    # on the event loop: two uploads at once used to stop the whole API.
+    room = await run_in_threadpool(check)
     urls = await save_image_uploads(list(uploads)[:room], folder="services/listings")
     if not urls:
         raise _bad_request("No photo was received.")
-
-    start = max((image.sort_order for image in service.images or []), default=-1) + 1
-    # New photos are reviewed content, like a product's imagery (BIZ-016).
-    _return_to_review(service)
-    created: list[ServiceImage] = []
-    for offset, url in enumerate(urls):
-        image = ServiceImage(
-            service_id=service.id,
-            image_url=url,
-            sort_order=start + offset,
-        )
-        db.add(image)
-        created.append(image)
-
-    db.commit()
-    for image in created:
-        db.refresh(image)
-    return created
+    return await run_in_threadpool(save, urls)
 
 
 def list_service_images(db: Session, service_id: str, user: User) -> list[ServiceImage]:
@@ -1770,22 +1777,16 @@ async def add_booking_dispute_evidence(
     not be able to file a photograph attributed to the customer.
     """
 
-    booking, actor_role = _dispute_party(db, booking_id, current_user)
-    dispute = _require_dispute(db, booking)
+    def check() -> None:
+        booking, _ = _dispute_party(db, booking_id, current_user)
+        _require_dispute(db, booking)
+        db.commit()
 
-    incoming = [upload for upload in (uploads or []) if upload is not None]
-    if not incoming:
-        raise _bad_request("No file was received.")
-
-    created: list[BookingDisputeEvidence] = []
-    for upload in incoming:
-        file_url, file_kind, file_name = await save_chat_attachment_upload(
-            upload, folder="services/disputes"
-        )
-        if file_kind == "audio":
-            raise _bad_request("Voice notes cannot be filed as evidence.")
+    def save(files: list[tuple]) -> list[BookingDisputeEvidence]:
+        booking, actor_role = _dispute_party(db, booking_id, current_user)
+        dispute = _require_dispute(db, booking)
         try:
-            created.append(
+            created = [
                 attach_evidence(
                     db,
                     dispute,
@@ -1796,15 +1797,28 @@ async def add_booking_dispute_evidence(
                     file_name=file_name,
                     caption=caption,
                 )
-            )
+                for file_url, file_kind, file_name in files
+            ]
         except DisputeError as exc:
             db.rollback()
             raise _bad_request(str(exc)) from exc
+        db.commit()
+        for evidence in created:
+            db.refresh(evidence)
+        return created
 
-    db.commit()
-    for evidence in created:
-        db.refresh(evidence)
-    return created
+    # As for a listing's photos: no lock while the files travel.
+    await run_in_threadpool(check)
+    incoming = [upload for upload in (uploads or []) if upload is not None]
+    if not incoming:
+        raise _bad_request("No file was received.")
+    files: list[tuple] = []
+    for upload in incoming:
+        file = await save_chat_attachment_upload(upload, folder="services/disputes")
+        if file[1] == "audio":
+            raise _bad_request("Voice notes cannot be filed as evidence.")
+        files.append(file)
+    return await run_in_threadpool(save, files)
 
 
 def get_booking_dispute(

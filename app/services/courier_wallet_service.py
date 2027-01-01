@@ -704,6 +704,11 @@ def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: 
         float(wallet.pending_withdrawal_balance or 0) - float(request.amount)
     )
     wallet.total_withdrawn = round_money(paid + float(request.amount))
+    from app.controllers.finance_controller import record_rider_payout_paid
+
+    record_rider_payout_paid(
+        db, request_id=request.id, name=request.payout_account_name, amount=round_money(float(request.amount))
+    )
     request.status = "paid"
     request.payout_reference = reference
     request.paid_from_ending = sent_from

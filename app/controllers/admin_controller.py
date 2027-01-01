@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.controllers.auth_controller import build_auth_token
+from app.controllers.order_controller import OPEN_RETURN_REQUEST_STATUSES
 from app.controllers.vendor_controller import (
     list_vendor_applications,
 )
@@ -344,7 +345,7 @@ def get_admin_dashboard(db: Session, current_user: User) -> AdminDashboardRead:
         or 0,
         open_return_requests=db.scalar(
             select(func.count(ReturnRequest.id)).where(
-                ReturnRequest.status.in_(["requested", "under_review", "approved"])
+                ReturnRequest.status.in_(OPEN_RETURN_REQUEST_STATUSES)
             )
         )
         or 0,

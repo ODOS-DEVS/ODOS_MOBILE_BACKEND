@@ -77,7 +77,7 @@ from app.services.realtime_service import realtime_manager
 from app.services.sms_service import notify_admins_by_sms, send_order_payment_confirmation_sms
 
 logger = logging.getLogger(__name__)
-OPEN_RETURN_REQUEST_STATUSES = {"requested", "under_review", "approved"}
+OPEN_RETURN_REQUEST_STATUSES = {"requested", "under_review", "approved", "awaiting_return", "received"}
 
 
 def _serialize_order(order: Order) -> dict:
@@ -963,11 +963,20 @@ def activate_order_after_payment(
     _redeem_order_vouchers(db, user, order)
 
     if order.source == "cart":
-        cart_items = list(
-            db.scalars(select(CartItem).where(CartItem.user_id == user.id)).all()
-        )
-        for cart_item in cart_items:
-            db.delete(cart_item)
+        # Only what this order bought: the payment can land minutes after checkout,
+        # with something new in the cart by then.
+        bought: dict[str, int] = {}
+        for item in order.items:
+            bought[item.product_id] = bought.get(item.product_id, 0) + int(item.quantity or 0)
+        for cart_item in db.scalars(
+            select(CartItem).where(CartItem.user_id == user.id, CartItem.product_id.in_(bought))
+        ).all():
+            taken = min(cart_item.quantity, bought[cart_item.product_id])
+            bought[cart_item.product_id] -= taken
+            if taken >= cart_item.quantity:
+                db.delete(cart_item)
+            else:
+                cart_item.quantity -= taken
 
     from app.controllers.behavior_controller import record_purchase_events_for_order
 
@@ -1148,7 +1157,12 @@ def create_return_request(
         )
 
     # Each shop's part can go back as soon as it is here, whatever the others are doing.
-    if order.status != "delivered" and not _part_has_arrived(order, order_item):
+    # A part that was cancelled and refunded never arrived, even once the rest has.
+    called_off = any(
+        package.vendor_user_id == order_item.vendor_user_id and package.vendor_status == "cancelled"
+        for package in order.packages
+    )
+    if called_off or not (order.status == "delivered" or _part_has_arrived(order, order_item)):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You can return this once it has been delivered.",

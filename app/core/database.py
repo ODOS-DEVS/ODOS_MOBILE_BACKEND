@@ -5,7 +5,7 @@ from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException, status
 from fastapi.concurrency import contextmanager_in_threadpool
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -88,6 +88,15 @@ engine = create_engine(
     pool_recycle=settings.db_pool_recycle,
     connect_args=_build_connect_args(settings.database_url),
 )
+
+@event.listens_for(engine, "connect")
+def _never_wait_for_ever(connection, _record) -> None:
+    """One request waiting on a row another holds gives up and says so, rather
+    than waiting for as long as the other one lasts."""
+    with connection.cursor() as cursor:
+        cursor.execute("SET lock_timeout = '20s'")
+    connection.commit()
+
 
 SessionLocal = sessionmaker(
     autocommit=False,

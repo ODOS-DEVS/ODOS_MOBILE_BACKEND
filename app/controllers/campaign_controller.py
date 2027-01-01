@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.controllers.catalog_controller import serialize_catalog_products
 from app.controllers.notification_controller import create_notification_event
@@ -359,7 +360,7 @@ async def create_admin_campaign(
     # Invites go out on publication, never on a saved draft: a vendor asked to prepare
     # stock for a campaign that is not real yet has been misled.
     if payload.notify_vendors:
-        notify_vendors_of_campaign(db, campaign)
+        await run_in_threadpool(notify_vendors_of_campaign, db, campaign)
         db.refresh(campaign)
     return _serialize_admin_campaign(db, campaign)
 
@@ -479,7 +480,7 @@ async def update_admin_campaign(
     # publication itself and no-ops, so the flag can stay on through the whole edit cycle
     # and fires exactly once, on the save that actually publishes.
     if payload.notify_vendors:
-        notify_vendors_of_campaign(db, campaign)
+        await run_in_threadpool(notify_vendors_of_campaign, db, campaign)
         db.refresh(campaign)
     return _serialize_admin_campaign(db, campaign)
 

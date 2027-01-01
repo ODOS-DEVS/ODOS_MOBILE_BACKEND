@@ -34,7 +34,7 @@ from app.schemas.service import PROVIDER_VERIFICATIONS
 from app.services.service_booking_service import record_status_change
 from app.services.service_booking_state import BookingTransitionError
 from app.services.service_disputes import open_dispute_for, settle
-from app.services.service_escrow import RELEASE_ADMIN, confirm_and_release
+from app.services.service_escrow import RELEASE_ADMIN, confirm_and_release, money_held
 from app.services.service_notifications import (
     notify_booking_cancelled,
     notify_dispute_resolved,
@@ -399,9 +399,7 @@ def _dispute_workspace_row(dispute: BookingDispute) -> dict:
     store = booking.store if booking is not None else None
     customer = booking.customer if booking is not None else None
 
-    held = 0.0
-    if booking is not None and booking.earnings_released_at is None:
-        held = round(booking.amount_paid or 0.0, 2)
+    held = money_held(booking) if booking is not None else 0.0
 
     return {
         "id": dispute.id,
@@ -528,9 +526,8 @@ def resolve_dispute(
         provider through the ordinary escrow path, so the ledger entry and
         the wallet credit are identical to a customer confirmation; only the
         recorded reason differs.
-      * `cancelled` — the work does not stand. The hold is *not* released;
-        the funds stay in treasury for the refund process, which is the
-        existing one rather than a services-specific invention.
+      * `cancelled` — the work does not stand. The customer gets everything
+        back in their ODOS wallet at once.
     """
 
     if outcome not in ("completed", "cancelled"):
@@ -636,13 +633,12 @@ def services_marketplace_overview(db: Session, *, window_days: int = 30) -> dict
     # pays until the provider marks the work done. A booking sitting paid and
     # confirmed for GH₵1,200 showed the desk GH₵0.
     #
-    # Keyed on the two facts that actually decide it -- something was
-    # collected, and nothing has been released -- which is the same rule the
-    # dispute desk uses for `amount_held`, so the two cannot disagree.
+    # The same rule as `money_held`, which the dispute desk shows, so the two
+    # cannot disagree: paid, not given back, and not released.
     held_amount = float(
         db.scalar(
             select(func.coalesce(func.sum(Booking.amount_paid), 0.0)).where(
-                Booking.amount_paid > 0,
+                Booking.payment_status == "paid",
                 Booking.earnings_released_at.is_(None),
             )
         )

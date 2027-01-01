@@ -46,7 +46,7 @@ from app.controllers.wallet_controller import publish_vendor_wallet_updates, set
 from app.models import Order, OrderPackage, User
 from app.services.loyalty_service import award_order_loyalty_points
 from app.services.order_package_service import ensure_packages, order_tracking_eta, recompute_order_rollup
-from app.services.order_state_service import can_advance_fulfilment
+from app.services.order_state_service import HOLDS_MONEY, can_advance_fulfilment
 from app.services.order_timeline_service import record_order_status_event
 from app.services.push_service import dispatch_customer_order_push
 from app.services.sms_service import send_delivery_out_for_delivery_sms
@@ -187,7 +187,7 @@ def dispatch_package(
     was on its way, and start a 48-hour auto-release clock against items still
     sitting on two other shelves. Now it starts a clock for one bag.
     """
-    if order.payment_status != "paid":
+    if order.payment_status not in HOLDS_MONEY:
         raise _err(
             "ORDER_NOT_READY_FOR_DISPATCH",
             "This order hasn't been paid for yet — it can't be dispatched.",
@@ -830,7 +830,7 @@ def is_eligible_for_auto_release(order, package, now: datetime) -> bool:
         package.delivery_status == OUT_FOR_DELIVERY
         and package.vendor_status != "cancelled"
         and order.status not in {"cancelled", "refunded"}
-        and order.payment_status == "paid"
+        and order.payment_status in HOLDS_MONEY
         and package.auto_release_at is not None
         and package.auto_release_at <= now
     )
@@ -916,7 +916,7 @@ def admin_override_deliver(
     order = _lock_order_by_id(db, order_id)
     if not order:
         raise _err("ORDER_NOT_FOUND", "That order was not found.", status.HTTP_404_NOT_FOUND)
-    if order.payment_status != "paid":
+    if order.payment_status not in HOLDS_MONEY:
         raise _err("ORDER_NOT_READY_FOR_DISPATCH", "Only paid orders can be marked delivered.")
     if order.delivery_status == DELIVERED:
         return order, set()

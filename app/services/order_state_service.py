@@ -43,6 +43,9 @@ PAYMENT_PENDING = "pending"
 PAYMENT_PAID = "paid"
 PAYMENT_FAILED = "failed"
 PAYMENT_EXPIRED = "expired"
+#: ODOS holds money for this order. One shop's item can be refunded while another
+#: shop is still packing, and that shop's part is as paid for as it was before.
+HOLDS_MONEY = (PAYMENT_PAID, "partially_refunded")
 #: ODOS took this order's money once, whatever has gone back since.
 SETTLED_PAYMENT_STATUSES = frozenset({PAYMENT_PAID, "partially_refunded", "refunded"})
 
@@ -107,7 +110,7 @@ def _norm(value: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 def payment_is_settled(order: Order) -> bool:
-    return _norm(order.payment_status) in {PAYMENT_PAID, "success", "successful"}
+    return _norm(order.payment_status) in {*HOLDS_MONEY, "success", "successful"}
 
 
 def payment_is_in_flight(order: Order, *, attempt_open: bool = True) -> bool:

@@ -109,7 +109,7 @@ def process_vendor_order_reminders() -> None:
 
             vendor_orders = [
                 order
-                for order in list_vendor_orders_payloads(db, vendor)
+                for order in list_vendor_orders_payloads(db, vendor, open_only=True)
                 if _waits_on_the_shop(order)
             ]
 

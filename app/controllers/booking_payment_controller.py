@@ -14,6 +14,7 @@ KutanaPay is the only provider here, named as a constant in
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime
 
@@ -43,6 +44,8 @@ from app.services.service_booking_service import (
     mark_paid,
 )
 from app.services.service_notifications import notify_booking_confirmed
+
+logger = logging.getLogger(__name__)
 
 
 def amount_to_subunit(amount: float) -> int:
@@ -79,6 +82,15 @@ def _load_payable_booking(db: Session, booking_id: uuid.UUID, user: User) -> Boo
     return booking
 
 
+def _page_has_closed(transaction: PaymentTransaction) -> bool:
+    """KutanaPay's page lasts minutes; the booking can be paid for hours."""
+    try:
+        ends = datetime.fromisoformat(str((transaction.authorization_data or {}).get("expires_at")))
+    except ValueError:
+        return False
+    return (ends if ends.tzinfo else ends.replace(tzinfo=UTC)) <= datetime.now(UTC)
+
+
 def create_booking_checkout(
     db: Session,
     request: Request,
@@ -106,6 +118,17 @@ def create_booking_checkout(
             PaymentTransaction.status.in_(("pending", "initialized")),
         )
     )
+    if existing and _page_has_closed(existing):
+        # Paid at the last moment, perhaps: ask before opening another.
+        try:
+            verify_booking_payment(db, existing)
+        except HTTPException:
+            logger.warning("Could not check the closed payment %s", existing.reference)
+        booking = _load_payable_booking(db, booking_id, current_user)
+        if existing.status in ("pending", "initialized"):
+            existing.status = "expired"
+            db.commit()
+        existing = None
     if existing and existing.authorization_url:
         return {
             "booking_id": booking.id,

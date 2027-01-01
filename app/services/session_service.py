@@ -58,6 +58,8 @@ def end_session(db: Session, token: str | None, *, rider_offline: bool = False) 
     # The app registers again when it opens, so clearing it costs little.
     if user.push_session_key in (key, None):
         user.expo_push_token = user.push_session_key = None
+    if user.rider_push_session_key in (key, None):
+        user.rider_push_token = user.rider_push_session_key = None
     db.execute(delete(EndedSession).where(EndedSession.expires_at < now))
     db.commit()
     realtime_manager.close_session_sync(str(user_id), key)
@@ -69,7 +71,7 @@ def end_all_sessions(db: Session, user: User) -> None:
         select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
     )
     user.token_version = int(user.token_version or 0) + 1
-    user.expo_push_token = user.push_session_key = None
+    user.forget_phones()
     for courier in db.scalars(select(Courier).where(Courier.user_id == user.id)):
         courier.is_online = False
     db.commit()

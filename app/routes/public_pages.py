@@ -101,9 +101,8 @@ open the order and report the problem there. It goes to the seller and to us.</p
 
 <h2>Returns and refunds</h2>
 <p>Eligible items can be returned within the stated return period in the
-condition described. Start a return from the order screen. Refund timing depends
-on how you paid — Mobile Money and card refunds are processed by the payment
-provider after the return is verified.</p>
+condition described. Start a return from the order screen. Once the shop
+has the item back, or says it can stay with you, the refund goes to your ODOS wallet.</p>
 
 <h2>Payments</h2>
 <p>We accept Mobile Money and cards. Every order total is calculated on our
@@ -120,10 +119,12 @@ earned come back off your balance in proportion to the refund.</p>
 <h2>Selling on ODOS</h2>
 <p>Apply from your profile in the app. Once approved you get a storefront,
 product and stock management, order handling, customer messaging and a wallet to
-withdraw from. You arrange your own delivery and keep the delivery fee.</p>
+withdraw from. Deliver yourself and keep the delivery fee, or let ODOS riders deliver
+where they cover your area.</p>
 
 <h2>Deleting your account</h2>
-<p>In the app: Profile, then <strong>Delete account</strong>. It shows what is
+<p>In the app: Profile, then <strong>Delete account</strong>. On the website:
+<a href="https://odos.market/delete-account">odos.market/delete-account</a>. Both show what is
 removed and what is kept before you confirm.</p>
 <p>Your personal details are removed. Past orders are kept without your name,
 because they are also the seller's record of the sale and are needed for tax.
@@ -140,70 +141,110 @@ def privacy_page() -> HTMLResponse:
 
 <h2>What we collect</h2>
 <ul>
-  <li><strong>Account details</strong> — your name, email and phone number, so
-  you can sign in and so sellers can reach you about an order.</li>
-  <li><strong>Delivery addresses</strong> — so orders can reach you.</li>
-  <li><strong>Orders and payments</strong> — what you bought, from whom, and
-  whether payment succeeded.</li>
-  <li><strong>How you use the app</strong> — products viewed and searched, used
-  to improve what we recommend. You can turn personalisation off in the app.</li>
-  <li><strong>Location</strong> — only if you allow it, to estimate delivery and,
-  for sellers, to place a shop on a map. The app works without it.</li>
+  <li><strong>Account details</strong>: your name, email and phone number, so you can
+  sign in and so sellers can reach you about an order.</li>
+  <li><strong>Delivery addresses</strong>: so orders can reach you.</li>
+  <li><strong>Orders and payments</strong>: what you bought, from whom, and whether
+  payment succeeded.</li>
+  <li><strong>How you use the app</strong>: products viewed and searched, used to
+  improve what we recommend. You can turn personalisation off in the app.</li>
+  <li><strong>Location</strong>: only if you allow it, to estimate delivery and, for
+  sellers, to place a shop on a map. The app works without it.</li>
+  <li><strong>Your birthday and gender</strong>: optional. They are on your profile only
+  if you add them, and you can remove them at any time.</li>
+  <li><strong>Chats, photos and voice notes</strong>: what you send to shops, to ODOS
+  support and to the ODOS Assistant, and photos you add to a return or a problem
+  report. ODOS staff may read a chat that is reported to us or that you ask us to help
+  with.</li>
+  <li><strong>Reviews</strong>: what you write and the stars you give. Everyone can see
+  them.</li>
+  <li><strong>Your device</strong>: an address for notifications, so we can send you
+  order updates, and reports when the app crashes, so we can fix it. Crash reports
+  don't carry your name.</li>
 </ul>
 
-<h2>What we don't do</h2>
-<p>We do not sell your personal information. We do not use it for advertising
-outside ODOS.</p>
-
-<h2>Who else sees it</h2>
+<h2>If you sell on ODOS</h2>
 <ul>
-  <li><strong>Sellers you buy from</strong> — your name, delivery address and
-  phone number, so they can deliver the order. Nothing else.</li>
-  <li><strong>Payment providers</strong> — to take payment and issue refunds.
-  Card details are handled by the provider and never stored by us.</li>
-  <li><strong>Messaging and email providers</strong> — to send verification
-  codes, receipts and order updates.</li>
+  <li><strong>Your application</strong>: your name, phone number, Ghana Card number,
+  shop details and, if you have one, your business certificate, so we can check who
+  sells on ODOS. Only ODOS staff who approve sellers can see your Ghana Card number
+  and certificate.</li>
+  <li><strong>Your payout details</strong>: your mobile money or bank account and your
+  withdrawals, so we can pay you.</li>
+  <li><strong>Your shop page</strong>: your shop's name, photos and place on the map are
+  public, so shoppers can find you. Your shop's phone and email are shown only if you
+  choose to.</li>
 </ul>
 
 <h2>If you ride with the ODOS Rider app</h2>
 <ul>
-  <li><strong>Your application</strong> — your name, phone number, Ghana Card,
-  driving licence, selfie and vehicle details, so we can check who carries our
-  customers' orders. Only ODOS staff who approve riders can open your documents.
-  A shop you agree to ride for sees your name, phone number and vehicle.</li>
-  <li><strong>Your location while you're online</strong> — about once a minute
-  with the app open, to offer you deliveries near you. A shop sees how many
-  minutes away you are, not where. We forget it when you go offline.</li>
-  <li><strong>Your location during a delivery</strong> — shown to the shop and
-  the customer waiting for it until the delivery is done, also when your phone
-  is locked. To draw your route, your position is sent to a routing service
-  without your name.</li>
-  <li><strong>Your pay</strong> — what you earned, your mobile money number and
-  your withdrawals, so we can pay you.</li>
-  <li><strong>Deleting your account</strong> — you can do it in the app. Your
-  application, documents, position and mobile money details are erased. Records
-  of deliveries and payments stay, without your name on your account.</li>
+  <li><strong>Your application</strong>: your name, phone number, Ghana Card, driving
+  licence, selfie and vehicle details, so we can check who carries our customers'
+  orders. Only ODOS staff who approve riders can open your documents. A shop you agree
+  to ride for sees your name, phone number and vehicle.</li>
+  <li><strong>Your location while you're online</strong>: about once a minute with the
+  app open, to offer you deliveries near you. A shop sees how many minutes away you
+  are, not where. We forget it when you go offline.</li>
+  <li><strong>Your location during a delivery</strong>: shown to the shop and the
+  customer waiting for it until the delivery is done, also when your phone is locked.
+  To draw your route, your position is sent to a routing service without your
+  name.</li>
+  <li><strong>An emergency</strong>: if you tell ODOS you are in danger or your vehicle
+  has broken down, we get your name, phone number and where you are, so we can
+  help.</li>
+  <li><strong>Your pay</strong>: what you earned, your mobile money number and your
+  withdrawals, so we can pay you.</li>
+  <li><strong>Deleting your account</strong>: you can do it in the app. Your
+  application, documents, position and mobile money details are erased. Records of
+  deliveries and payments stay, without your name on your account.</li>
+</ul>
+
+<h2>What we don't do</h2>
+<p>We do not sell your personal information. We do not use it for advertising outside
+  ODOS.</p>
+
+<h2>Who else sees it</h2>
+<ul>
+  <li><strong>Sellers you buy from</strong>: your name, delivery address and phone
+  number, so they can deliver the order, and anything you send them in a chat.</li>
+  <li><strong>The rider who brings your order</strong>: your name, delivery address and
+  phone number, so they can find you and hand it over.</li>
+  <li><strong>Payment providers</strong>: to take payment and issue refunds. Card
+  details are handled by the provider and never stored by us.</li>
+  <li><strong>Messaging and email providers</strong>: to send verification codes,
+  receipts, order updates and notifications.</li>
+  <li><strong>Google and Apple</strong>: if you sign in with them, they tell us your
+  name and email, and Google your photo. If you speak instead of typing, your phone's
+  speech service, usually theirs, turns it into words.</li>
+  <li><strong>The ODOS Assistant's AI service</strong>: when you use the Assistant, your
+  messages and what it needs to answer them, such as your name, delivery address, cart
+  and recent orders, go to an outside AI service.</li>
+  <li><strong>Maps</strong>: Mapbox draws the maps in the app and sees the area you look
+  at.</li>
+  <li><strong>Image hosting</strong>: photos you add are stored with a hosting
+  service.</li>
+  <li><strong>Crash reports</strong>: Sentry receives the reports sent when the app
+  crashes.</li>
 </ul>
 
 <h2>Your choices</h2>
 <ul>
   <li>Edit or correct your details in the app at any time.</li>
-  <li>Turn off personalisation, analytics and each type of notification
-  separately in the app.</li>
-  <li>Delete your account from Profile, then <strong>Delete account</strong>.
-  Your personal details are removed. Past orders are kept without your name,
-  because they are also the seller's record of the sale and are required for
-  tax and accounting.</li>
+  <li>Turn off personalisation, analytics and each type of notification separately in
+  the app.</li>
+  <li>Delete your account from Profile, then Delete account. Your personal details are
+  removed. Past orders are kept without your name, because they are also the seller's
+  record of the sale and are required for tax and accounting.</li>
 </ul>
 
 <h2>Keeping it safe</h2>
-<p>Traffic is encrypted in transit. Passwords are stored hashed, never in a form
-we can read. Access to production data is limited to what operating the service
-requires.</p>
+<p>Traffic is encrypted in transit. Passwords are stored hashed, never in a form we
+  can read. Access to production data is limited to what operating the service
+  requires.</p>
 
 <h2>Children</h2>
-<p>ODOS is not intended for children under 13, and we do not knowingly collect
-their information.</p>
+<p>ODOS is not intended for children under 13, and we do not knowingly collect their
+  information.</p>
 
 <h2>Questions</h2>
 <p>Email <a href="mailto:{LEGAL_EMAIL}">{LEGAL_EMAIL}</a>.</p>
@@ -217,51 +258,57 @@ def terms_page() -> HTMLResponse:
 <p class="lede">The agreement between you, ODOS and the sellers on it.</p>
 
 <h2>What ODOS is</h2>
-<p>ODOS is a marketplace. Independent sellers list and sell their own products,
-and each one fulfils and delivers the orders they receive. Your purchase
-contract for the goods is with the seller. ODOS runs the platform, handles
-payment, and holds both sides to the rules below.</p>
+<p>ODOS is a marketplace. Independent sellers list and sell their own products, and
+  each one packs the orders they receive. Orders are delivered by the seller or by an
+  ODOS rider, or collected by you. Your purchase contract for the goods is with the
+  seller. ODOS runs the platform, handles payment, and holds both sides to the rules
+  below.</p>
 
 <h2>Your account</h2>
-<p>Keep your sign-in details to yourself and give accurate information,
-particularly your delivery address and phone number. You can delete your
-account from the app at any time.</p>
+<p>Keep your sign-in details to yourself and give accurate information, particularly
+  your delivery address and phone number. You can delete your account from the app at
+  any time.</p>
 
 <h2>Orders and payment</h2>
 <p>An order total is calculated on our servers at checkout and is what you are
-charged. One order may include items from several sellers; each part is
-fulfilled and delivered separately by the seller concerned.</p>
-<p>You confirm delivery yourself. A seller cannot mark your order delivered on
-your behalf, and a seller is only paid once delivery is confirmed, automatically
-released after the stated window, or resolved by us where there is a dispute.</p>
+  charged. One order may include items from several sellers; each seller fulfils their
+  own part. Parts may be delivered separately by the seller concerned, or collected
+  and brought together in one visit by an ODOS rider. Checkout shows which before you
+  pay.</p>
+<p>You confirm delivery yourself. A seller cannot mark your order delivered on your
+  behalf, and a seller is only paid once delivery is confirmed, automatically released
+  after the stated window, or resolved by us where there is a dispute.</p>
 
 <h2>Returns</h2>
-<p>Eligible items may be returned within the stated period in the condition
-described. Refunds are issued to the original payment method or to your ODOS
-wallet once a return is verified.</p>
+<p>Eligible items may be returned within the stated period in the condition described.
+  Once a return is verified, the refund goes to your ODOS wallet.</p>
 
 <h2>Loyalty points and your wallet</h2>
 <p>Points are earned on delivered orders, at the rate shown in the app, and are
-calculated on the goods total rather than on delivery. They have no cash value
-on their own.</p>
-<p>Points can be redeemed for ODOS wallet credit in whole cedis. Wallet credit
-is spent in the app and cannot be withdrawn. If an order is refunded, the points
-it earned are reversed in proportion to the refund.</p>
+  calculated on the goods total rather than on delivery. They have no cash value on
+  their own.</p>
+<p>Points can be redeemed for ODOS wallet credit in whole cedis. Wallet credit is
+  spent in the app and cannot be withdrawn. If an order is refunded, the points it
+  earned are reversed in proportion to the refund.</p>
 
 <h2>If you sell on ODOS</h2>
-<p>Describe what you sell accurately, keep stock and prices current, fulfil
-orders you accept, and handle returns within the stated terms. You arrange
-delivery and keep the delivery fee. Commission is deducted from your settlement
-at the rate shown in your seller wallet. We may suspend a shop that repeatedly
-fails these.</p>
+<p>Describe what you sell accurately, keep stock and prices current, fulfil orders you
+  accept, and handle returns within the stated terms. When your own rider delivers,
+  you keep the delivery fee. When an ODOS rider delivers, the fee pays for that
+  delivery. Commission is deducted from your settlement at the rate shown in your
+  seller wallet. We may suspend a shop that repeatedly fails these.</p>
 
 <h2>Acceptable use</h2>
 <p>Don't list illegal or counterfeit goods, misrepresent what you are selling,
-interfere with the service, or attempt to access accounts that are not yours.</p>
+  interfere with the service, or attempt to access accounts that are not yours.</p>
+<p>ODOS has no tolerance for objectionable content or abusive users. Don't post or
+  send anything that is hateful, threatening, sexual or violent, or that harasses
+  anyone. You can report content and block people in the app. We remove what breaks
+  these rules and may close the account behind it.</p>
 
 <h2>Changes</h2>
-<p>These terms may change as the service does. Continuing to use ODOS after a
-change means you accept the revised terms.</p>
+<p>These terms may change as the service does. Continuing to use ODOS after a change
+  means you accept the revised terms.</p>
 
 <h2>Contact</h2>
 <p>Email <a href="mailto:{LEGAL_EMAIL}">{LEGAL_EMAIL}</a>.</p>

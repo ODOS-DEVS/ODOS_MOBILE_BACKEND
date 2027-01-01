@@ -75,6 +75,7 @@ def make_booking(**overrides) -> Booking:
         status=overrides.pop("status", "completed"),
         total_amount=overrides.pop("total_amount", 500.0),
         amount_paid=overrides.pop("amount_paid", 500.0),
+        payment_status=overrides.pop("payment_status", "paid"),
         commission_amount=overrides.pop("commission_amount", 50.0),
     )
     booking.provider_user_id = "provider-1"

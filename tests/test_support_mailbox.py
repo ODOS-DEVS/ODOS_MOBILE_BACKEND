@@ -292,4 +292,4 @@ def test_without_settings_gmail_is_never_contacted(monkeypatch):
 
 def test_both_ways_of_running_timers_read_the_mailbox():
     assert "support-mailbox" in celery_app.conf.beat_schedule
-    assert "asyncio.create_task(_support_mailbox_loop())" in Path("app/main.py").read_text()
+    assert "_keep_running(_support_mailbox_loop())" in Path("app/main.py").read_text()

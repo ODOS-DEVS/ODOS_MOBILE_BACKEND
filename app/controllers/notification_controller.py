@@ -335,7 +335,7 @@ def mark_notification_keys_read(
 
 
 def register_expo_push_token(
-    db: Session, user: User, expo_push_token: str, *, session_key: str | None = None
+    db: Session, user: User, expo_push_token: str, *, session_key: str | None = None, app: str = "shop"
 ) -> User:
     token = expo_push_token.strip()
     if not token.startswith(("ExponentPushToken[", "ExpoPushToken[")):
@@ -347,15 +347,27 @@ def register_expo_push_token(
     db.execute(
         update(User).where(User.expo_push_token == token, User.id != user.id).values(expo_push_token=None)
     )
-    user.expo_push_token = token
-    user.push_session_key = session_key
+    db.execute(
+        update(User).where(User.rider_push_token == token, User.id != user.id).values(rider_push_token=None)
+    )
+    if app == "rider":
+        user.rider_push_token, user.rider_push_session_key = token, session_key
+    # With only the rider app, everything else reaches them there too.
+    if app != "rider" or not user.expo_push_token:
+        user.expo_push_token, user.push_session_key = token, session_key
     db.commit()
     db.refresh(user)
     return user
 
 
-def unregister_expo_push_token(db: Session, user: User) -> User:
-    user.expo_push_token = user.push_session_key = None
+def unregister_expo_push_token(db: Session, user: User, *, session_key: str | None = None) -> User:
+    if user.rider_push_session_key and user.rider_push_session_key != session_key:
+        # The other app is still signed in.
+        user.expo_push_token, user.push_session_key = user.rider_push_token, user.rider_push_session_key
+    elif user.rider_push_token and user.push_session_key != session_key:
+        user.rider_push_token = user.rider_push_session_key = None
+    else:
+        user.forget_phones()
     db.commit()
     db.refresh(user)
     return user

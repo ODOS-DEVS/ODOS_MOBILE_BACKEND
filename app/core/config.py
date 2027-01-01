@@ -288,8 +288,8 @@ class Settings(BaseSettings):
     redis_url: str = ""
     rate_limit_enabled: bool = True
     cache_enabled: bool = True
-    db_pool_size: int = 3
-    db_max_overflow: int = 7
+    db_pool_size: int = 5
+    db_max_overflow: int = 15
     db_pool_timeout: int = 20
     # Neon closes idle connections at its proxy well before 30 minutes, so a
     # connection recycled at 5 minutes is never handed to a query after the far

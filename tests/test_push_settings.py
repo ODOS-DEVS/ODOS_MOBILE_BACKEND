@@ -21,10 +21,11 @@ from app.services import push_service
 )
 def test_switches_are_kept_to(monkeypatch, allowed, deals, push_type, sent):
     calls = []
+    monkeypatch.setattr(push_service, "_send_later", lambda job, *args, **kwargs: job(*args, **kwargs))
     monkeypatch.setattr(
         push_service.requests,
         "post",
-        lambda *args, **kwargs: calls.append(kwargs["json"]) or SimpleNamespace(status_code=200, text=""),
+        lambda *args, **kwargs: calls.append(kwargs["json"]) or SimpleNamespace(status_code=200, text="", json=dict),
     )
     user = User(expo_push_token="ExponentPushToken[test]", allow_notifications=allowed, discount_notifications=deals)
     push_service.send_expo_push_notification(user=user, title="T", body="B", data={"type": push_type})

@@ -75,13 +75,19 @@ def confirm_and_release(
     return amount
 
 
+def money_held(booking: Booking) -> float:
+    """What ODOS still holds for this booking. A cancelled one was settled on the
+    spot: part to the customer, the rest to the provider."""
+    if booking.earnings_released_at is not None or booking.payment_status != "paid":
+        return 0.0
+    return round(booking.amount_paid or 0.0, 2)
+
+
 def hold_summary(booking: Booking) -> dict:
     """What the two parties are shown about the hold."""
 
     return {
-        "amount_held": (
-            0.0 if booking.earnings_released_at else round(booking.amount_paid, 2)
-        ),
+        "amount_held": money_held(booking),
         "work_completed_at": booking.work_completed_at,
         "auto_release_at": booking.auto_release_at,
         "customer_confirmed_at": booking.customer_confirmed_at,
@@ -125,6 +131,7 @@ def process_booking_escrow_release() -> None:
                 # landed since the query above must win over this sweep.
                 locked = db.scalar(
                     select(Booking).where(Booking.id == booking.id).with_for_update()
+                    .execution_options(populate_existing=True)
                 )
                 if (
                     locked is None

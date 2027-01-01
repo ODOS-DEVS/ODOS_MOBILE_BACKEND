@@ -1153,7 +1153,7 @@ def reset_password(
         route_type="profile",
         route_target_id=str(user.id),
     )
-    user.expo_push_token = user.push_session_key = None
+    user.forget_phones()
     db.commit()
     db.refresh(user)
     # Someone else's wrong guesses must not keep out the owner who just proved the address.
