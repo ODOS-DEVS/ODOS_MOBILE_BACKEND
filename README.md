@@ -4,12 +4,14 @@ The API behind ODOS — a multi-vendor marketplace. One shopper's cart can hold
 products from several vendors; each vendor fulfils and delivers their own part
 of the order. Most of the interesting logic in here follows from that.
 
-Serves the mobile app, the vendor tools inside it, and the admin dashboard.
+Serves the shopping app, the website, the rider app and the admin dashboard.
 
 | | |
 |---|---|
 | Mobile app | [ODOS_MOBILE_CLIENT](https://github.com/ODOS-DEVS/ODOS_MOBILE_CLIENT) |
 | Admin dashboard | [ODOS_ADMIN](https://github.com/ODOS-DEVS/ODOS_ADMIN) |
+| Website | [web_odos](https://github.com/ODOS-DEVS/web_odos) |
+| Rider app | [ODOS_DELIVERY_APP](https://github.com/ODOS-DEVS/ODOS_DELIVERY_APP) |
 
 ## What it's built on
 
