@@ -582,8 +582,17 @@ async def save_private_document_upload(upload: UploadFile, folder: str) -> str:
                 detail="That file doesn't look like a valid PDF. Try a different file.",
             )
 
-    extension = _document_extension(content_type)
-    filename = safe_upload_filename(upload.filename, extension)
+    filename = safe_upload_filename(upload.filename, _document_extension(content_type))
+    return await store_private_file(file_bytes, filename, content_type, folder)
+
+
+async def store_private_file(file_bytes: bytes, filename: str, content_type: str, folder: str) -> str:
+    """Keep a file nobody can open by link, and return its storage key.
+
+    Checks nothing about the contents: the caller has decided the file may be
+    kept, and `filename` has been through `safe_upload_filename`.
+    """
+    _require_storage_configuration()
     target = _resolve_target(folder)
 
     if settings.s3_is_configured:

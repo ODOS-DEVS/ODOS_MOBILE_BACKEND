@@ -183,3 +183,11 @@ def shopper_alerts() -> str:
     from app.services.shopper_alerts_service import run_shopper_alerts
 
     return _run("shopper_alerts", run_shopper_alerts)
+
+
+@celery_app.task(name="app.tasks.support_mailbox")
+def support_mailbox() -> str:
+    """Bring new email to support into the admin."""
+    from app.services.support_mail.mailbox import read_support_mailbox
+
+    return _run("support_mailbox", read_support_mailbox)

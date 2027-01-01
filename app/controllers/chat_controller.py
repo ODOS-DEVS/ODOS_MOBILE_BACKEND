@@ -34,6 +34,7 @@ from app.schemas.chat import (
     SupportChatThreadEnsurePayload,
 )
 from app.services.admin_rbac import has_permission
+from app.services.event_log_service import record_admin_event
 from app.services.inventory_service import PLATFORM_STORE_SLUG
 from app.services.media_service import save_chat_attachment_upload
 from app.services.push_service import (
@@ -49,7 +50,13 @@ from app.services.safety_service import (
     block_states,
     require_can_message,
 )
-from app.services.support_desk import admin_for_new_thread, can_answer, desk_admins, desk_threads
+from app.services.support_desk import (
+    admin_for_new_thread,
+    can_answer,
+    colleague_to_assign,
+    desk_admins,
+    desk_threads,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1169,5 +1176,26 @@ def update_support_thread_status(
             detail="We couldn't update the support thread right now.",
         )
 
+    _publish_thread_updates(db, refreshed_thread)
+    return _serialize_thread(refreshed_thread, user, unread_count=_unread_by(db, refreshed_thread, user))
+
+
+def assign_support_thread(db: Session, user: User, thread_id: str, admin_user_id: uuid.UUID) -> ChatThreadRead:
+    thread = _load_thread(db, thread_id)
+    if not thread or thread.thread_type != ChatThreadType.SUPPORT:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="That support thread was not found.",
+        )
+    _authorize_thread_participation(db, thread, user, admin_permission="support.respond")
+    colleague = colleague_to_assign(db, user, admin_user_id)
+    thread.vendor_user = thread.assigned_admin_user = colleague
+    thread.assigned_admin_at = datetime.now(UTC)
+    record_admin_event(
+        db, admin_user=user, event_type="support", action="support.assign", entity_type="support_thread",
+        entity_id=str(thread.id), metadata={"assigned_to": str(colleague.id)}, commit=False,
+    )
+    db.commit()
+    refreshed_thread = _load_thread(db, thread.id)
     _publish_thread_updates(db, refreshed_thread)
     return _serialize_thread(refreshed_thread, user, unread_count=_unread_by(db, refreshed_thread, user))

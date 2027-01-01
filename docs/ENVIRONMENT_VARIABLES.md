@@ -44,6 +44,10 @@ and never commit it.
 | `BREVO_API_KEY` | ✱ | |
 | `BREVO_SENDER_NAME` |  | |
 | `BREVO_SENDER_EMAIL` |  | |
+| `SUPPORT_MAILBOX_USER` |  | The Gmail address that receives support email. With the password, its email appears in the admin's support desk. |
+| `SUPPORT_MAILBOX_PASSWORD` | ✱ | A Google **app password** for that account, never the account's own password. |
+| `SUPPORT_SMTP_USER` |  | Brevo SMTP login, so a reply joins the customer's conversation. |
+| `SUPPORT_SMTP_PASSWORD` | ✱ | Brevo SMTP key. |
 | `ARKESEL_API_KEY` | ✱ | |
 | `ARKESEL_SENDER_ID` |  | |
 | `ARKESEL_OTP_MESSAGE` |  | |

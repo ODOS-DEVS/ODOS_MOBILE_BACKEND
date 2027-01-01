@@ -59,6 +59,7 @@ from app.routes import (
     saved_stores,
     services,
     shopper_alerts,
+    support_email,
     vendor,
     vendor_analytics,
     vendor_campaigns,
@@ -76,6 +77,7 @@ from app.services.return_auto_approval_service import process_return_auto_approv
 from app.services.service_escrow import process_booking_escrow_release
 from app.services.service_maintenance import process_services_maintenance
 from app.services.shopper_alerts_service import run_shopper_alerts
+from app.services.support_mail.mailbox import read_support_mailbox
 from app.services.vendor_order_reminder_service import process_vendor_order_reminders
 
 # Before anything that might log. Defaults to WARNING, which reproduces the previous
@@ -98,6 +100,8 @@ DELIVERY_SLA_MONITOR_INTERVAL_SECONDS = 120
 PROMO_REMINDER_INTERVAL_SECONDS = 1800
 NEGOTIATION_REMINDER_INTERVAL_SECONDS = 600
 ORDER_EXPIRY_INTERVAL_SECONDS = 300
+#: How long a customer's email takes to reach the support desk, at most.
+SUPPORT_MAILBOX_INTERVAL_SECONDS = 60
 PAYMENT_RECONCILIATION_INTERVAL_SECONDS = 300
 #: Holds release on a 48-hour grace, so a 15-minute sweep is ample
 #: precision and keeps the query off the database the rest of the time.
@@ -394,6 +398,15 @@ async def _shopper_alerts_loop() -> None:
         await asyncio.sleep(SHOPPER_ALERTS_INTERVAL_SECONDS)
 
 
+async def _support_mailbox_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(read_support_mailbox)
+        except Exception:
+            logger.exception("Support mailbox loop failed")
+        await asyncio.sleep(SUPPORT_MAILBOX_INTERVAL_SECONDS)
+
+
 def _bootstrap_admin_rbac() -> None:
     """Sync the permission catalogue and seed default roles.
 
@@ -460,6 +473,7 @@ async def on_startup() -> None:
     asyncio.create_task(_booking_escrow_loop())
     asyncio.create_task(_services_maintenance_loop())
     asyncio.create_task(_shopper_alerts_loop())
+    asyncio.create_task(_support_mailbox_loop())
 
 
 @app.on_event("shutdown")
@@ -518,6 +532,7 @@ app.include_router(admin_services.router, prefix="/api")
 app.include_router(admin_homepage.router, prefix="/api")
 app.include_router(admin_rbac.router, prefix="/api")
 app.include_router(admin_delivery.router, prefix="/api")
+app.include_router(support_email.router, prefix="/api")
 # Unauthenticated, token-gated: the account does not exist yet.
 app.include_router(admin_invitations_public.router, prefix="/api")
 app.include_router(customer_wallet.router, prefix="/api")
