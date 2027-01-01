@@ -307,7 +307,7 @@ def test_nothing_happens_when_there_is_nothing_to_reclaim(db, make_vendor_wallet
     ],
 )
 def test_the_shortfall_is_reported_only_while_the_payout_can_be_made(
-    db, make_vendor_wallet, status, expect_reported
+    db, make_user, make_vendor_wallet, status, expect_reported
 ):
     """Once `paid`, the amount is already inside `total_withdrawn`, so asking
     "would paying this overshoot" counts it twice.
@@ -325,14 +325,16 @@ def test_the_shortfall_is_reported_only_while_the_payout_can_be_made(
     request = _request(db, wallet, 493.02, status=status)
     db.flush()
 
-    read = _serialize_admin_vendor_withdrawal_request(request, store_name_map={})
+    read = _serialize_admin_vendor_withdrawal_request(
+        db, request, store_name_map={}, admin=make_user(role="admin")
+    )
 
     assert (read.payout_shortfall > 0) is expect_reported
     if expect_reported:
         assert read.payout_shortfall == 246.51
 
 
-def test_the_admin_is_sent_what_it_takes_to_explain_the_refusal(db, make_vendor_wallet):
+def test_the_admin_is_sent_what_it_takes_to_explain_the_refusal(db, make_user, make_vendor_wallet):
     """Earned, already paid and the shortfall -- the three numbers the warning needs."""
     from app.controllers.wallet_controller import (
         _serialize_admin_vendor_withdrawal_request,
@@ -344,7 +346,9 @@ def test_the_admin_is_sent_what_it_takes_to_explain_the_refusal(db, make_vendor_
     request = _request(db, wallet, 493.02)
     db.flush()
 
-    read = _serialize_admin_vendor_withdrawal_request(request, store_name_map={})
+    read = _serialize_admin_vendor_withdrawal_request(
+        db, request, store_name_map={}, admin=make_user(role="admin")
+    )
 
     assert read.wallet_lifetime_earnings == 246.51
     assert read.wallet_total_withdrawn == 100.0

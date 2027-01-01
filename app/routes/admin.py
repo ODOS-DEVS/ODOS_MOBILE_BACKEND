@@ -231,6 +231,7 @@ from app.schemas.payment import (
     AdminPaymentTransactionRead,
     AdminPlatformLedgerEntryRead,
 )
+from app.schemas.payout_sender import PayoutSenderRead, PayoutSenderUpdate
 from app.schemas.promo_analytics import (
     PromoAnalyticsLeaderboardRead,
     PromoAnalyticsOverviewRead,
@@ -243,6 +244,7 @@ from app.schemas.vendor import (
 )
 from app.services.finance_math import MAX_AMOUNT
 from app.services.inventory_service import products_below_their_category_floor
+from app.services.payout_sender import read_sender, save_sender
 from app.services.promo_analytics_service import (
     ENTITY_TYPES as PROMO_ENTITY_TYPES,
 )
@@ -2008,6 +2010,18 @@ def get_vendor_withdrawal_requests(
 ):
     limit, offset = list_params
     return list_admin_vendor_withdrawal_requests(db, current_user, limit=limit, offset=offset)
+
+
+@router.get("/payouts/sender", response_model=PayoutSenderRead)
+def get_payout_sender(current_user: RequirePayoutsAdmin, db: Session = Depends(get_db)):
+    return read_sender(db, current_user)
+
+
+@router.put("/payouts/sender", response_model=PayoutSenderRead)
+def put_payout_sender(
+    payload: PayoutSenderUpdate, current_user: RequireSuperAdmin, db: Session = Depends(get_db)
+):
+    return save_sender(db, current_user, payload)
 
 
 @router.patch(

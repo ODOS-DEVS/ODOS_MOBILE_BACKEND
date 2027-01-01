@@ -54,6 +54,7 @@ from app.services.email_service import send_admin_withdrawal_request_email
 from app.services.finance_math import return_reversal_breakdown, vendor_allocation_map
 from app.services.finance_math import round_money as _round_money
 from app.services.money_text import cedis
+from app.services.payout_sender import current_payer, may_pay, require_payer, tell_payer
 from app.services.paystack_service import (
     TransferOutcomeUnknown,
     create_transfer_recipient,
@@ -1525,6 +1526,11 @@ def _require_money_was_sent(payload: AdminVendorWithdrawalUpdate) -> None:
     told the money had gone when it had not.
     """
     if payload.confirm_manual_payout:
+        if len(payload.payout_reference or "") < 4:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Enter the transaction ID from the payment message, so this payout can be traced.",
+            )
         return
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
@@ -1695,10 +1701,13 @@ def reconcile_paystack_transfer_event(
 
 
 def _serialize_admin_vendor_withdrawal_request(
+    db: Session,
     request: VendorWithdrawalRequest,
     *,
     store_name_map: dict[uuid.UUID, str | None],
+    admin: User,
 ) -> AdminVendorWithdrawalRequestRead:
+    may_process = _may_see_payout_number(db, admin)
     return AdminVendorWithdrawalRequestRead(
         id=request.id,
         wallet_id=request.wallet_id,
@@ -1715,7 +1724,11 @@ def _serialize_admin_vendor_withdrawal_request(
         payout_account_name=request.payout_account_name,
         payout_account_number_masked=_mask_account_number(request.payout_account_number)
         or "",
+        payout_account_number=request.payout_account_number if may_process else None,
         payout_provider=request.payout_provider,
+        payout_reference=request.payout_reference,
+        paid_from_ending=request.paid_from_ending,
+        you_pay=may_process and may_pay(current_payer(db)[0], admin, request.vendor_user_id),
         paystack_transfer_reference=request.paystack_transfer_reference,
         paystack_transfer_code=request.paystack_transfer_code,
         transfer_failure_reason=request.transfer_failure_reason,
@@ -1787,8 +1800,10 @@ def list_admin_vendor_withdrawal_requests(
     return AdminPageRead(
         items=[
             _serialize_admin_vendor_withdrawal_request(
+                db,
                 request,
                 store_name_map=store_name_map,
+                admin=current_user,
             )
             for request in requests
         ],
@@ -1819,6 +1834,13 @@ PAYOUT_DECISION_PERMISSIONS: dict[str, str] = {
     "processing": "payouts.process",
     "failed": "payouts.process",
 }
+
+
+def _may_see_payout_number(db: Session, user: User) -> bool:
+    """Whoever sends the money needs the whole number to send it to."""
+    from app.services.admin_rbac import has_permission
+
+    return has_permission(db, user, "payouts.process")
 
 
 def _require_payout_permission_for(db: Session, user: User, requested_status: str) -> None:
@@ -1894,6 +1916,8 @@ def update_admin_vendor_withdrawal_request(
     wallet = request.wallet
     previous_status = request.status
     next_status = payload.status
+    newly_approved = next_status == "approved" and previous_status != "approved"
+    paid_by_hand = False
 
     if previous_status not in {"rejected", "failed"} and next_status == "rejected":
         _release_withdrawal_back_to_available_balance(
@@ -1919,7 +1943,11 @@ def update_admin_vendor_withdrawal_request(
                 next_status = "paid"
         else:
             _require_money_was_sent(payload)
+            sent_from = require_payer(db, current_user, request.vendor_user_id)
             _mark_withdrawal_paid(db, request, payout_channel="manual")
+            request.payout_reference = payload.payout_reference
+            request.paid_from_ending = sent_from
+            paid_by_hand = True
     elif next_status == "approved":
         request.paid_at = None
         request.transfer_failure_reason = None
@@ -1950,11 +1978,22 @@ def update_admin_vendor_withdrawal_request(
         before_status=previous_status,
         after_status=next_status,
         admin_note=payload.admin_note,
+        payout_reference=request.payout_reference,
     )
+    if newly_approved:
+        tell_payer(
+            db, current_user, owner_id=request.vendor_user_id, route="admin_payout", target=str(request.id),
+            body=f"Send {wallet.currency} {request.amount:.2f} to {request.payout_account_name}, then mark it as paid.",
+        )
 
     if next_status == "paid":
         message_title = "Withdrawal paid out"
         message_body = f"Your {wallet.currency} {request.amount:.2f} withdrawal has been marked paid."
+        if paid_by_hand:
+            message_body = (
+                f"Your {wallet.currency} {request.amount:.2f} withdrawal has been sent "
+                f"(transaction ID {request.payout_reference})."
+            )
         accent = "success"
     elif next_status == "approved":
         message_title = "Withdrawal approved"
@@ -2016,6 +2055,8 @@ def update_admin_vendor_withdrawal_request(
     )
     publish_vendor_wallet_updates(refreshed_request.vendor_user_id)
     return _serialize_admin_vendor_withdrawal_request(
+        db,
         refreshed_request,
         store_name_map={refreshed_request.vendor_user_id: store_title},
+        admin=current_user,
     )

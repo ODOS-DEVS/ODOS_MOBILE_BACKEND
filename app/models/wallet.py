@@ -244,6 +244,10 @@ class VendorWithdrawalRequest(Base):
         nullable=True,
     )
     transfer_failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: The mobile money or bank reference, when someone paid by hand.
+    payout_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    #: Last digits of the number it was sent from.
+    paid_from_ending: Mapped[str | None] = mapped_column(String(4), nullable=True)
     reviewed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

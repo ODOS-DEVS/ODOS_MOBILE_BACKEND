@@ -47,6 +47,7 @@ from app.services.delivery_settlement_service import (
 )
 from app.services.finance_math import round_money
 from app.services.money_text import cedis
+from app.services.payout_sender import current_payer, may_pay, require_payer, tell_payer
 
 logger = logging.getLogger(__name__)
 
@@ -437,7 +438,7 @@ def create_withdrawal(db: Session, user: User, courier: Courier, payload):
 # --------------------------------------------------------------------------
 
 
-def _admin_item(db: Session, request: CourierWithdrawalRequest, *, show_number: bool):
+def _admin_item(db: Session, request: CourierWithdrawalRequest, *, admin: User, show_number: bool):
     from app.schemas.admin_delivery import RiderPayoutItem, RiderPayoutWallet, RiderRef
 
     courier = db.get(Courier, request.courier_id)
@@ -463,6 +464,11 @@ def _admin_item(db: Session, request: CourierWithdrawalRequest, *, show_number: 
         momo_number=request.payout_account_number if show_number else None,
         admin_note=request.admin_note,
         reference=request.payout_reference,
+        paid_from_ending=request.paid_from_ending,
+        you_pay=bool(
+            show_number and courier and courier.user_id != admin.id
+            and may_pay(current_payer(db)[0], admin, courier.user_id)
+        ),
         reviewed_by_name=reviewer.full_name if reviewer else None,
         reviewed_at=request.reviewed_at,
         paid_at=request.paid_at,
@@ -493,7 +499,7 @@ def admin_list_payouts(
     rows = list(db.scalars(stmt.offset(offset).limit(limit + 1)).all())
     show_number = has_permission(db, admin, "payouts.process")
     return AdminDeliveryPage[RiderPayoutItem](
-        items=[_admin_item(db, r, show_number=show_number) for r in rows[:limit]],
+        items=[_admin_item(db, r, admin=admin, show_number=show_number) for r in rows[:limit]],
         has_more=len(rows) > limit,
         total=total,
     )
@@ -519,6 +525,11 @@ def _lock_request(db: Session, request_id: uuid.UUID) -> CourierWithdrawalReques
     if request is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payout request not found.")
     return request
+
+
+def _owner_id(db: Session, request: CourierWithdrawalRequest) -> uuid.UUID | None:
+    courier = db.get(Courier, request.courier_id)
+    return courier.user_id if courier else None
 
 
 def _not_your_own(db: Session, admin: User, request: CourierWithdrawalRequest) -> None:
@@ -601,8 +612,12 @@ def admin_approve(db: Session, admin: User, request_id: uuid.UUID, note: str | N
         db, request, "Withdrawal approved",
         f"Your {cedis(float(request.amount))} withdrawal is approved and awaiting payout.", "success",
     )
+    tell_payer(
+        db, admin, owner_id=_owner_id(db, request), route="admin_rider_payout", target=str(request.id),
+        body=f"Send {cedis(float(request.amount))} to {request.payout_account_name}, then mark it as paid.",
+    )
     db.commit()
-    return _admin_item(db, request, show_number=_shows_number(db, admin))
+    return _admin_item(db, request, admin=admin, show_number=_shows_number(db, admin))
 
 
 def admin_reject(db: Session, admin: User, request_id: uuid.UUID, reason: str):
@@ -652,7 +667,7 @@ def admin_reject(db: Session, admin: User, request_id: uuid.UUID, reason: str):
         "warning",
     )
     db.commit()
-    return _admin_item(db, request, show_number=_shows_number(db, admin))
+    return _admin_item(db, request, admin=admin, show_number=_shows_number(db, admin))
 
 
 def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: str):
@@ -663,6 +678,7 @@ def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: 
             detail=f"Only a pending or approved payout can be marked paid (this one is {request.status}).",
         )
     _not_your_own(db, admin, request)
+    sent_from = require_payer(db, admin, _owner_id(db, request))
     if request.status == "pending" and _suspended(db, request):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -690,6 +706,7 @@ def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: 
     wallet.total_withdrawn = round_money(paid + float(request.amount))
     request.status = "paid"
     request.payout_reference = reference
+    request.paid_from_ending = sent_from
     request.paid_at = datetime.now(UTC)
     request.reviewed_by_user_id = admin.id
     request.reviewed_at = request.paid_at
@@ -700,7 +717,7 @@ def admin_mark_paid(db: Session, admin: User, request_id: uuid.UUID, reference: 
         "success",
     )
     db.commit()
-    return _admin_item(db, request, show_number=_shows_number(db, admin))
+    return _admin_item(db, request, admin=admin, show_number=_shows_number(db, admin))
 
 
 def _shows_number(db: Session, admin: User) -> bool:

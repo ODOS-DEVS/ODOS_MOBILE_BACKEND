@@ -150,7 +150,7 @@ def test_a_payout_is_never_marked_paid_unless_money_was_sent(
     db.refresh(request)
     assert request.status == "approved" and wallet.total_withdrawn == 0
 
-    confirmed = client.patch(url, json={"status": "paid", "confirm_manual_payout": True})
+    confirmed = client.patch(url, json={"status": "paid", "confirm_manual_payout": True, "payout_reference": "MP0001"})
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["status"] == "paid"
     db.refresh(wallet)
@@ -223,7 +223,7 @@ def test_a_payout_with_no_answer_keeps_its_reference(payout, monkeypatch):
     assert request.status == "processing" and request.paystack_transfer_reference == sent[0]
     assert decide("paid").status_code == 409
     assert len(sent) == 1
-    assert decide("paid", confirm_manual_payout=True).status_code == 200
+    assert decide("paid", confirm_manual_payout=True, payout_reference="MP0001").status_code == 200
     assert wallet.total_withdrawn == 40
 
 

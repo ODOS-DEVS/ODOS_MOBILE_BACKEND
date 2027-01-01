@@ -1035,7 +1035,13 @@ class AdminVendorWithdrawalRequestRead(BaseModel):
     payout_method_type: str
     payout_account_name: str
     payout_account_number_masked: str
+    #: The full number, only for administrators who send the money.
+    payout_account_number: str | None = None
     payout_provider: str | None = None
+    payout_reference: str | None = None
+    paid_from_ending: str | None = None
+    #: Whether the administrator reading this is the one who pays it.
+    you_pay: bool = False
     paystack_transfer_reference: str | None = None
     paystack_transfer_code: str | None = None
     transfer_failure_reason: str | None = None
@@ -1064,13 +1070,15 @@ class AdminVendorWithdrawalUpdate(BaseModel):
     status: str = Field(min_length=2, max_length=30)
     admin_note: str | None = Field(default=None, max_length=255)
     confirm_manual_payout: bool = False
+    #: The transaction ID of a payment made by hand.
+    payout_reference: str | None = Field(default=None, max_length=120)
 
     @field_validator("status", mode="before")
     @classmethod
     def normalize_withdrawal_status(cls, value: str) -> str:
         return value.strip().lower() if isinstance(value, str) else value
 
-    @field_validator("admin_note", mode="before")
+    @field_validator("admin_note", "payout_reference", mode="before")
     @classmethod
     def strip_withdrawal_admin_note(cls, value: str | None) -> str | None:
         if not isinstance(value, str):
